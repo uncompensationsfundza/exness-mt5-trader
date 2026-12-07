@@ -91,9 +91,10 @@ def setup_logging(log_dir: Optional[Path] = None) -> logging.Logger:
         return logger
     logger.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    stream_h = logging.StreamHandler(sys.stdout)
-    stream_h.setFormatter(fmt)
-    logger.addHandler(stream_h)
+    if sys.stdout is not None:
+        stream_h = logging.StreamHandler(sys.stdout)
+        stream_h.setFormatter(fmt)
+        logger.addHandler(stream_h)
 
     try:
         target_dir = log_dir or (_default_data_dir() / "logs")
@@ -122,10 +123,12 @@ def load_or_create_token(token_file: Optional[Path] = None) -> str:
         if sys.platform == "win32":
             username = os.environ.get("USERNAME", "")
             if username:
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 subprocess.run(
                     ["icacls", str(path), "/inheritance:r", "/grant:r", f"{username}:F"],
                     check=False,
                     capture_output=True,
+                    creationflags=creation_flags,
                 )
         else:
             os.chmod(path, 0o600)
@@ -242,8 +245,9 @@ class MT5BridgeService:
         self._stop_event = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
 
-    def start_monitor(self) -> None:
-        self.ensure_connected()
+    def start_monitor(self, wait_initial: bool = True) -> None:
+        if wait_initial:
+            self.ensure_connected()
         if self._monitor_thread and self._monitor_thread.is_alive():
             return
         self._stop_event.clear()
@@ -292,7 +296,14 @@ class MT5BridgeService:
                 self.logger.warning("MT5 terminal disconnected; attempting reconnect...")
 
             # Attempt initialize without passing passwords (uses open authenticated terminal)
-            ok = bool(self._mt5.initialize())
+            custom_path = os.environ.get("MT5_TERMINAL_PATH", "").strip()
+            if custom_path and Path(custom_path).exists():
+                try:
+                    ok = bool(self._mt5.initialize(path=custom_path))
+                except TypeError:
+                    ok = bool(self._mt5.initialize())
+            else:
+                ok = bool(self._mt5.initialize())
             if not ok:
                 err = self._mt5.last_error()
                 self._connected = False
@@ -329,7 +340,40 @@ class MT5BridgeService:
     def check_connection(self) -> bool:
         return self.ensure_connected()
 
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self, nonblocking: bool = False) -> Dict[str, Any]:
+        if nonblocking:
+            acquired = self._lock.acquire(blocking=False)
+            if not acquired:
+                return {
+                    "bridge_running": True,
+                    "mt5_installed": self._mt5 is not None,
+                    "mt5_connected": self._connected,
+                    "trade_allowed": False,
+                    "account_mode": "UNKNOWN",
+                    "server": "",
+                    "company": "",
+                    "reconnect_attempts": self._reconnect_attempts,
+                    "last_error": self._last_error or "Checking MetaTrader 5 terminal connection...",
+                }
+            try:
+                term = self._mt5.terminal_info() if (self._mt5 and self._connected) else None
+                acct = self._mt5.account_info() if (self._mt5 and self._connected) else None
+                return {
+                    "bridge_running": True,
+                    "mt5_installed": self._mt5 is not None,
+                    "mt5_connected": self._connected,
+                    "trade_allowed": bool(_attr(term, "trade_allowed", False)) and bool(
+                        _attr(acct, "trade_allowed", False)
+                    ),
+                    "account_mode": _account_mode_label(_attr(acct, "trade_mode")) if acct else "UNKNOWN",
+                    "server": _attr(acct, "server", "") if acct else "",
+                    "company": _attr(acct, "company", "") if acct else "",
+                    "reconnect_attempts": self._reconnect_attempts,
+                    "last_error": self._last_error,
+                }
+            finally:
+                self._lock.release()
+
         connected = self.ensure_connected()
         with self._lock:
             term = self._mt5.terminal_info() if (self._mt5 and connected) else None
@@ -912,7 +956,7 @@ def create_http_server(
             qs = parse_qs(parsed.query)
 
             if path == "/health":
-                st = service.get_status()
+                st = service.get_status(nonblocking=True)
                 self._send_json(
                     200,
                     {
@@ -928,7 +972,7 @@ def create_http_server(
                 return
 
             routes: Dict[str, Callable[[], Tuple[int, Dict[str, Any]]]] = {
-                "/api/mt5/status": service.get_status,
+                "/api/mt5/status": lambda: (200, service.get_status(nonblocking=True)),
                 "/api/mt5/account": service.get_account_info,
                 "/api/mt5/symbols": lambda: service.get_symbols(
                     limit=int(qs.get("limit", ["80"])[0]),
@@ -946,7 +990,7 @@ def create_http_server(
             }
 
             if path == "/api/mt5/status":
-                self._send_json(200, service.get_status())
+                self._send_json(200, service.get_status(nonblocking=True))
                 return
 
             handler = routes.get(path)
@@ -988,8 +1032,8 @@ def main() -> None:
     token = load_or_create_token()
     config = BridgeConfig(host="127.0.0.1", port=port, token=token)
     service = MT5BridgeService(logger=logger)
-    service.start_monitor()
     server = create_http_server(service, config)
+    service.start_monitor(wait_initial=False)
     logger.info("Exness MT5 Bridge listening strictly on http://%s:%s", config.host, config.port)
     try:
         server.serve_forever()

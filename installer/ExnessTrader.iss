@@ -38,6 +38,7 @@ Source: "..\dist-server\server.cjs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\package.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\scripts\start-trader.bat"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\scripts\launch-trader.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\stop-trader.bat"; DestDir: "{app}\scripts"; Flags: ignoreversion
 ; Configuration template (never overwrite existing user settings)
 Source: "..\config\bridge.env.example"; DestDir: "{localappdata}\ExnessMT5Trader"; DestName: "bridge.env"; Flags: onlyifdoesntexist uninsneveruninstall
@@ -61,12 +62,25 @@ Filename: "{app}\scripts\stop-trader.bat"; Flags: runhidden; RunOnceId: "StopExn
 function IsMT5Installed(): Boolean;
 var
   pf64: String;
+  pf32: String;
+  localProg: String;
 begin
   pf64 := ExpandConstant('{pf64}');
+  pf32 := ExpandConstant('{pf32}');
+  localProg := ExpandConstant('{localappdata}\Programs');
   Result :=
     FileExists(pf64 + '\MetaTrader 5 EXNESS\terminal64.exe') or
     FileExists(pf64 + '\Exness\MetaTrader 5\terminal64.exe') or
+    FileExists(pf64 + '\Exness MetaTrader 5\terminal64.exe') or
     FileExists(pf64 + '\MetaTrader 5\terminal64.exe') or
+    FileExists(pf32 + '\MetaTrader 5 EXNESS\terminal64.exe') or
+    FileExists(pf32 + '\Exness\MetaTrader 5\terminal64.exe') or
+    FileExists(pf32 + '\Exness MetaTrader 5\terminal64.exe') or
+    FileExists(pf32 + '\MetaTrader 5\terminal64.exe') or
+    FileExists(localProg + '\MetaTrader 5 EXNESS\terminal64.exe') or
+    FileExists(localProg + '\Exness\MetaTrader 5\terminal64.exe') or
+    FileExists(localProg + '\Exness MetaTrader 5\terminal64.exe') or
+    FileExists(localProg + '\MetaTrader 5\terminal64.exe') or
     RegKeyExists(HKCU, 'Software\MetaQuotes\Terminal');
 end;
 

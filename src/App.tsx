@@ -238,10 +238,29 @@ export function App() {
     (async () => {
       try {
         const health = await bridgeClientRef.current.checkHealth();
-        if (!cancelled && health.ok && health.mt5_connected) {
+        if (cancelled || !health.ok) return;
+        if (health.mt5_connected) {
           setDataSourceMode('LIVE_MT5');
           appendLog('Connected to local Windows MT5 Bridge', 'success', 'check');
           await syncFromLiveBridge();
+        } else {
+          try {
+            const status = await bridgeClientRef.current.getStatus();
+            if (!cancelled) {
+              setBridgeStatus(status);
+              const detail =
+                status.lastError ||
+                'Exness MetaTrader 5 terminal is not running or not signed in.';
+              setBridgeError(detail);
+              appendLog(
+                `Local MT5 Bridge active on 127.0.0.1:18765 — ${detail} Running in Simulated Preview until MT5 is signed in.`,
+                'warning',
+                'stop'
+              );
+            }
+          } catch {
+            // Keep preview clean if authenticated status probe fails
+          }
         }
       } catch {
         // Stay cleanly in Preview Simulation mode when no local Windows bridge is running

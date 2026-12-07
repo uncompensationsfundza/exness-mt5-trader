@@ -22,6 +22,47 @@ const ALLOWED_BRIDGE_PATHS = new Set([
   '/api/mt5/position/close',
 ]);
 
+const LOG_DIR = process.env.LOCALAPPDATA
+  ? path.join(process.env.LOCALAPPDATA, 'ExnessMT5Trader', 'logs')
+  : path.join(os.homedir(), '.exness_mt5_trader', 'logs');
+const LOG_FILE = path.join(LOG_DIR, 'dashboard.log');
+
+function writeLog(level: 'INFO' | 'WARN' | 'ERROR', message: string): void {
+  const line = `${new Date().toISOString()} [${level}] ${message}`;
+  if (level === 'ERROR') {
+    console.error(line);
+  } else {
+    console.log(line);
+  }
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.appendFileSync(LOG_FILE, `${line}\n`, 'utf8');
+  } catch {
+    // Ignore file-logging errors if directory is read-only
+  }
+}
+
+function resolveAppRoot(): string {
+  const candidates: string[] = [];
+  if (process.env.APP_DIR && process.env.APP_DIR.trim()) {
+    candidates.push(path.resolve(process.env.APP_DIR.trim()));
+  }
+  if (typeof __dirname === 'string' && __dirname) {
+    candidates.push(__dirname);
+  }
+  if (process.argv[1]) {
+    candidates.push(path.dirname(path.resolve(process.argv[1])));
+  }
+  candidates.push(process.cwd());
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'dist', 'index.html'))) {
+      return candidate;
+    }
+  }
+  return candidates[0] || process.cwd();
+}
+
 function readLocalBridgeToken(): string {
   if (process.env.MT5_BRIDGE_TOKEN) {
     return process.env.MT5_BRIDGE_TOKEN.trim();
@@ -46,7 +87,25 @@ function readLocalBridgeToken(): string {
   return '';
 }
 
+const appRoot = resolveAppRoot();
+const distDir = path.join(appRoot, 'dist');
+const indexHtmlPath = path.join(distDir, 'index.html');
+const distReady = fs.existsSync(indexHtmlPath);
+
 app.use(express.json({ limit: '1mb' }));
+
+// Local dashboard server readiness endpoint (port 3000)
+app.get('/health', (_req, res) => {
+  res.status(distReady ? 200 : 503).json({
+    ok: distReady,
+    service: 'exness-mt5-trader-dashboard',
+    host: HOST,
+    port: PORT,
+    bridgeOrigin: BRIDGE_ORIGIN,
+    appRoot,
+    distReady,
+  });
+});
 
 // Authenticated local proxy strictly pinned to 127.0.0.1:<BRIDGE_PORT> and allowlisted endpoints
 app.use('/api/bridge', async (req, res) => {
@@ -83,14 +142,40 @@ app.use('/api/bridge', async (req, res) => {
 });
 
 // Serve built production frontend in packaged desktop mode
-const distDir = path.resolve(process.cwd(), 'dist');
-if (fs.existsSync(distDir)) {
+if (distReady) {
   app.use(express.static(distDir));
   app.get('*', (_req, res) => {
-    res.sendFile(path.join(distDir, 'index.html'));
+    res.sendFile(indexHtmlPath);
+  });
+} else {
+  writeLog('ERROR', `Frontend bundle missing at ${indexHtmlPath} (appRoot=${appRoot}, cwd=${process.cwd()})`);
+  app.get('*', (_req, res) => {
+    res.status(500).send(
+      `Exness MT5 Trader frontend assets were not found at "${distDir}". Reinstall Exness MT5 Trader or verify the dist directory.`
+    );
   });
 }
 
-app.listen(PORT, HOST, () => {
-  console.log(`Exness MT5 Trader Desktop UI listening on http://${HOST}:${PORT}`);
+process.on('uncaughtException', (err) => {
+  writeLog('ERROR', `Uncaught exception: ${err.stack || err.message}`);
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  writeLog('ERROR', `Unhandled rejection: ${String(reason)}`);
+});
+
+const server = app.listen(PORT, HOST, () => {
+  writeLog(
+    'INFO',
+    `Exness MT5 Trader Desktop UI listening on http://${HOST}:${PORT} (bridge=${BRIDGE_ORIGIN}, appRoot=${appRoot}, distReady=${distReady})`
+  );
+});
+
+server.on('error', (err: NodeJS.ErrnoException) => {
+  writeLog(
+    'ERROR',
+    `Failed to bind desktop server on http://${HOST}:${PORT}: ${err.code || 'ERR'} ${err.message}`
+  );
+  process.exit(1);
 });

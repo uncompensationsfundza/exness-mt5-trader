@@ -482,9 +482,19 @@ class TestMT5Bridge(unittest.TestCase):
         self.assertIn("ExnessTrader-Setup-1.0.0.exe.sha256", wf)
 
         start_bat = (ROOT_DIR / "scripts" / "start-trader.bat").read_text(encoding="utf-8")
+        self.assertIn("launch-trader.ps1", start_bat)
         self.assertIn("18765", start_bat)
-        self.assertIn("/api/mt5/status", start_bat)
-        self.assertIn("Bearer", start_bat)
+
+        launch_ps1_path = ROOT_DIR / "scripts" / "launch-trader.ps1"
+        self.assertTrue(launch_ps1_path.exists())
+        launch_ps1 = launch_ps1_path.read_text(encoding="utf-8")
+        self.assertIn("18765", launch_ps1)
+        self.assertIn("/api/mt5/status", launch_ps1)
+        self.assertIn("Bearer", launch_ps1)
+        self.assertIn("MT5_TERMINAL_PATH", launch_ps1)
+        self.assertIn("terminal64.exe", launch_ps1)
+        self.assertIn("reusing existing instance", launch_ps1)
+        self.assertIn("launch-trader.ps1", iss)
         self.assertTrue((ROOT_DIR / "scripts" / "stop-trader.bat").exists())
         self.assertTrue((ROOT_DIR / "bridge" / "mt5_bridge.spec").exists())
 
@@ -511,6 +521,7 @@ class TestMT5Bridge(unittest.TestCase):
             ROOT_DIR / ".env.example",
             ROOT_DIR / "config" / "bridge.env.example",
             ROOT_DIR / "scripts" / "start-trader.bat",
+            ROOT_DIR / "scripts" / "launch-trader.ps1",
             ROOT_DIR / "src" / "App.tsx",
         ]
         for file_path in files_to_check:
@@ -520,6 +531,43 @@ class TestMT5Bridge(unittest.TestCase):
                 re.search(r"(?<!1)8765", content),
                 f"Found obsolete 8765 reference in {file_path}",
             )
+
+    def test_12_nonblocking_health_and_status_during_mt5_lock(self) -> None:
+        # Simulate slow mt5.initialize() holding service._lock
+        slow_mock = MockMT5()
+        slow_service = br.MT5BridgeService(mt5_module=slow_mock, reconnect_interval_sec=5.0)
+        cfg = br.BridgeConfig(host="127.0.0.1", port=0, token=self.token)
+        srv = br.create_http_server(slow_service, cfg)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            t0 = time.monotonic()
+            slow_service.start_monitor(wait_initial=False)
+            self.assertLess(time.monotonic() - t0, 0.25)
+
+            slow_mock.fail_init = True
+            with slow_service._lock:
+                start = time.monotonic()
+                req_h = urllib.request.Request(f"http://127.0.0.1:{port}/health")
+                with urllib.request.urlopen(req_h, timeout=1) as resp_h:
+                    health_body = json.loads(resp_h.read().decode("utf-8"))
+                self.assertEqual(resp_h.status, 200)
+                self.assertTrue(health_body["ok"])
+
+                req_s = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/mt5/status",
+                    headers={"Authorization": f"Bearer {self.token}"},
+                )
+                with urllib.request.urlopen(req_s, timeout=1) as resp_s:
+                    status_body = json.loads(resp_s.read().decode("utf-8"))
+                self.assertEqual(resp_s.status, 200)
+                self.assertTrue(status_body["bridge_running"])
+                self.assertLess(time.monotonic() - start, 0.5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            slow_service.stop()
 
 
 if __name__ == "__main__":
