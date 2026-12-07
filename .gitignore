@@ -1,0 +1,15 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+dist-installer/
+dist-server/
+runtime/
+bridge/dist/
+bridge/build/
+__pycache__/
+*.pyc

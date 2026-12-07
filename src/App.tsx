@@ -1,0 +1,1716 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  BarChart2,
+  Briefcase,
+  Check,
+  CheckCircle2,
+  Clock,
+  FileText,
+  Link2,
+  Maximize2,
+  Minimize2,
+  Minus,
+  OctagonAlert,
+  RefreshCw,
+  Rocket,
+  Search,
+  Settings as SettingsIcon,
+  ShieldAlert,
+  Square,
+  TrendingUp,
+  User,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { AboutView } from './components/AboutView';
+import { CandlestickChart } from './components/CandlestickChart';
+import { ExnessMark } from './components/ExnessLogo';
+import { LogsView } from './components/LogsView';
+import { OpenTradesView } from './components/OpenTradesView';
+import { SettingsView } from './components/SettingsView';
+import { Sidebar } from './components/Sidebar';
+import {
+  INITIAL_LOGS,
+  INITIAL_MARKETS,
+  INITIAL_OPEN_TRADES,
+  INITIAL_SETTINGS,
+} from './data/initialMarketData';
+import { MT5BridgeClient } from './services/bridgeClient';
+import { calculateCompliantLotSize, evaluateMarketStrategy } from './services/strategyEngine';
+import {
+  AccountInfo,
+  ActivityLogItem,
+  BridgeStatus,
+  ClosedTrade,
+  DataSourceMode,
+  MarketSymbol,
+  NavTab,
+  OpenTrade,
+  OrderSide,
+  Timeframe,
+  TradingMode,
+  TradingSettings,
+  TradingStrategy,
+} from './types/trading';
+
+function formatTimestamp(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(
+    d.getMinutes()
+  )}:${pad(d.getSeconds())}`;
+}
+
+function formatClock(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} (GMT+2)`;
+}
+
+function calcSimTradeProfit(trade: OpenTrade, market: MarketSymbol): number {
+  const currentPrice = trade.type === 'BUY' ? market.bid : market.ask;
+  const priceDiff = trade.type === 'BUY' ? currentPrice - trade.entryPrice : trade.entryPrice - currentPrice;
+  if (market.category === 'Metals') {
+    return Number((priceDiff * trade.lots * 10).toFixed(2));
+  }
+  if (market.category === 'Forex') {
+    return Number(((priceDiff / market.pipSize) * trade.lots * 10).toFixed(2));
+  }
+  return Number((priceDiff * trade.lots * 0.1).toFixed(2));
+}
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [dataSourceMode, setDataSourceMode] = useState<DataSourceMode>('SIMULATION');
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
+  const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
+  const [bridgeConnecting, setBridgeConnecting] = useState(false);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
+
+  const [scannerEnabled, setScannerEnabled] = useState(true);
+  const [autoTrade, setAutoTrade] = useState(false);
+  const [emergencyStopped, setEmergencyStopped] = useState(false);
+
+  // DEMO is always default; switching to REAL requires explicit user confirmation
+  const [accountMode, setAccountMode] = useState<'DEMO' | 'REAL'>('DEMO');
+  const [realConfirmed, setRealConfirmed] = useState(false);
+  const [showRealConfirmModal, setShowRealConfirmModal] = useState(false);
+
+  // Simulated fallback state (explicitly labeled as SIMULATION when no bridge is connected)
+  const [simBalance, setSimBalance] = useState<number>(34.59);
+  const [liveAccount, setLiveAccount] = useState<AccountInfo | null>(null);
+
+  const [markets, setMarkets] = useState<MarketSymbol[]>(INITIAL_MARKETS);
+  const [totalAvailableSymbols, setTotalAvailableSymbols] = useState<number>(60);
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('XAUUSDm');
+  const [openTrades, setOpenTrades] = useState<OpenTrade[]>(INITIAL_OPEN_TRADES);
+  const [closedTrades, setClosedTrades] = useState<ClosedTrade[]>([]);
+  const [logs, setLogs] = useState<ActivityLogItem[]>(INITIAL_LOGS);
+  const [settings, setSettings] = useState<TradingSettings>(INITIAL_SETTINGS);
+  const [manualLots, setManualLots] = useState<number>(0.10);
+  const [isScanning, setIsScanning] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [clockText, setClockText] = useState<string>('09:29:12 (GMT+2)');
+
+  const bridgeClientRef = useRef<MT5BridgeClient>(new MT5BridgeClient());
+  const nextSimTradeIdRef = useRef<number>(3);
+  const autoTickCounterRef = useRef<number>(0);
+  const isPollingBridgeRef = useRef<boolean>(false);
+  const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
+
+  const appendLog = useCallback(
+    (
+      message: string,
+      level: ActivityLogItem['level'] = 'info',
+      iconType: ActivityLogItem['iconType'] = 'info'
+    ) => {
+      const now = new Date();
+      setLogs((prev) => [
+        {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: formatTimestamp(now),
+          level,
+          iconType,
+          message,
+        },
+        ...prev.slice(0, 149),
+      ]);
+    },
+    []
+  );
+
+  // Live GMT+2 clock
+  useEffect(() => {
+    const updateClock = () => setClockText(formatClock(new Date()));
+    updateClock();
+    const timer = setInterval(updateClock, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const activeMarket = useMemo(
+    () => markets.find((m) => m.symbol === selectedSymbol) ?? markets[0],
+    [markets, selectedSymbol]
+  );
+
+  // Sync full live snapshot from local MT5 Bridge
+  const syncFromLiveBridge = useCallback(async () => {
+    if (isPollingBridgeRef.current) return;
+    isPollingBridgeRef.current = true;
+    const client = bridgeClientRef.current;
+
+    try {
+      const status = await client.getStatus();
+      setBridgeStatus(status);
+
+      if (!status.mt5Connected) {
+        setAutoTrade(false);
+        setBridgeError(status.lastError || 'MetaTrader 5 terminal is disconnected');
+        return;
+      }
+
+      const [acct, symResp, positions, history] = await Promise.all([
+        client.getAccount(),
+        client.getSymbols(60),
+        client.getPositions(),
+        client.getHistory(7),
+      ]);
+
+      setLiveAccount(acct);
+      setOpenTrades(positions);
+      setClosedTrades(history);
+      setTotalAvailableSymbols(symResp.totalAvailable);
+      setBridgeError(null);
+
+      const targetSymbol =
+        symResp.symbols.find((s) => s.symbol === selectedSymbol)?.symbol ||
+        symResp.symbols[0]?.symbol ||
+        selectedSymbol;
+
+      if (targetSymbol !== selectedSymbol) {
+        setSelectedSymbol(targetSymbol);
+      }
+
+      let activeCandles = [] as MarketSymbol['candles'];
+      try {
+        activeCandles = await client.getCandles(targetSymbol, settings.timeframe, 80);
+      } catch {
+        activeCandles = [];
+      }
+
+      setMarkets((prevMarkets) => {
+        const disabledSet = new Set(prevMarkets.filter((m) => m.enabled === false).map((m) => m.symbol));
+        return symResp.symbols.map((sym) => {
+          const prevSym = prevMarkets.find((p) => p.symbol === sym.symbol);
+          const candles =
+            sym.symbol === targetSymbol && activeCandles.length > 0
+              ? activeCandles
+              : prevSym?.candles || [];
+          const enriched: MarketSymbol = {
+            ...sym,
+            candles,
+            enabled: !disabledSet.has(sym.symbol),
+          };
+          const evalRes = evaluateMarketStrategy(enriched, settings);
+          return {
+            ...enriched,
+            confluenceScore: evalRes.score,
+            bias: evalRes.bias,
+          };
+        });
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lost connection to local MT5 bridge';
+      setBridgeError(msg);
+      if (autoTrade) {
+        setAutoTrade(false);
+        appendLog(`Bridge disconnect halted Auto Trade: ${msg}`, 'error', 'stop');
+      }
+    } finally {
+      isPollingBridgeRef.current = false;
+    }
+  }, [selectedSymbol, settings, autoTrade, appendLog]);
+
+  // Attempt automatic local bridge detection once on mount (silent if running in cloud preview)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const health = await bridgeClientRef.current.checkHealth();
+        if (!cancelled && health.ok && health.mt5_connected) {
+          setDataSourceMode('LIVE_MT5');
+          appendLog('Connected to local Windows MT5 Bridge', 'success', 'check');
+          await syncFromLiveBridge();
+        }
+      } catch {
+        // Stay cleanly in Preview Simulation mode when no local Windows bridge is running
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleConnectBridge = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setBridgeConnecting(true);
+    setBridgeError(null);
+
+    try {
+      const status = await bridgeClientRef.current.getStatus();
+      setBridgeStatus(status);
+      if (!status.mt5Connected) {
+        setBridgeError(status.lastError || 'Bridge reachable, but MT5 terminal is not logged in.');
+        appendLog(status.lastError || 'MT5 terminal not connected', 'warning', 'stop');
+      } else {
+        setDataSourceMode('LIVE_MT5');
+        setAutoTrade(false);
+        setRealConfirmed(false);
+        setAccountMode(status.accountMode === 'REAL' ? 'DEMO' : 'DEMO');
+        await syncFromLiveBridge();
+        setBridgeModalOpen(false);
+        appendLog(`Live MT5 Bridge Active (${status.server})`, 'success', 'check');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reach local MT5 bridge';
+      setBridgeError(msg);
+      appendLog(`Bridge connection failed: ${msg}`, 'error', 'stop');
+    } finally {
+      setBridgeConnecting(false);
+    }
+  };
+
+  const handleSwitchToSimulation = () => {
+    setAutoTrade(false);
+    setDataSourceMode('SIMULATION');
+    setLiveAccount(null);
+    setBridgeStatus(null);
+    setBridgeError(null);
+    setMarkets(INITIAL_MARKETS);
+    setOpenTrades(INITIAL_OPEN_TRADES);
+    setSelectedSymbol('XAUUSDm');
+    appendLog('Switched to Preview Simulation Mode (fabricated demo data)', 'info', 'info');
+  };
+
+  // Order execution (supports both LIVE_MT5 verified execution & SIMULATION fallback)
+  const executeOrder = useCallback(
+    async (symbolName: string, side: OrderSide, lots: number, source: 'MANUAL' | 'AUTO') => {
+      if (emergencyStopped && source === 'AUTO') {
+        return;
+      }
+
+      if (openTrades.length >= settings.maxOpenTrades) {
+        appendLog(
+          `Order Skipped: Max open trades (${settings.maxOpenTrades}) reached`,
+          'warning',
+          'stop'
+        );
+        return;
+      }
+
+      const market = markets.find((m) => m.symbol === symbolName);
+      if (!market) return;
+
+      if (market.tradable === false) {
+        appendLog(
+          `Order Rejected (${market.symbol}): ${market.untradableReason || 'Untradable'}`,
+          'error',
+          'stop'
+        );
+        return;
+      }
+
+      if (accountMode === 'REAL' && !realConfirmed) {
+        setShowRealConfirmModal(true);
+        appendLog('REAL mode order paused pending explicit user confirmation', 'warning', 'stop');
+        return;
+      }
+
+      const dedupeKey = `${symbolName}:${side}:${source}`;
+      if (inFlightOrderKeysRef.current.has(dedupeKey)) {
+        return;
+      }
+
+      if (dataSourceMode === 'LIVE_MT5') {
+        if (!bridgeStatus?.mt5Connected) {
+          appendLog('Order Blocked: MT5 Bridge disconnected', 'error', 'stop');
+          return;
+        }
+        inFlightOrderKeysRef.current.add(dedupeKey);
+        try {
+          const clientOrderId = `${dedupeKey}:${Date.now()}`;
+          const res = await bridgeClientRef.current.placeOrder({
+            symbol: symbolName,
+            side,
+            lots,
+            slPips: settings.stopLossPips,
+            tpPips: settings.takeProfitPips,
+            expectedMode: accountMode,
+            confirmReal: realConfirmed,
+            source,
+            clientOrderId,
+          });
+          appendLog(
+            `Verified ${res.side} #${res.position_ticket}: ${res.symbol} (${res.lots.toFixed(
+              2
+            )} lots) @ ${res.entry_price.toFixed(market.decimals)}`,
+            'success',
+            'check'
+          );
+          await syncFromLiveBridge();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Broker order rejected';
+          appendLog(`Order Rejected (${symbolName} ${side}): ${msg}`, 'error', 'stop');
+        } finally {
+          inFlightOrderKeysRef.current.delete(dedupeKey);
+        }
+        return;
+      }
+
+      // Preview Simulation Mode execution
+      const entryPrice = side === 'BUY' ? market.ask : market.bid;
+      const slDist = settings.stopLossPips * market.pipSize;
+      const tpDist = settings.takeProfitPips * market.pipSize;
+      const sl = Number(
+        (side === 'BUY' ? entryPrice - slDist : entryPrice + slDist).toFixed(market.decimals)
+      );
+      const tp = Number(
+        (side === 'BUY' ? entryPrice + tpDist : entryPrice - tpDist).toFixed(market.decimals)
+      );
+
+      const newTrade: OpenTrade = {
+        id: nextSimTradeIdRef.current++,
+        symbol: market.symbol,
+        type: side,
+        lots,
+        entryPrice: Number(entryPrice.toFixed(market.decimals)),
+        sl,
+        tp,
+        profit: Number((-(market.spreadPips * lots * 0.5)).toFixed(2)),
+        openedAt: formatTimestamp(new Date()),
+        source,
+      };
+
+      setOpenTrades((prev) => [newTrade, ...prev]);
+      appendLog(
+        `[SIM] ${source === 'MANUAL' ? 'Manual ' : ''}${side} Executed: ${
+          market.symbol
+        } (${lots.toFixed(2)} lots) @ ${entryPrice.toFixed(market.decimals)}`,
+        'success',
+        'check'
+      );
+    },
+    [
+      emergencyStopped,
+      openTrades.length,
+      settings.maxOpenTrades,
+      settings.stopLossPips,
+      settings.takeProfitPips,
+      markets,
+      accountMode,
+      realConfirmed,
+      dataSourceMode,
+      bridgeStatus?.mt5Connected,
+      appendLog,
+      syncFromLiveBridge,
+    ]
+  );
+
+  const handleManualTrade = (side: OrderSide) => {
+    setEmergencyStopped(false);
+    void executeOrder(activeMarket.symbol, side, manualLots, 'MANUAL');
+  };
+
+  const handleCloseTrade = useCallback(
+    async (tradeId: number, reason: ClosedTrade['closeReason'] = 'Manual Close') => {
+      if (dataSourceMode === 'LIVE_MT5') {
+        try {
+          const res = await bridgeClientRef.current.closePosition(tradeId);
+          appendLog(
+            `Closed MT5 Position #${res.ticket} @ ${res.close_price}`,
+            'success',
+            'order'
+          );
+          await syncFromLiveBridge();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Failed to close MT5 position';
+          appendLog(`Close Failed (#${tradeId}): ${msg}`, 'error', 'stop');
+        }
+        return;
+      }
+
+      setOpenTrades((prev) => {
+        const target = prev.find((t) => t.id === tradeId);
+        if (!target) return prev;
+        const mkt = markets.find((m) => m.symbol === target.symbol);
+        const closePrice = mkt ? (target.type === 'BUY' ? mkt.bid : mkt.ask) : target.entryPrice;
+
+        setSimBalance((b) => Number((b + target.profit).toFixed(2)));
+        setClosedTrades((hist) => [
+          {
+            ...target,
+            closePrice,
+            closedAt: formatTimestamp(new Date()),
+            closeReason: reason,
+          },
+          ...hist,
+        ]);
+
+        appendLog(
+          `[SIM] Closed #${target.id} ${target.symbol} ${target.type} (${
+            target.profit >= 0 ? '+' : ''
+          }${target.profit.toFixed(2)} USD)`,
+          target.profit >= 0 ? 'success' : 'warning',
+          'order'
+        );
+
+        return prev.filter((t) => t.id !== tradeId);
+      });
+    },
+    [dataSourceMode, markets, appendLog, syncFromLiveBridge]
+  );
+
+  const handleCloseAllTrades = useCallback(async () => {
+    if (openTrades.length === 0) return;
+    if (dataSourceMode === 'LIVE_MT5') {
+      for (const t of openTrades) {
+        await handleCloseTrade(t.id, 'Manual Close');
+      }
+      return;
+    }
+
+    let totalRealized = 0;
+    const nowStr = formatTimestamp(new Date());
+    const closedBatch: ClosedTrade[] = openTrades.map((t) => {
+      totalRealized += t.profit;
+      const mkt = markets.find((m) => m.symbol === t.symbol);
+      const closePrice = mkt ? (t.type === 'BUY' ? mkt.bid : mkt.ask) : t.entryPrice;
+      return { ...t, closePrice, closedAt: nowStr, closeReason: 'Manual Close' };
+    });
+
+    setSimBalance((b) => Number((b + totalRealized).toFixed(2)));
+    setClosedTrades((hist) => [...closedBatch, ...hist]);
+    setOpenTrades([]);
+    appendLog(
+      `[SIM] Closed all ${closedBatch.length} positions (${totalRealized >= 0 ? '+' : ''}${totalRealized.toFixed(
+        2
+      )} USD)`,
+      'info',
+      'stop'
+    );
+  }, [openTrades, dataSourceMode, markets, handleCloseTrade, appendLog]);
+
+  const handleAutoTradeOn = () => {
+    if (dataSourceMode === 'LIVE_MT5' && !bridgeStatus?.mt5Connected) {
+      appendLog('Cannot start Auto Trade: MT5 Bridge disconnected', 'error', 'stop');
+      return;
+    }
+    if (accountMode === 'REAL' && !realConfirmed) {
+      setShowRealConfirmModal(true);
+      return;
+    }
+    setEmergencyStopped(false);
+    if (!autoTrade) {
+      setAutoTrade(true);
+      appendLog(`Auto Trade Armed (${settings.strategy} · ${settings.timeframe})`, 'success', 'rocket');
+    }
+  };
+
+  const handleAutoTradeOff = () => {
+    if (autoTrade) {
+      setAutoTrade(false);
+      appendLog('Auto Trade Paused by User', 'warning', 'stop');
+    }
+  };
+
+  // Requirement §5: Emergency STOP halts automated entries & scanner submissions WITHOUT silently liquidating positions
+  const handleEmergencyStop = () => {
+    setAutoTrade(false);
+    setEmergencyStopped(true);
+    appendLog(
+      'EMERGENCY STOP ACTIVATED — Automated entries & scanner submissions halted (open positions preserved)',
+      'error',
+      'stop'
+    );
+  };
+
+  const handleRefreshScanner = async () => {
+    setIsScanning(true);
+    if (dataSourceMode === 'LIVE_MT5') {
+      appendLog('Refreshing live Exness MarketWatch symbols...', 'info', 'chart');
+      await syncFromLiveBridge();
+      setIsScanning(false);
+      return;
+    }
+
+    appendLog(`[SIM] Scanning Markets... ${totalAvailableSymbols} symbols evaluated`, 'info', 'chart');
+    setMarkets((prev) =>
+      prev.map((m) => {
+        const evalRes = evaluateMarketStrategy(m, settings);
+        return { ...m, confluenceScore: evalRes.score, bias: evalRes.bias };
+      })
+    );
+    setTimeout(() => setIsScanning(false), 450);
+  };
+
+  const toggleMarketEnabled = (symbol: string) => {
+    setMarkets((prev) =>
+      prev.map((m) => (m.symbol === symbol ? { ...m, enabled: m.enabled === false } : m))
+    );
+  };
+
+  const updateSetting = <K extends keyof TradingSettings>(key: K, value: TradingSettings[K]) => {
+    setSettings((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const requestSwitchAccountMode = (nextMode: 'DEMO' | 'REAL') => {
+    if (nextMode === 'DEMO') {
+      setAccountMode('DEMO');
+      setRealConfirmed(false);
+      appendLog('Account operating mode set to DEMO', 'info', 'info');
+      return;
+    }
+    setShowRealConfirmModal(true);
+  };
+
+  // Unified Polling / Simulation Loop
+  useEffect(() => {
+    if (dataSourceMode === 'LIVE_MT5') {
+      const interval = setInterval(async () => {
+        await syncFromLiveBridge();
+
+        if (autoTrade && !emergencyStopped && scannerEnabled && bridgeStatus?.mt5Connected) {
+          autoTickCounterRef.current += 1;
+          if (autoTickCounterRef.current % 3 === 0 && openTrades.length < settings.maxOpenTrades) {
+            for (const m of markets) {
+              const evalRes = evaluateMarketStrategy(m, settings);
+              const alreadyOpen = openTrades.some((t) => t.symbol === m.symbol);
+              if (evalRes.signal && !alreadyOpen) {
+                const lots = calculateCompliantLotSize(
+                  liveAccount?.balance ?? simBalance,
+                  settings.riskPerTrade,
+                  settings.stopLossPips,
+                  m,
+                  manualLots
+                );
+                appendLog(`Signal Detected: ${evalRes.signal} ${m.symbol} (${evalRes.reason})`, 'info', 'search');
+                await executeOrder(m.symbol, evalRes.signal, lots, 'AUTO');
+                break;
+              }
+            }
+          }
+        }
+      }, 2500);
+
+      return () => clearInterval(interval);
+    }
+
+    // Preview Simulation Loop (runs only when LIVE_MT5 bridge is not active)
+    const simInterval = setInterval(() => {
+      setMarkets((prevMarkets) => {
+        const updated = prevMarkets.map((mkt) => {
+          const jitter = (Math.random() - 0.485) * mkt.pipSize * 2.1;
+          const nextBid = Number(Math.max(mkt.pipSize, mkt.bid + jitter).toFixed(mkt.decimals));
+          const nextAsk = Number((nextBid + mkt.spreadPips * mkt.pipSize).toFixed(mkt.decimals));
+          const nextDayChange = Number((mkt.dayChange + jitter).toFixed(mkt.decimals));
+          const baseOpen = mkt.candles[0]?.open || nextBid;
+          const nextPct = Number((((nextBid - baseOpen) / baseOpen) * 100).toFixed(2));
+
+          const candles = [...mkt.candles];
+          const last = candles[candles.length - 1];
+          if (last) {
+            candles[candles.length - 1] = {
+              ...last,
+              close: nextBid,
+              high: Number(Math.max(last.high, nextBid).toFixed(mkt.decimals)),
+              low: Number(Math.min(last.low, nextBid).toFixed(mkt.decimals)),
+            };
+          }
+          const enriched = {
+            ...mkt,
+            bid: nextBid,
+            ask: nextAsk,
+            dayChange: nextDayChange,
+            dayChangePct: nextPct,
+            candles,
+          };
+          const evalRes = evaluateMarketStrategy(enriched, settings);
+          return {
+            ...enriched,
+            confluenceScore: evalRes.score,
+            bias: evalRes.bias,
+          };
+        });
+
+        setOpenTrades((prevTrades) =>
+          prevTrades.map((t) => {
+            const m = updated.find((x) => x.symbol === t.symbol);
+            if (!m) return t;
+            return {
+              ...t,
+              currentPrice: t.type === 'BUY' ? m.bid : m.ask,
+              profit: calcSimTradeProfit(t, m),
+            };
+          })
+        );
+
+        return updated;
+      });
+
+      if (autoTrade && !emergencyStopped && scannerEnabled) {
+        autoTickCounterRef.current += 1;
+        if (autoTickCounterRef.current % 6 === 0 && openTrades.length < settings.maxOpenTrades) {
+          const tradable = markets.filter((m) => m.enabled !== false && m.tradable !== false);
+          const candidate =
+            tradable.find((m) => evaluateMarketStrategy(m, settings).signal !== null) ?? tradable[0];
+          if (candidate) {
+            const evalRes = evaluateMarketStrategy(candidate, settings);
+            const side: OrderSide = evalRes.signal ?? 'BUY';
+            const lots = calculateCompliantLotSize(
+              simBalance,
+              settings.riskPerTrade,
+              settings.stopLossPips,
+              candidate,
+              manualLots
+            );
+            appendLog(
+              `[SIM] Signal Detected: ${side} ${candidate.symbol} (Confluence ${evalRes.score}/9)`,
+              'info',
+              'search'
+            );
+            void executeOrder(candidate.symbol, side, lots, 'AUTO');
+          }
+        }
+      }
+    }, 1500);
+
+    return () => clearInterval(simInterval);
+  }, [
+    dataSourceMode,
+    autoTrade,
+    emergencyStopped,
+    scannerEnabled,
+    bridgeStatus?.mt5Connected,
+    markets,
+    openTrades,
+    settings,
+    liveAccount?.balance,
+    simBalance,
+    manualLots,
+    syncFromLiveBridge,
+    executeOrder,
+    appendLog,
+  ]);
+
+  const totalFloatingPnL = useMemo(
+    () => openTrades.reduce((sum, t) => sum + t.profit, 0),
+    [openTrades]
+  );
+
+  const displayedAccount = useMemo(() => {
+    if (dataSourceMode === 'LIVE_MT5' && liveAccount) {
+      return {
+        login: String(liveAccount.login),
+        balance: liveAccount.balance,
+        equity: liveAccount.equity,
+        freeMargin: liveAccount.freeMargin,
+        leverage: `1:${liveAccount.leverage}`,
+        currency: liveAccount.currency,
+        tradeMode: liveAccount.tradeMode,
+      };
+    }
+    const eq = Number((simBalance + totalFloatingPnL).toFixed(2));
+    const used = Number(openTrades.reduce((s, t) => s + t.lots * 37.6, 0).toFixed(2));
+    return {
+      login: '477760915',
+      balance: simBalance,
+      equity: eq,
+      freeMargin: Number(Math.max(0, eq - used).toFixed(2)),
+      leverage: '1:200',
+      currency: 'USD',
+      tradeMode: accountMode,
+    };
+  }, [dataSourceMode, liveAccount, simBalance, totalFloatingPnL, openTrades, accountMode]);
+
+  const formatSymbolPrice = (sym: string, val: number) => {
+    const m = markets.find((x) => x.symbol === sym);
+    const dec = m ? m.decimals : 2;
+    return val.toLocaleString('en-US', {
+      minimumFractionDigits: dec,
+      maximumFractionDigits: dec,
+    });
+  };
+
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+      setIsFullscreen(true);
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+      setIsFullscreen(false);
+    }
+  };
+
+  const isLiveConnected = dataSourceMode === 'LIVE_MT5' && Boolean(bridgeStatus?.mt5Connected);
+
+  return (
+    <div className="min-h-screen bg-[#090d14] text-slate-100 flex flex-col justify-between select-none">
+      {/* Main Terminal Window Frame */}
+      <div className="flex-1 flex flex-col w-full bg-[#0e141e] border border-[#243044] shadow-2xl overflow-hidden">
+        {/* Top Window Title Bar */}
+        <header className="h-[58px] px-4 bg-gradient-to-b from-[#1a2230] to-[#111824] border-b border-[#28354a] flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <ExnessMark className="w-10 h-7 shrink-0" />
+            <div className="leading-tight">
+              <div className="flex items-center gap-2.5">
+                <h1 className="text-[20px] font-bold italic tracking-tight text-white whitespace-nowrap">
+                  Exness MT5 Trader
+                </h1>
+                <span
+                  className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${
+                    isLiveConnected
+                      ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-400/50 text-amber-300'
+                  }`}
+                >
+                  {isLiveConnected ? 'LIVE MT5 DATA' : 'SIMULATED PREVIEW'}
+                </span>
+              </div>
+              <p className="text-[11px] italic text-slate-300 tracking-wide whitespace-nowrap">
+                Smart • Automatic • Profitable
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setBridgeModalOpen(true)}
+              className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md border text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                isLiveConnected
+                  ? 'bg-gradient-to-b from-[#175031] to-[#0f3822] border-emerald-500/60 text-emerald-100 hover:brightness-110 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
+                  : 'bg-gradient-to-b from-[#2b3446] to-[#1c2331] border-amber-400/50 text-amber-200 hover:brightness-110'
+              }`}
+            >
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  isLiveConnected
+                    ? 'bg-[#22e066] shadow-[0_0_8px_#22e066]'
+                    : 'bg-amber-400 shadow-[0_0_8px_#fbbf24]'
+                }`}
+              />
+              <span>
+                {isLiveConnected ? 'Connected to MT5' : 'Connect MT5 Bridge'}
+              </span>
+            </button>
+
+            <div className="hidden sm:flex items-center gap-2 text-slate-400">
+              <button
+                type="button"
+                onClick={() => setActiveTab('dashboard')}
+                title="Dashboard"
+                className="p-1.5 rounded hover:bg-[#232e42] hover:text-white transition-colors cursor-pointer"
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                title="Toggle Fullscreen"
+                className="p-1.5 rounded hover:bg-[#232e42] hover:text-white transition-colors cursor-pointer"
+              >
+                {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('dashboard')}
+                title="Reset View"
+                className="p-1.5 rounded hover:bg-rose-600/80 hover:text-white transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Bridge Disconnect Error Banner if in Live mode & bridge drops */}
+        {dataSourceMode === 'LIVE_MT5' && bridgeError && (
+          <div className="px-4 py-1.5 bg-rose-950/80 border-b border-rose-500/40 flex items-center justify-between gap-2 text-xs text-rose-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>MT5 Bridge Disconnected: {bridgeError}. Automated entries paused while reconnecting...</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void syncFromLiveBridge()}
+              className="px-2.5 py-0.5 rounded bg-rose-800/70 hover:bg-rose-700 text-white font-medium cursor-pointer"
+            >
+              Retry Now
+            </button>
+          </div>
+        )}
+
+        {/* Body Area: Left Sidebar + Content */}
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <Sidebar
+            activeTab={activeTab}
+            onSelectTab={setActiveTab}
+            openTradeCount={openTrades.length}
+          />
+
+          <main className="flex-1 overflow-y-auto p-2.5 bg-[#0e141e]">
+            {activeTab === 'dashboard' && (
+              <div className="flex flex-col gap-2.5 h-full">
+                {/* TOP ROW: Account Information | Trading Controls | Market Scanner */}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5">
+                  {/* 1. Account Information */}
+                  <section className="xl:col-span-3 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between">
+                    <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#253145]">
+                      <div className="flex items-center gap-2">
+                        <User className="w-4 h-4 text-slate-300" />
+                        <h2 className="text-[13px] font-semibold text-white">Account Information</h2>
+                      </div>
+                      <span className="text-[10px] text-slate-400">
+                        {isLiveConnected ? 'MT5 Live' : 'Simulated'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5 text-[12px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Account #:</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono-num font-bold text-white">
+                            {displayedAccount.login}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              requestSwitchAccountMode(accountMode === 'DEMO' ? 'REAL' : 'DEMO')
+                            }
+                            title="Switch DEMO / REAL mode (REAL requires explicit confirmation)"
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide cursor-pointer ${
+                              displayedAccount.tradeMode === 'DEMO'
+                                ? 'bg-[#1c598c] text-sky-100 border border-sky-400/40'
+                                : 'bg-rose-700 text-rose-100 border border-rose-400/50'
+                            }`}
+                          >
+                            {displayedAccount.tradeMode}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Balance:</span>
+                        <span className="font-mono-num font-bold text-white">
+                          {displayedAccount.balance.toFixed(2)} {displayedAccount.currency}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Equity:</span>
+                        <span
+                          className={`font-mono-num font-bold ${
+                            displayedAccount.equity >= displayedAccount.balance
+                              ? 'text-white'
+                              : 'text-rose-300'
+                          }`}
+                        >
+                          {displayedAccount.equity.toFixed(2)} {displayedAccount.currency}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Free Margin:</span>
+                        <span className="font-mono-num font-bold text-white">
+                          {displayedAccount.freeMargin.toFixed(2)} {displayedAccount.currency}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Leverage:</span>
+                        <span className="font-mono-num font-bold text-white">
+                          {displayedAccount.leverage}
+                        </span>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* 2. Trading Controls (Auto Trade + Emergency Stop + Manual BUY / SELL) */}
+                  <section className="xl:col-span-6 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
+                    <div className="flex items-center justify-between gap-2 pb-2 mb-2.5 border-b border-[#253145]">
+                      <div className="flex items-center gap-2">
+                        <SettingsIcon className="w-4 h-4 text-slate-300" />
+                        <h2 className="text-[13px] font-semibold text-white">Trading Controls</h2>
+                      </div>
+                      <span className="text-[11px] font-mono-num text-slate-400">
+                        Active Pair: <strong className="text-amber-300">{activeMarket.symbol}</strong>
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3 flex-1">
+                      <div className="md:col-span-7 flex flex-col gap-2">
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={handleAutoTradeOn}
+                            className={`flex flex-col items-center justify-center gap-1 py-2 px-2 rounded-md border font-semibold text-xs transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.28)] ${
+                              autoTrade
+                                ? 'bg-gradient-to-b from-[#23df66] to-[#119a42] border-emerald-300 text-white ring-2 ring-emerald-400/50'
+                                : 'bg-gradient-to-b from-[#19bd53] to-[#0f8236] border-emerald-500/70 text-white hover:brightness-110'
+                            }`}
+                          >
+                            <TrendingUp className="w-4 h-4 stroke-[2.5]" />
+                            <span className="leading-tight">Auto Trade</span>
+                            <span className="leading-tight font-bold">ON</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={handleAutoTradeOff}
+                            className={`flex flex-col items-center justify-center gap-1 py-2 px-2 rounded-md border font-semibold text-xs transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] ${
+                              !autoTrade
+                                ? 'bg-gradient-to-b from-[#ec3b3b] to-[#b21818] border-rose-300/80 text-white ring-1 ring-rose-400/40'
+                                : 'bg-gradient-to-b from-[#d93030] to-[#9b1717] border-rose-500/70 text-white hover:brightness-110'
+                            }`}
+                          >
+                            <Square className="w-3.5 h-3.5 fill-white text-white" />
+                            <span className="leading-tight">Auto Trade</span>
+                            <span className="leading-tight font-bold">OFF</span>
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={handleEmergencyStop}
+                          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-gradient-to-b from-[#e02e2e] to-[#a81414] hover:brightness-110 active:scale-[0.99] border border-rose-400/70 text-white font-bold text-xs tracking-wide shadow-[inset_0_1px_0_rgba(255,255,255,0.22)] cursor-pointer transition-all"
+                        >
+                          <OctagonAlert className="w-4 h-4 fill-white text-[#a81414]" />
+                          <span>EMERGENCY STOP</span>
+                        </button>
+
+                        {/* Manual Buy & Sell Execution Controls */}
+                        <div className="grid grid-cols-12 gap-1.5 pt-0.5">
+                          <div className="col-span-4 flex flex-col justify-center bg-[#0d131d] border border-[#2d3b52] rounded px-2 py-1">
+                            <span className="text-[10px] text-slate-400 leading-none mb-0.5">Lots</span>
+                            <select
+                              value={manualLots}
+                              onChange={(e) => setManualLots(Number(e.target.value))}
+                              aria-label="Manual order lot size"
+                              className="bg-transparent text-xs font-mono-num font-semibold text-white focus:outline-none cursor-pointer"
+                            >
+                              {[0.01, 0.05, 0.10, 0.25, 0.50, 1.00].map((lot) => (
+                                <option key={lot} value={lot} className="bg-[#121925] text-white">
+                                  {lot.toFixed(2)}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleManualTrade('BUY')}
+                            className="col-span-4 flex flex-col items-center justify-center py-1.5 px-2 rounded-md bg-gradient-to-b from-[#1bc458] to-[#108639] hover:brightness-110 active:scale-[0.98] border border-emerald-400/70 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] cursor-pointer transition-all"
+                          >
+                            <span className="inline-flex items-center gap-1 text-[11px] font-bold tracking-wide leading-tight">
+                              <ArrowUpRight className="w-3.5 h-3.5 stroke-[2.5]" />
+                              <span>BUY</span>
+                            </span>
+                            <span className="text-[10px] font-mono-num text-emerald-100 leading-tight">
+                              {formatSymbolPrice(activeMarket.symbol, activeMarket.ask)}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleManualTrade('SELL')}
+                            className="col-span-4 flex flex-col items-center justify-center py-1.5 px-2 rounded-md bg-gradient-to-b from-[#e43838] to-[#ab1818] hover:brightness-110 active:scale-[0.98] border border-rose-400/70 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] cursor-pointer transition-all"
+                          >
+                            <span className="inline-flex items-center gap-1 text-[11px] font-bold tracking-wide leading-tight">
+                              <ArrowDownRight className="w-3.5 h-3.5 stroke-[2.5]" />
+                              <span>SELL</span>
+                            </span>
+                            <span className="text-[10px] font-mono-num text-rose-100 leading-tight">
+                              {formatSymbolPrice(activeMarket.symbol, activeMarket.bid)}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Right Column: Risk, Timeframe, Strategy & Status */}
+                      <div className="md:col-span-5 flex flex-col justify-between gap-2 text-xs">
+                        <div className="flex flex-col gap-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-300 whitespace-nowrap">Risk Per Trade:</span>
+                            <select
+                              value={settings.riskPerTrade}
+                              onChange={(e) => updateSetting('riskPerTrade', e.target.value)}
+                              className="w-[105px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
+                            >
+                              {['0.5%', '1%', '2%', '3%', '5%'].map((r) => (
+                                <option key={r} value={r}>{r}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-300 whitespace-nowrap">Timeframe:</span>
+                            <select
+                              value={settings.timeframe}
+                              onChange={(e) => updateSetting('timeframe', e.target.value as Timeframe)}
+                              className="w-[105px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+                            >
+                              {(['M1', 'M5', 'M15', 'M30', 'H1', 'H4'] as Timeframe[]).map((tf) => (
+                                <option key={tf} value={tf}>{tf}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-300 whitespace-nowrap">Strategy:</span>
+                            <select
+                              value={settings.strategy}
+                              onChange={(e) => updateSetting('strategy', e.target.value as TradingStrategy)}
+                              className="w-[105px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+                            >
+                              {(['Confluence', 'EMA Cross', 'Breakout', 'Scalping'] as TradingStrategy[]).map(
+                                (st) => (
+                                  <option key={st} value={st}>{st}</option>
+                                )
+                              )}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-1 text-xs font-medium">
+                          <CheckCircle2
+                            className={`w-4 h-4 shrink-0 ${
+                              emergencyStopped
+                                ? 'text-rose-400'
+                                : dataSourceMode === 'LIVE_MT5' && !bridgeStatus?.mt5Connected
+                                ? 'text-amber-400'
+                                : 'text-emerald-400'
+                            }`}
+                          />
+                          <span
+                            className={
+                              emergencyStopped
+                                ? 'text-rose-300'
+                                : dataSourceMode === 'LIVE_MT5' && !bridgeStatus?.mt5Connected
+                                ? 'text-amber-300'
+                                : 'text-emerald-400'
+                            }
+                          >
+                            {emergencyStopped
+                              ? 'Emergency Stop Triggered'
+                              : dataSourceMode === 'LIVE_MT5' && !bridgeStatus?.mt5Connected
+                              ? 'Reconnecting MT5 Bridge...'
+                              : autoTrade
+                              ? `Auto Trading Running (${accountMode})`
+                              : 'Bot Ready for Trading'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* 3. Market Scanner */}
+                  <section className="xl:col-span-3 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
+                    <div className="flex items-center justify-between pb-1.5 border-b border-[#253145]">
+                      <div className="flex items-center gap-2">
+                        <BarChart2 className="w-4 h-4 text-slate-300" />
+                        <h2 className="text-[13px] font-semibold text-white">Market Scanner</h2>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setScannerEnabled((s) => !s)}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                            scannerEnabled
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                              : 'bg-slate-700/40 text-slate-400 border border-slate-600/40'
+                          }`}
+                        >
+                          {scannerEnabled ? 'ON' : 'PAUSED'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRefreshScanner()}
+                          title="Refresh Markets Scan"
+                          className="p-1 rounded hover:bg-[#253247] text-emerald-400 cursor-pointer transition-colors"
+                        >
+                          <RefreshCw className={`w-4 h-4 ${isScanning ? 'animate-spin' : ''}`} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="text-right text-[11px] text-slate-400 py-1">
+                      {totalAvailableSymbols} Markets {scannerEnabled ? 'Scanning...' : 'Paused'}
+                    </div>
+
+                    <div className="flex flex-col divide-y divide-[#1f293a] max-h-[168px] overflow-y-auto">
+                      {markets.map((m) => {
+                        const isSelected = m.symbol === activeMarket.symbol;
+                        const isBull = m.bias === 'Bullish';
+                        const isBear = m.bias === 'Bearish';
+                        const isDisabled = m.enabled === false || m.tradable === false;
+                        return (
+                          <div
+                            key={m.symbol}
+                            className={`w-full flex items-center justify-between py-1.5 px-1.5 rounded text-xs transition-colors ${
+                              isSelected ? 'bg-[#232f44] text-white' : 'hover:bg-[#1c2536] text-slate-200'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSymbol(m.symbol)}
+                              className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <span
+                                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                  isDisabled
+                                    ? 'bg-slate-500'
+                                    : isBull
+                                    ? 'bg-[#19d25a] shadow-[0_0_6px_rgba(25,210,90,0.6)]'
+                                    : isBear
+                                    ? 'bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.6)]'
+                                    : 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.6)]'
+                                }`}
+                              />
+                              <span className="font-semibold truncate">{m.symbol}</span>
+                            </button>
+
+                            <div className="flex items-center gap-2 shrink-0 font-mono-num">
+                              <span className="text-slate-300">{m.confluenceScore}/9</span>
+                              <span
+                                title={m.untradableReason || undefined}
+                                className={`font-sans font-semibold w-[64px] text-right ${
+                                  isDisabled
+                                    ? 'text-slate-500'
+                                    : isBull
+                                    ? 'text-emerald-400'
+                                    : isBear
+                                    ? 'text-rose-400'
+                                    : 'text-amber-400'
+                                }`}
+                              >
+                                {m.tradable === false
+                                  ? 'Closed'
+                                  : isBull
+                                  ? 'Bullish ▲'
+                                  : isBear
+                                  ? 'Bearish ▼'
+                                  : 'Waiting ▬'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => toggleMarketEnabled(m.symbol)}
+                                title={m.enabled === false ? 'Enable auto-scan' : 'Disable auto-scan'}
+                                className="text-[10px] text-slate-400 hover:text-white px-1 cursor-pointer"
+                              >
+                                {m.enabled === false ? 'Off' : 'On'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                </div>
+
+                {/* MIDDLE ROW: Candlestick Chart | Quick Settings */}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5 flex-1 min-h-[260px]">
+                  <div className="xl:col-span-9 min-h-[255px]">
+                    <CandlestickChart
+                      market={activeMarket}
+                      timeframe={settings.timeframe}
+                      openTrades={openTrades}
+                    />
+                  </div>
+
+                  {/* Quick Settings Panel */}
+                  <section className="xl:col-span-3 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center gap-2 pb-2 mb-2.5 border-b border-[#253145]">
+                        <Wrench className="w-4 h-4 text-slate-300" />
+                        <h2 className="text-[13px] font-semibold text-white">Quick Settings</h2>
+                      </div>
+
+                      <div className="flex flex-col gap-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-300 whitespace-nowrap">Trading Mode:</span>
+                          <select
+                            value={settings.tradingMode}
+                            onChange={(e) =>
+                              updateSetting('tradingMode', e.target.value as TradingMode)
+                            }
+                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-emerald-400 font-medium focus:outline-none focus:border-amber-400 cursor-pointer"
+                          >
+                            <option value="Live Trading">Live Trading</option>
+                            <option value="Demo Simulation">Demo Simulation</option>
+                            <option value="Conservative">Conservative</option>
+                          </select>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-300 whitespace-nowrap">Symbols:</span>
+                          <select
+                            value={settings.symbolScope}
+                            onChange={(e) => updateSetting('symbolScope', e.target.value)}
+                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+                          >
+                            <option value="All Exness Markets">All Exness Markets</option>
+                            <option value="Forex & Gold Only">Forex &amp; Gold Only</option>
+                            <option value="Crypto Pairs Only">Crypto Pairs Only</option>
+                          </select>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-300 whitespace-nowrap">Max Open Trades:</span>
+                          <select
+                            value={settings.maxOpenTrades}
+                            onChange={(e) =>
+                              updateSetting('maxOpenTrades', Number(e.target.value))
+                            }
+                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
+                          >
+                            {[2, 3, 5, 8, 10, 15].map((n) => (
+                              <option key={n} value={n}>{n}</option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-300 whitespace-nowrap">Max Daily Loss:</span>
+                          <select
+                            value={settings.maxDailyLoss}
+                            onChange={(e) => updateSetting('maxDailyLoss', e.target.value)}
+                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
+                          >
+                            {['-2%', '-5%', '-10%', '-15%'].map((l) => (
+                              <option key={l} value={l}>{l}</option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-300 whitespace-nowrap">Take Profit:</span>
+                          <select
+                            value={settings.takeProfitPips}
+                            onChange={(e) =>
+                              updateSetting('takeProfitPips', Number(e.target.value))
+                            }
+                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
+                          >
+                            {[15, 25, 40, 50, 75, 100].map((p) => (
+                              <option key={p} value={p}>{p} pips</option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-300 whitespace-nowrap">Stop Loss:</span>
+                          <select
+                            value={settings.stopLossPips}
+                            onChange={(e) =>
+                              updateSetting('stopLossPips', Number(e.target.value))
+                            }
+                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
+                          >
+                            {[15, 25, 40, 50, 75, 100].map((p) => (
+                              <option key={p} value={p}>{p} pips</option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5 pt-2.5 mt-2 border-t border-[#253145]">
+                      {[
+                        { key: 'useTrendFilter' as const, label: 'Use Trend Filter (SMA/EMA)' },
+                        { key: 'useVolumeFilter' as const, label: 'Use Volume Filter' },
+                        { key: 'enableNewsFilter' as const, label: 'Enable News Filter' },
+                      ].map(({ key, label }) => {
+                        const checked = settings[key];
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => updateSetting(key, !checked)}
+                            className="flex items-center gap-2 text-left text-xs text-slate-200 hover:text-white cursor-pointer"
+                          >
+                            <span
+                              className={`w-4 h-4 rounded flex items-center justify-center border transition-colors shrink-0 ${
+                                checked
+                                  ? 'bg-[#19bd53] border-emerald-400 text-white'
+                                  : 'bg-[#0f1622] border-[#384863] text-transparent'
+                              }`}
+                            >
+                              <Check className="w-3 h-3 stroke-[3]" />
+                            </span>
+                            <span className="truncate">{label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                </div>
+
+                {/* BOTTOM ROW: Open Trades | Trading Activity Log */}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5">
+                  <section className="xl:col-span-7 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
+                    <div className="flex items-center justify-between pb-2 mb-1.5 border-b border-[#253145]">
+                      <div className="flex items-center gap-2">
+                        <Briefcase className="w-4 h-4 text-emerald-400" />
+                        <h2 className="text-[13px] font-semibold text-white">
+                          Open Trades ({openTrades.length})
+                        </h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('open-trades')}
+                        className="text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer transition-colors"
+                      >
+                        View All →
+                      </button>
+                    </div>
+
+                    {openTrades.length === 0 ? (
+                      <div className="py-6 text-center text-xs text-slate-400">
+                        No open trades. Click <strong className="text-emerald-400">BUY</strong> or{' '}
+                        <strong className="text-rose-400">SELL</strong> above to open a position.
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto max-h-[145px] overflow-y-auto">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className="text-slate-300 font-medium border-b border-[#253145]">
+                              <th className="py-1.5 px-2">#</th>
+                              <th className="py-1.5 px-2">Symbol</th>
+                              <th className="py-1.5 px-2">Type</th>
+                              <th className="py-1.5 px-2">Lots</th>
+                              <th className="py-1.5 px-2">Entry Price</th>
+                              <th className="py-1.5 px-2">SL</th>
+                              <th className="py-1.5 px-2">TP</th>
+                              <th className="py-1.5 px-2 text-right">Profit</th>
+                              <th className="py-1.5 px-2 text-right"></th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#1f293a] font-mono-num">
+                            {openTrades.map((t, index) => (
+                              <tr key={t.id} className="hover:bg-[#1d2638]/70 transition-colors">
+                                <td className="py-1.5 px-2 text-slate-300">{index + 1}</td>
+                                <td className="py-1.5 px-2 font-sans font-semibold text-white">
+                                  {t.symbol}
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 font-sans font-bold ${
+                                    t.type === 'BUY' ? 'text-emerald-400' : 'text-rose-400'
+                                  }`}
+                                >
+                                  {t.type}
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-200">{t.lots.toFixed(2)}</td>
+                                <td className="py-1.5 px-2 text-slate-200">
+                                  {formatSymbolPrice(t.symbol, t.entryPrice)}
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-300">
+                                  {t.sl > 0 ? formatSymbolPrice(t.symbol, t.sl) : '—'}
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-300">
+                                  {t.tp > 0 ? formatSymbolPrice(t.symbol, t.tp) : '—'}
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 text-right font-semibold ${
+                                    t.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                  }`}
+                                >
+                                  {t.profit >= 0 ? '+' : ''}
+                                  {t.profit.toFixed(2)}
+                                </td>
+                                <td className="py-1.5 px-1 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCloseTrade(t.id)}
+                                    title="Close Trade"
+                                    className="p-1 rounded hover:bg-rose-600/80 text-slate-400 hover:text-white transition-colors cursor-pointer"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="xl:col-span-5 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
+                    <div className="flex items-center justify-between pb-2 mb-1.5 border-b border-[#253145]">
+                      <div className="flex items-center gap-2">
+                        <FileText className="w-4 h-4 text-slate-300" />
+                        <h2 className="text-[13px] font-semibold text-white">Trading Activity Log</h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setLogs([])}
+                        className="px-2.5 py-0.5 rounded bg-[#222d3f] hover:bg-[#2d3b52] border border-[#3a4a66] text-[11px] font-medium text-slate-200 cursor-pointer transition-colors"
+                      >
+                        Clear Log
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5 max-h-[145px] overflow-y-auto pr-1 text-xs">
+                      {logs.length === 0 ? (
+                        <div className="py-6 text-center text-slate-500">Activity log cleared.</div>
+                      ) : (
+                        logs.map((entry) => (
+                          <div key={entry.id} className="flex items-center gap-2 leading-snug">
+                            {entry.level === 'success' ? (
+                              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
+                            ) : entry.level === 'warning' ? (
+                              <span className="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0" />
+                            ) : entry.level === 'error' ? (
+                              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shrink-0" />
+                            ) : (
+                              <span className="w-2.5 h-2.5 rounded-full bg-sky-500 text-[8px] font-bold text-slate-950 flex items-center justify-center shrink-0">
+                                i
+                              </span>
+                            )}
+
+                            <span className="font-mono-num text-slate-300 whitespace-nowrap text-[11px]">
+                              {entry.timestamp}
+                            </span>
+
+                            <span className="shrink-0">
+                              {entry.iconType === 'check' && (
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              )}
+                              {entry.iconType === 'search' && (
+                                <Search className="w-3.5 h-3.5 text-sky-400" />
+                              )}
+                              {entry.iconType === 'chart' && (
+                                <BarChart2 className="w-3.5 h-3.5 text-amber-400" />
+                              )}
+                              {entry.iconType === 'rocket' && (
+                                <Rocket className="w-3.5 h-3.5 text-rose-400" />
+                              )}
+                              {entry.iconType === 'stop' && (
+                                <OctagonAlert className="w-3.5 h-3.5 text-rose-400" />
+                              )}
+                              {entry.iconType === 'order' && (
+                                <Briefcase className="w-3.5 h-3.5 text-emerald-400" />
+                              )}
+                            </span>
+
+                            <span className="text-slate-100 truncate">{entry.message}</span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </section>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'open-trades' && (
+              <OpenTradesView
+                dataSourceMode={dataSourceMode}
+                openTrades={openTrades}
+                closedTrades={closedTrades}
+                markets={markets}
+                selectedSymbol={activeMarket.symbol}
+                onSelectSymbol={setSelectedSymbol}
+                manualLots={manualLots}
+                onChangeLots={setManualLots}
+                onManualTrade={handleManualTrade}
+                onCloseTrade={(id) => void handleCloseTrade(id, 'Manual Close')}
+                onCloseAllTrades={() => void handleCloseAllTrades()}
+              />
+            )}
+
+            {activeTab === 'settings' && (
+              <SettingsView
+                settings={settings}
+                onUpdateSettings={updateSetting}
+                onResetDefaults={() => {
+                  setSettings(INITIAL_SETTINGS);
+                  appendLog('Settings reset to defaults', 'info', 'info');
+                }}
+              />
+            )}
+
+            {activeTab === 'logs' && <LogsView logs={logs} onClearLogs={() => setLogs([])} />}
+
+            {activeTab === 'about' && <AboutView />}
+          </main>
+        </div>
+
+        {/* Bottom Status Footer Bar */}
+        <footer className="h-[38px] px-3.5 bg-gradient-to-b from-[#171f2d] to-[#0f1520] border-t border-[#28354a] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+          <div className="flex items-center gap-3 whitespace-nowrap">
+            <div className="flex items-center gap-1.5">
+              <BarChart2 className={`w-4 h-4 ${isLiveConnected ? 'text-emerald-400' : 'text-amber-400'}`} />
+              <span className="text-slate-300">
+                MT5 Bridge:{' '}
+                <strong className={isLiveConnected ? 'text-emerald-400' : 'text-amber-300'}>
+                  {isLiveConnected ? 'Active' : 'Simulation Fallback'}
+                </strong>
+              </span>
+            </div>
+            <span className="text-slate-600">|</span>
+            <span className="text-slate-200 font-mono-num">
+              Account: {displayedAccount.login} ({displayedAccount.tradeMode})
+            </span>
+          </div>
+
+          <div className="hidden md:flex items-center gap-3 whitespace-nowrap">
+            <div className="flex items-center gap-1.5">
+              <Activity className={`w-4 h-4 ${scannerEnabled ? 'text-emerald-400' : 'text-slate-500'}`} />
+              <span className="text-slate-300">
+                Scanner:{' '}
+                <strong className={scannerEnabled ? 'text-emerald-400' : 'text-slate-400'}>
+                  {scannerEnabled ? 'Active' : 'Paused'}
+                </strong>
+              </span>
+            </div>
+            <span className="text-slate-600">|</span>
+            <span className="text-slate-300">
+              Auto-Trade:{' '}
+              <strong
+                className={
+                  emergencyStopped
+                    ? 'text-rose-400'
+                    : autoTrade
+                    ? 'text-emerald-400'
+                    : 'text-amber-300'
+                }
+              >
+                {emergencyStopped ? 'Halted' : autoTrade ? 'Running' : 'Armed'}
+              </strong>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-3 whitespace-nowrap">
+            <div className="flex items-center gap-1.5 text-slate-300 font-mono-num">
+              <Clock className="w-3.5 h-3.5 text-slate-400" />
+              <span>{clockText}</span>
+            </div>
+            <div className="flex items-center gap-1.5 pl-2 border-l border-[#2a364b]">
+              <ExnessMark className="w-6 h-4" />
+              <span className="font-bold text-yellow-400 tracking-tight text-sm">exness</span>
+            </div>
+          </div>
+        </footer>
+      </div>
+
+      {/* Bridge Connection Modal */}
+      {bridgeModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#161e2b] border border-[#30405a] rounded-lg shadow-2xl p-5 flex flex-col gap-4">
+            <div className="flex items-center justify-between border-b border-[#253145] pb-2.5">
+              <div className="flex items-center gap-2">
+                <Link2 className="w-4 h-4 text-emerald-400" />
+                <h3 className="text-sm font-bold text-white">Local Windows MT5 Bridge Connection</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBridgeModalOpen(false)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              This dashboard connects through the local desktop proxy (<code className="text-slate-200">/api/bridge</code>) to{' '}
+              <code className="text-amber-300">ExnessMT5Bridge.exe</code> on{' '}
+              <code className="text-emerald-300">127.0.0.1:18765</code>. Bridge authentication is
+              handled server-side via your protected local token file—no tokens are exposed in the browser.
+            </p>
+
+            <form onSubmit={(e) => void handleConnectBridge(e)} className="flex flex-col gap-3 text-xs">
+              <div className="p-2.5 rounded bg-[#0d131d] border border-[#253145] text-[11px] text-slate-300 flex flex-col gap-1 font-mono-num">
+                <div>Proxy Route: <span className="text-slate-100">/api/bridge</span></div>
+                <div>Local Bridge: <span className="text-emerald-300">127.0.0.1:18765</span></div>
+              </div>
+
+              {bridgeError && (
+                <div className="p-2.5 rounded bg-rose-950/70 border border-rose-500/40 text-rose-200 text-[11px]">
+                  {bridgeError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#253145]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleSwitchToSimulation();
+                    setBridgeModalOpen(false);
+                  }}
+                  className="px-3 py-1.5 rounded bg-[#222d3f] hover:bg-[#2d3b52] text-slate-200 font-medium cursor-pointer"
+                >
+                  Use Preview Simulation
+                </button>
+                <button
+                  type="submit"
+                  disabled={bridgeConnecting}
+                  className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {bridgeConnecting ? 'Connecting...' : 'Connect to MT5 Bridge'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Explicit REAL Account Confirmation Modal (§5 Safety) */}
+      {showRealConfirmModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#161e2b] border border-rose-500/60 rounded-lg shadow-2xl p-5 flex flex-col gap-4">
+            <div className="flex items-center gap-2 text-rose-400 border-b border-[#253145] pb-2.5">
+              <ShieldAlert className="w-5 h-5" />
+              <h3 className="text-sm font-bold text-white">Confirm REAL Account Execution</h3>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              DEMO is the default safe operating mode. Enabling <strong>REAL</strong> mode authorizes
+              manual and automated orders on live funds when your MT5 terminal is logged into a REAL
+              Exness account. Verify your risk settings ({settings.riskPerTrade}, SL{' '}
+              {settings.stopLossPips} pips, TP {settings.takeProfitPips} pips) before continuing.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#253145] text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowRealConfirmModal(false);
+                  setAccountMode('DEMO');
+                  setRealConfirmed(false);
+                }}
+                className="px-3.5 py-1.5 rounded bg-[#222d3f] hover:bg-[#2d3b52] text-slate-200 font-medium cursor-pointer"
+              >
+                Keep DEMO Safe Mode
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountMode('REAL');
+                  setRealConfirmed(true);
+                  setShowRealConfirmModal(false);
+                  appendLog('User explicitly confirmed REAL account execution mode', 'warning', 'stop');
+                }}
+                className="px-4 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+              >
+                I Confirm — Enable REAL Mode
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

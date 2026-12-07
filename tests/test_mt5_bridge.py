@@ -1,0 +1,526 @@
+"""
+Automated test suite for Exness MT5 Trader Local Bridge & Packaging Configuration.
+Covers all required scenarios from Section 9 using a high-fidelity MockMT5 terminal.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR / "bridge"))
+
+import mt5_bridge as br  # noqa: E402
+
+
+class MockMT5:
+    """High-fidelity mock of the official MetaTrader5 Python package."""
+
+    TIMEFRAME_M1 = 1
+    TIMEFRAME_M5 = 5
+    TIMEFRAME_M15 = 15
+    TIMEFRAME_M30 = 30
+    TIMEFRAME_H1 = 16385
+    TIMEFRAME_H4 = 16388
+
+    def __init__(self) -> None:
+        self.initialized = False
+        self.connected = True
+        self.trade_allowed = True
+        self.fail_init = False
+        self.next_ticket = 5001
+        self.force_retcode: Optional[int] = None
+        self.force_comment: str = ""
+        self.account = SimpleNamespace(
+            login=477760915,
+            balance=500.00,
+            equity=500.00,
+            margin=0.00,
+            margin_free=500.00,
+            leverage=200,
+            currency="USD",
+            server="Exness-MT5Trial7",
+            company="Exness Technologies Ltd",
+            trade_mode=br.ACCOUNT_TRADE_MODE_DEMO,
+            trade_allowed=True,
+        )
+        self.symbols: Dict[str, Any] = {
+            "XAUUSDm": SimpleNamespace(
+                name="XAUUSDm",
+                description="Gold vs US Dollar",
+                path="Metals\\XAUUSDm",
+                digits=2,
+                point=0.01,
+                trade_tick_size=0.01,
+                volume_min=0.01,
+                volume_max=50.0,
+                volume_step=0.01,
+                trade_contract_size=100.0,
+                trade_stops_level=10,
+                filling_mode=br.SYMBOL_FILLING_IOC,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=True,
+                bid=2654.87,
+                ask=2655.07,
+            ),
+            "EURUSDm": SimpleNamespace(
+                name="EURUSDm",
+                description="Euro vs US Dollar",
+                path="Forex\\EURUSDm",
+                digits=5,
+                point=0.00001,
+                trade_tick_size=0.00001,
+                volume_min=0.01,
+                volume_max=100.0,
+                volume_step=0.01,
+                trade_contract_size=100000.0,
+                trade_stops_level=5,
+                filling_mode=br.SYMBOL_FILLING_FOK,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=True,
+                bid=1.16750,
+                ask=1.16760,
+            ),
+            "CLOSEDPAIRm": SimpleNamespace(
+                name="CLOSEDPAIRm",
+                description="Disabled Test Symbol",
+                path="Exotics\\CLOSEDPAIRm",
+                digits=5,
+                point=0.00001,
+                trade_tick_size=0.00001,
+                volume_min=0.01,
+                volume_max=10.0,
+                volume_step=0.01,
+                trade_contract_size=100000.0,
+                trade_stops_level=0,
+                filling_mode=br.SYMBOL_FILLING_IOC,
+                trade_mode=br.SYMBOL_TRADE_MODE_DISABLED,
+                visible=True,
+                bid=0.0,
+                ask=0.0,
+            ),
+        }
+        self.positions: List[Any] = []
+        self.deals: List[Any] = []
+        self._last_err = (1, "Success")
+
+    def initialize(self) -> bool:
+        if self.fail_init:
+            self._last_err = (-1, "Terminal not running")
+            return False
+        self.initialized = True
+        return True
+
+    def shutdown(self) -> None:
+        self.initialized = False
+
+    def last_error(self) -> Any:
+        return self._last_err
+
+    def terminal_info(self) -> Any:
+        if not self.initialized:
+            return None
+        return SimpleNamespace(connected=self.connected, trade_allowed=self.trade_allowed)
+
+    def account_info(self) -> Any:
+        if not self.initialized or not self.connected:
+            return None
+        return self.account
+
+    def symbols_get(self) -> List[Any]:
+        return list(self.symbols.values())
+
+    def symbol_info(self, symbol: str) -> Any:
+        return self.symbols.get(symbol)
+
+    def symbol_select(self, symbol: str, enable: bool) -> bool:
+        if symbol in self.symbols:
+            self.symbols[symbol].visible = enable
+            return True
+        return False
+
+    def symbol_info_tick(self, symbol: str) -> Any:
+        sym = self.symbols.get(symbol)
+        if not sym:
+            return None
+        return SimpleNamespace(bid=sym.bid, ask=sym.ask, time=int(time.time()))
+
+    def copy_rates_from_pos(self, symbol: str, timeframe: int, start: int, count: int) -> List[Dict[str, Any]]:
+        sym = self.symbols.get(symbol)
+        if not sym:
+            return []
+        base = sym.bid or 1.0
+        now = int(time.time())
+        rates = []
+        for i in range(count):
+            px = base - (count - i) * sym.point * 2
+            rates.append(
+                {
+                    "time": now - (count - i) * 900,
+                    "open": px,
+                    "high": px + sym.point * 5,
+                    "low": px - sym.point * 5,
+                    "close": px + sym.point * 2,
+                    "tick_volume": 120 + i,
+                }
+            )
+        return rates
+
+    def order_calc_margin(self, action: int, symbol: str, volume: float, price: float) -> float:
+        return round(volume * 150.0, 2)
+
+    def positions_get(self, symbol: Optional[str] = None, ticket: Optional[int] = None) -> List[Any]:
+        res = self.positions
+        if symbol:
+            res = [p for p in res if p.symbol == symbol]
+        if ticket is not None:
+            res = [p for p in res if p.ticket == ticket]
+        return list(res)
+
+    def history_deals_get(self, date_from: int, date_to: int) -> List[Any]:
+        return list(self.deals)
+
+    def order_send(self, request: Dict[str, Any]) -> Any:
+        if self.force_retcode is not None:
+            return SimpleNamespace(
+                retcode=self.force_retcode,
+                comment=self.force_comment or "Broker simulated rejection",
+                order=0,
+                deal=0,
+                price=0.0,
+            )
+
+        action = request["action"]
+        if action == br.TRADE_ACTION_SLTP:
+            ticket = request["position"]
+            for p in self.positions:
+                if p.ticket == ticket:
+                    p.sl = request["sl"]
+                    p.tp = request["tp"]
+                    return SimpleNamespace(retcode=br.TRADE_RETCODE_DONE, comment="Modified", order=ticket, deal=0, price=p.price_open)
+            return SimpleNamespace(retcode=br.TRADE_RETCODE_REJECT, comment="Position not found", order=0, deal=0, price=0.0)
+
+        if action == br.TRADE_ACTION_DEAL and "position" in request:
+            ticket = request["position"]
+            for idx, p in enumerate(self.positions):
+                if p.ticket == ticket:
+                    closed = self.positions.pop(idx)
+                    self.deals.append(
+                        SimpleNamespace(
+                            ticket=ticket + 1000,
+                            position_id=ticket,
+                            symbol=closed.symbol,
+                            entry=1,
+                            type=request["type"],
+                            volume=closed.volume,
+                            price=request["price"],
+                            profit=closed.profit,
+                            time=int(time.time()),
+                            comment="Closed",
+                        )
+                    )
+                    return SimpleNamespace(retcode=br.TRADE_RETCODE_DONE, comment="Closed", order=ticket, deal=ticket + 1000, price=request["price"])
+            return SimpleNamespace(retcode=br.TRADE_RETCODE_REJECT, comment="Position missing", order=0, deal=0, price=0.0)
+
+        ticket = self.next_ticket
+        self.next_ticket += 1
+        sym = self.symbols[request["symbol"]]
+        pos = SimpleNamespace(
+            ticket=ticket,
+            symbol=request["symbol"],
+            type=request["type"],
+            volume=request["volume"],
+            price_open=request["price"],
+            price_current=sym.bid if request["type"] == br.ORDER_TYPE_BUY else sym.ask,
+            sl=request["sl"],
+            tp=request["tp"],
+            profit=0.0,
+            swap=0.0,
+            time=int(time.time()),
+            comment=request.get("comment", ""),
+        )
+        self.positions.append(pos)
+        return SimpleNamespace(
+            retcode=br.TRADE_RETCODE_DONE,
+            comment="Request executed",
+            order=ticket,
+            deal=ticket + 100,
+            price=request["price"],
+        )
+
+
+class TestMT5Bridge(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mock_mt5 = MockMT5()
+        self.service = br.MT5BridgeService(mt5_module=self.mock_mt5, reconnect_interval_sec=0.1)
+        self.token = "test-secure-bridge-token-1234567890"
+        self.config = br.BridgeConfig(host="127.0.0.1", port=0, token=self.token)
+        self.server = br.create_http_server(self.service, self.config)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.service.start_monitor()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.service.stop()
+
+    def _req(
+        self, path: str, method: str = "GET", body: Optional[Dict[str, Any]] = None, auth: bool = True
+    ) -> tuple[int, Dict[str, Any]]:
+        url = f"http://127.0.0.1:{self.port}{path}"
+        headers = {"Content-Type": "application/json"}
+        if auth:
+            headers["Authorization"] = f"Bearer {self.token}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    def test_01_startup_auth_and_health(self) -> None:
+        code, health = self._req("/health", auth=False)
+        self.assertEqual(code, 200)
+        self.assertTrue(health["mt5_connected"])
+
+        unauth_code, _ = self._req("/api/mt5/account", auth=False)
+        self.assertEqual(unauth_code, 401)
+
+    def test_02_account_info_retrieval(self) -> None:
+        code, acct = self._req("/api/mt5/account")
+        self.assertEqual(code, 200)
+        self.assertEqual(acct["login"], 477760915)
+        self.assertEqual(acct["balance"], 500.00)
+        self.assertEqual(acct["trade_mode"], "DEMO")
+        self.assertEqual(acct["leverage"], 200)
+
+    def test_03_dynamic_symbol_discovery_and_prices(self) -> None:
+        code, data = self._req("/api/mt5/symbols")
+        self.assertEqual(code, 200)
+        by_name = {s["symbol"]: s for s in data["symbols"]}
+        self.assertIn("XAUUSDm", by_name)
+        self.assertTrue(by_name["XAUUSDm"]["tradable"])
+        self.assertEqual(by_name["XAUUSDm"]["bid"], 2654.87)
+        self.assertFalse(by_name["CLOSEDPAIRm"]["tradable"])
+        self.assertIn("disabled", by_name["CLOSEDPAIRm"]["untradable_reason"].lower())
+
+    def test_04_candle_retrieval_with_ema200(self) -> None:
+        code, data = self._req("/api/mt5/candles?symbol=XAUUSDm&timeframe=M15&count=40")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(data["candles"]), 40)
+        self.assertIn("ema200", data["candles"][-1])
+
+    def test_05_buy_sell_sl_tp_modify_and_close(self) -> None:
+        # BUY
+        code, buy_res = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={
+                "symbol": "XAUUSDm",
+                "side": "BUY",
+                "lots": 0.10,
+                "sl_pips": 25,
+                "tp_pips": 25,
+                "expected_mode": "DEMO",
+                "client_order_id": "buy-1",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(buy_res["verified"])
+        ticket = buy_res["position_ticket"]
+        self.assertGreater(buy_res["tp"], buy_res["entry_price"])
+        self.assertLess(buy_res["sl"], buy_res["entry_price"])
+
+        # Duplicate order idempotency check
+        dup_code, _ = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={
+                "symbol": "XAUUSDm",
+                "side": "BUY",
+                "lots": 0.10,
+                "expected_mode": "DEMO",
+                "client_order_id": "buy-1",
+            },
+        )
+        self.assertEqual(dup_code, 409)
+
+        # SELL
+        sell_code, sell_res = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={
+                "symbol": "EURUSDm",
+                "side": "SELL",
+                "lots": 0.10,
+                "sl_pips": 25,
+                "tp_pips": 25,
+                "expected_mode": "DEMO",
+                "client_order_id": "sell-1",
+            },
+        )
+        self.assertEqual(sell_code, 200)
+        self.assertLess(sell_res["tp"], sell_res["entry_price"])
+
+        # Retrieve positions
+        pos_code, pos_data = self._req("/api/mt5/positions")
+        self.assertEqual(pos_code, 200)
+        self.assertEqual(len(pos_data["positions"]), 2)
+
+        # Modify SL/TP
+        mod_code, mod_res = self._req(
+            "/api/mt5/position/modify",
+            method="POST",
+            body={"ticket": ticket, "sl": 2650.00, "tp": 2662.00},
+        )
+        self.assertEqual(mod_code, 200)
+        self.assertEqual(mod_res["sl"], 2650.00)
+
+        # Close position
+        close_code, close_res = self._req(
+            "/api/mt5/position/close", method="POST", body={"ticket": ticket}
+        )
+        self.assertEqual(close_code, 200)
+        self.assertEqual(close_res["status"], "closed")
+
+        # History retrieval
+        hist_code, hist_data = self._req("/api/mt5/history?days=7")
+        self.assertEqual(hist_code, 200)
+        self.assertEqual(len(hist_data["history"]), 1)
+
+    def test_06_invalid_volume_and_insufficient_margin(self) -> None:
+        bad_vol_code, bad_vol = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={"symbol": "XAUUSDm", "side": "BUY", "lots": 0.001, "expected_mode": "DEMO"},
+        )
+        self.assertEqual(bad_vol_code, 400)
+        self.assertEqual(bad_vol["retcode"], br.TRADE_RETCODE_INVALID_VOLUME)
+
+        no_money_code, no_money = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={"symbol": "XAUUSDm", "side": "BUY", "lots": 10.0, "expected_mode": "DEMO"},
+        )
+        self.assertEqual(no_money_code, 400)
+        self.assertEqual(no_money["retcode"], br.TRADE_RETCODE_NO_MONEY)
+
+    def test_07_broker_rejection_handling(self) -> None:
+        self.mock_mt5.force_retcode = br.TRADE_RETCODE_MARKET_CLOSED
+        self.mock_mt5.force_comment = "Market closed"
+        code, data = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={"symbol": "XAUUSDm", "side": "BUY", "lots": 0.10, "expected_mode": "DEMO"},
+        )
+        self.assertEqual(code, 422)
+        self.assertEqual(data["retcode"], br.TRADE_RETCODE_MARKET_CLOSED)
+
+    def test_08_demo_real_safety_protection(self) -> None:
+        # Simulate REAL MT5 account while UI expects DEMO -> blocked
+        self.mock_mt5.account.trade_mode = br.ACCOUNT_TRADE_MODE_REAL
+        code, data = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={"symbol": "XAUUSDm", "side": "BUY", "lots": 0.10, "expected_mode": "DEMO"},
+        )
+        self.assertEqual(code, 403)
+        self.assertIn("mismatch", data["error"].lower())
+
+        # REAL mode without explicit confirm_real -> blocked
+        code2, data2 = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={
+                "symbol": "XAUUSDm",
+                "side": "BUY",
+                "lots": 0.10,
+                "expected_mode": "REAL",
+                "confirm_real": False,
+            },
+        )
+        self.assertEqual(code2, 403)
+        self.assertIn("confirmation", data2["error"].lower())
+
+    def test_09_connection_drop_and_reconnection(self) -> None:
+        self.mock_mt5.connected = False
+        self.mock_mt5.fail_init = True
+        code, _ = self._req("/api/mt5/account")
+        self.assertEqual(code, 503)
+
+        self.mock_mt5.connected = True
+        self.mock_mt5.fail_init = False
+        time.sleep(0.25)
+        code2, acct2 = self._req("/api/mt5/account")
+        self.assertEqual(code2, 200)
+        self.assertEqual(acct2["login"], 477760915)
+
+    def test_10_installer_and_workflow_artifacts_present(self) -> None:
+        iss = (ROOT_DIR / "installer" / "ExnessTrader.iss").read_text(encoding="utf-8")
+        self.assertIn("OutputBaseFilename=ExnessTrader-Setup-1.0.0", iss)
+        self.assertIn("ExnessMT5Bridge.exe", iss)
+        self.assertIn("server.cjs", iss)
+        self.assertIn("IsMT5Installed", iss)
+
+        wf = (ROOT_DIR / ".github" / "workflows" / "build-windows-installer.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("windows-latest", wf)
+        self.assertIn("ExnessTrader-Setup-1.0.0.exe", wf)
+        self.assertIn("ExnessTrader-Setup-1.0.0.exe.sha256", wf)
+
+        start_bat = (ROOT_DIR / "scripts" / "start-trader.bat").read_text(encoding="utf-8")
+        self.assertIn("18765", start_bat)
+        self.assertIn("/api/mt5/status", start_bat)
+        self.assertIn("Bearer", start_bat)
+        self.assertTrue((ROOT_DIR / "scripts" / "stop-trader.bat").exists())
+        self.assertTrue((ROOT_DIR / "bridge" / "mt5_bridge.spec").exists())
+
+    def test_11_port_consistency_token_creation_and_authenticated_status(self) -> None:
+        import re
+        import tempfile
+
+        unauth_status, _ = self._req("/api/mt5/status", auth=False)
+        self.assertEqual(unauth_status, 401)
+        auth_status, status_body = self._req("/api/mt5/status", auth=True)
+        self.assertEqual(auth_status, 200)
+        self.assertTrue(status_body["bridge_running"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok_path = Path(tmpdir) / "bridge.token"
+            tok1 = br.load_or_create_token(tok_path)
+            tok2 = br.load_or_create_token(tok_path)
+            self.assertGreaterEqual(len(tok1), 32)
+            self.assertEqual(tok1, tok2)
+
+        files_to_check = [
+            ROOT_DIR / "bridge" / "mt5_bridge.py",
+            ROOT_DIR / "server.ts",
+            ROOT_DIR / ".env.example",
+            ROOT_DIR / "config" / "bridge.env.example",
+            ROOT_DIR / "scripts" / "start-trader.bat",
+            ROOT_DIR / "src" / "App.tsx",
+        ]
+        for file_path in files_to_check:
+            content = file_path.read_text(encoding="utf-8")
+            self.assertIn("18765", content, f"Missing 18765 in {file_path}")
+            self.assertIsNone(
+                re.search(r"(?<!1)8765", content),
+                f"Found obsolete 8765 reference in {file_path}",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

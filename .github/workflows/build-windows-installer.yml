@@ -1,0 +1,99 @@
+name: Build Windows x64 Installer
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            npm ci
+          } else {
+            npm install
+          }
+          python -m pip install --upgrade pip
+          python -m pip install -r bridge/requirements.txt
+
+      - name: Run TypeScript Lint & Automated Bridge Tests
+        run: |
+          npm run lint
+          python -m unittest discover -s tests -v
+
+      - name: Build Frontend & Bundle Desktop Server
+        run: |
+          npm run build
+          npx esbuild server.ts --bundle --platform=node --format=cjs --outfile=dist-server/server.cjs
+
+      - name: Stage Portable Node Runtime for Standalone Installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path runtime | Out-Null
+          $nodeExe = (Get-Command node).Source
+          Copy-Item -Path $nodeExe -Destination "runtime\node.exe" -Force
+
+      - name: Package Python MT5 Bridge with PyInstaller
+        working-directory: bridge
+        run: |
+          pyinstaller --noconfirm --clean mt5_bridge.spec
+          if (-not (Test-Path "dist\ExnessMT5Bridge.exe")) {
+            throw "ExnessMT5Bridge.exe was not generated"
+          }
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+
+      - name: Build Windows x64 Installer (ExnessTrader-Setup-1.0.0.exe)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup 6 compiler ISCC.exe not found at $iscc"
+          }
+          & $iscc "installer\ExnessTrader.iss"
+
+      - name: Verify Installer Integrity & Generate SHA-256
+        shell: pwsh
+        run: |
+          $exePath = "dist-installer\ExnessTrader-Setup-1.0.0.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected installer executable missing: $exePath"
+          }
+          $item = Get-Item $exePath
+          if ($item.Length -lt 1048576) {
+            throw "Installer size unexpectedly small: $($item.Length) bytes"
+          }
+          $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash
+          "$hash  ExnessTrader-Setup-1.0.0.exe" | Out-File -FilePath "dist-installer\ExnessTrader-Setup-1.0.0.exe.sha256" -Encoding ascii
+          Write-Host "Verified $exePath ($($item.Length) bytes, SHA256=$hash)"
+
+      - name: Upload Windows x64 Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExnessTrader-Setup-1.0.0-win64
+          path: |
+            dist-installer/ExnessTrader-Setup-1.0.0.exe
+            dist-installer/ExnessTrader-Setup-1.0.0.exe.sha256
+          if-no-files-found: error

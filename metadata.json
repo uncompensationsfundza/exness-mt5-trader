@@ -1,0 +1,6 @@
+{
+  "name": "Exness MT5 Trader",
+  "description": "Smart MT5 trading terminal for Exness markets featuring live candlestick charting, automated strategy confluence scanner, quick risk settings, and manual Buy/Sell order execution.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
