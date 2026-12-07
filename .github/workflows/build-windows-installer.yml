@@ -27,8 +27,15 @@ jobs:
       - name: Install Node Dependencies
         shell: pwsh
         run: |
-          npm install --legacy-peer-deps
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path "package-lock.json") {
+            npm ci --legacy-peer-deps
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            npm install --legacy-peer-deps
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm install --package-lock-only --legacy-peer-deps
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           if (-not (Test-Path "node_modules\.bin\vite.cmd")) {
             throw "vite binary missing from node_modules\.bin after npm install"
           }
@@ -57,7 +64,15 @@ jobs:
         run: |
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "dist\index.html")) {
+            throw "Frontend build output dist\index.html is missing"
+          }
           .\node_modules\.bin\esbuild.cmd server.ts --bundle --platform=node --format=cjs --outfile=dist-server/server.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "dist-server\server.cjs")) {
+            throw "Bundled server dist-server\server.cjs is missing"
+          }
+          node -c dist-server/server.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage Portable Node Runtime for Standalone Installer
