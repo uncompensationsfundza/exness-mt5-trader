@@ -4,9 +4,22 @@ export type OrderSide = 'BUY' | 'SELL';
 
 export type MarketBias = 'Bullish' | 'Bearish' | 'Waiting';
 
-export type Timeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4';
+export type Timeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1';
 
-export type TradingStrategy = 'Confluence' | 'EMA Cross' | 'Breakout' | 'Scalping';
+export type StrategyTimeframe = Timeframe;
+
+export type PivotTimeframe = 'M15' | 'M30' | 'H1' | 'H4' | 'D1';
+
+export type StopLossMethod = 'ATR_STRUCTURE' | 'ATR_MULTIPLIER' | 'FIXED_PIPS' | 'PIVOT_LEVEL';
+
+export type TakeProfitMethod = 'PIVOT_RR' | 'FIXED_RR' | 'FIXED_PIPS' | 'PIVOT_LEVEL';
+
+export type TradingStrategy =
+  | 'Confluence'
+  | 'EMA Cross'
+  | 'Breakout'
+  | 'Scalping'
+  | 'Pivot Engulfing';
 
 export type TradingMode = 'Live Trading' | 'Demo Simulation' | 'Conservative';
 
@@ -119,3 +132,42 @@ export interface BridgeStatus {
   reconnectAttempts: number;
   lastError: string | null;
 }
+
+export interface PivotEngulfingConfig {
+  entryTimeframe: StrategyTimeframe;
+  trendTimeframe: StrategyTimeframe;
+  pivotTimeframe: PivotTimeframe;
+  fastEmaPeriod: number;
+  slowEmaPeriod: number;
+  smaTrendPeriod: number;
+  smaSlopeLookback: number;
+  atrPeriod: number;
+  enableVolumeConfirmation: boolean;
+  volumeSmaPeriod: number;
+  minVolumeRatio: number;
+  requireEngulfingConfirmation: boolean;
+  minEmaSeparationAtr: number;
+  minSmaSlopeAtr: number;
+  minCandleRangeAtr: number;
+  minBodyToRangeRatio: number;
+  minEngulfBodyRatio: number;
+  stopLossMethod: StopLossMethod;
+  fixedStopLossPips: number;
+  slAtrBuffer: number;
+  slAtrMultiplier: number;
+  minSlAtr: number;
+  takeProfitMethod: TakeProfitMethod;
+  fixedTakeProfitPips: number;
+  rewardRiskRatio: number;
+  minNetRewardRisk: number;
+  riskPerTradePct: number;
+  tradingSymbols: string[];
+  allowBuy: boolean;
+  allowSell: boolean;
+  /**
+   * When true, the final bar in a live array is treated as still forming unless
+   * bar.isClosed === true explicitly confirms closure.
+   */
+  assumeLatestCandleForming: boolean;
+}
+

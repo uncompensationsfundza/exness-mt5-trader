@@ -1,4 +1,4 @@
-import { TradingSettings } from '../types/trading';
+import { PivotEngulfingConfig, TradingSettings } from '../types/trading';
 
 export interface PersistedSettingsPayload {
   version?: 1;
@@ -9,6 +9,7 @@ export interface PersistedSettingsPayload {
   scannerEnabled: boolean;
   disabledSymbols: string[];
   preferredAccountMode: 'DEMO' | 'REAL';
+  pivotEngulfing?: PivotEngulfingConfig;
 }
 
 export interface LoadSettingsResponse {
@@ -150,5 +151,11 @@ export function buildSettingsSnapshotKey(payload: Omit<PersistedSettingsPayload,
     scannerEnabled: payload.scannerEnabled,
     disabledSymbols: [...payload.disabledSymbols].sort(),
     preferredAccountMode: payload.preferredAccountMode,
+    pivotEngulfing: payload.pivotEngulfing
+      ? {
+          ...payload.pivotEngulfing,
+          tradingSymbols: [...payload.pivotEngulfing.tradingSymbols].sort(),
+        }
+      : undefined,
   });
 }

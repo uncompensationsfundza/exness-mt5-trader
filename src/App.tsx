@@ -47,22 +47,62 @@ import {
   PersistedSettingsPayload,
   savePersistedSettings,
 } from './services/settingsClient';
+import {
+  DEFAULT_PIVOT_ENGULFING_CONFIG,
+  evaluatePivotEngulfingForMarket,
+  StrategyEvaluationResult,
+  validatePivotEngulfingConfig,
+} from './services/pivotEngulfingStrategy';
 import { calculateCompliantLotSize, evaluateMarketStrategy } from './services/strategyEngine';
 import {
   AccountInfo,
   ActivityLogItem,
   BridgeStatus,
+  Candle,
   ClosedTrade,
   DataSourceMode,
   MarketSymbol,
   NavTab,
   OpenTrade,
   OrderSide,
+  PivotEngulfingConfig,
   Timeframe,
   TradingMode,
   TradingSettings,
   TradingStrategy,
 } from './types/trading';
+
+function evaluateSelectedStrategy(
+  mkt: MarketSymbol,
+  activeSettings: TradingSettings,
+  activePivotConfig: PivotEngulfingConfig,
+  trendCandlesMap: Record<string, Candle[]>,
+  accountBalance: number,
+  fallbackLots: number
+) {
+  if (activeSettings.strategy !== 'Pivot Engulfing') {
+    const evalRes = evaluateMarketStrategy(mkt, activeSettings);
+    return {
+      ...evalRes,
+      slPips: activeSettings.stopLossPips,
+      tpPips: activeSettings.takeProfitPips,
+      lots: calculateCompliantLotSize(
+        accountBalance,
+        activeSettings.riskPerTrade,
+        activeSettings.stopLossPips,
+        mkt,
+        fallbackLots
+      ),
+    };
+  }
+  return evaluatePivotEngulfingForMarket(
+    mkt,
+    activePivotConfig,
+    trendCandlesMap[mkt.symbol],
+    accountBalance,
+    fallbackLots
+  );
+}
 
 function formatTimestamp(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -116,6 +156,11 @@ export function App() {
   const [closedTrades, setClosedTrades] = useState<ClosedTrade[]>([]);
   const [logs, setLogs] = useState<ActivityLogItem[]>(INITIAL_LOGS);
   const [settings, setSettings] = useState<TradingSettings>(INITIAL_SETTINGS);
+  const [pivotEngulfing, setPivotEngulfing] = useState<PivotEngulfingConfig>(() => ({
+    ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+    tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
+  }));
+  const [pivotTrendCandles, setPivotTrendCandles] = useState<Record<string, Candle[]>>({});
   const [manualLots, setManualLots] = useState<number>(0.10);
   const [isScanning, setIsScanning] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -139,6 +184,8 @@ export function App() {
   const pendingUnsavedRef = useRef<boolean>(false);
   const selectedSymbolRef = useRef<string>(selectedSymbol);
   const settingsRef = useRef<TradingSettings>(settings);
+  const pivotEngulfingRef = useRef<PivotEngulfingConfig>(pivotEngulfing);
+  const pivotTrendCandlesRef = useRef<Record<string, Candle[]>>(pivotTrendCandles);
   const marketsRef = useRef<MarketSymbol[]>(markets);
   const openTradesRef = useRef<OpenTrade[]>(openTrades);
   const autoTradeRef = useRef<boolean>(autoTrade);
@@ -152,6 +199,8 @@ export function App() {
 
   selectedSymbolRef.current = selectedSymbol;
   settingsRef.current = settings;
+  pivotEngulfingRef.current = pivotEngulfing;
+  pivotTrendCandlesRef.current = pivotTrendCandles;
   marketsRef.current = markets;
   openTradesRef.current = openTrades;
   autoTradeRef.current = autoTrade;
@@ -199,6 +248,7 @@ export function App() {
     async (overrides?: {
       selectedSymbol?: string;
       settings?: TradingSettings;
+      pivotEngulfing?: PivotEngulfingConfig;
       disabledSymbols?: string[];
     }) => {
       if (isPollingBridgeRef.current) return;
@@ -206,6 +256,12 @@ export function App() {
       const client = bridgeClientRef.current;
       const activeSelectedSymbol = overrides?.selectedSymbol ?? selectedSymbolRef.current;
       const activeSettings = overrides?.settings ?? settingsRef.current;
+      const activePivot = overrides?.pivotEngulfing ?? pivotEngulfingRef.current;
+      const fetchTimeframe: Timeframe =
+        activeSettings.strategy === 'Pivot Engulfing'
+          ? activePivot.entryTimeframe
+          : activeSettings.timeframe;
+      const activeCandleLimit = activeSettings.strategy === 'Pivot Engulfing' ? 200 : 80;
       const initialDisabledSet = new Set(overrides?.disabledSymbols ?? []);
 
       try {
@@ -262,16 +318,32 @@ export function App() {
 
         let activeCandles: MarketSymbol['candles'] = [];
         try {
-          activeCandles = await client.getCandles(targetSymbol, activeSettings.timeframe, 80);
+          activeCandles = await client.getCandles(targetSymbol, fetchTimeframe, activeCandleLimit);
           lastCandleErrorKeyRef.current = '';
         } catch (err) {
-          const errKey = `${targetSymbol}:${activeSettings.timeframe}`;
+          const errKey = `${targetSymbol}:${fetchTimeframe}`;
           if (lastCandleErrorKeyRef.current !== errKey) {
             lastCandleErrorKeyRef.current = errKey;
             const msg = err instanceof Error ? err.message : 'No historical candles returned';
-            appendLog(`Chart data warning (${targetSymbol} ${activeSettings.timeframe}): ${msg}`, 'warning', 'chart');
+            appendLog(`Chart data warning (${targetSymbol} ${fetchTimeframe}): ${msg}`, 'warning', 'chart');
           }
           activeCandles = [];
+        }
+
+        let updatedTrendCandles = pivotTrendCandlesRef.current;
+        if (
+          activeSettings.strategy === 'Pivot Engulfing' &&
+          activePivot.trendTimeframe !== activePivot.entryTimeframe
+        ) {
+          try {
+            const trendBars = await client.getCandles(targetSymbol, activePivot.trendTimeframe, 200);
+            if (trendBars.length > 0) {
+              updatedTrendCandles = { ...updatedTrendCandles, [targetSymbol]: trendBars };
+              setPivotTrendCandles((prev) => ({ ...prev, [targetSymbol]: trendBars }));
+            }
+          } catch {
+            // Fall back smoothly to causal resampling of entry candles
+          }
         }
 
         // Refresh one secondary Market Scanner symbol's candles per poll so scanner scores stay live
@@ -285,15 +357,19 @@ export function App() {
           scannerCandleIdxRef.current = (idx + 1) % secondaryCandidates.length;
           secondarySymbol = secondaryCandidates[idx].symbol;
           try {
-            secondaryCandles = await client.getCandles(secondarySymbol, activeSettings.timeframe, 40);
+            secondaryCandles = await client.getCandles(
+              secondarySymbol,
+              fetchTimeframe,
+              activeSettings.strategy === 'Pivot Engulfing' ? 120 : 40
+            );
           } catch {
             secondaryCandles = [];
           }
         }
 
-        const timeframeChanged = lastLoadedTimeframeRef.current !== activeSettings.timeframe;
+        const timeframeChanged = lastLoadedTimeframeRef.current !== fetchTimeframe;
         if (activeCandles.length > 0) {
-          lastLoadedTimeframeRef.current = activeSettings.timeframe;
+          lastLoadedTimeframeRef.current = fetchTimeframe;
         }
 
         setMarkets((prevMarkets) => {
@@ -346,7 +422,14 @@ export function App() {
               candles,
               enabled: !disabledSet.has(sym.symbol),
             };
-            const evalRes = evaluateMarketStrategy(enriched, activeSettings);
+            const evalRes = evaluateSelectedStrategy(
+              enriched,
+              activeSettings,
+              activePivot,
+              updatedTrendCandles,
+              acct.balance,
+              manualLotsRef.current
+            );
             return {
               ...enriched,
               confluenceScore: evalRes.score,
@@ -373,7 +456,12 @@ export function App() {
     let cancelled = false;
     (async () => {
       let hydratedOverrides:
-        | { selectedSymbol: string; settings: TradingSettings; disabledSymbols: string[] }
+        | {
+            selectedSymbol: string;
+            settings: TradingSettings;
+            pivotEngulfing: PivotEngulfingConfig;
+            disabledSymbols: string[];
+          }
         | undefined;
 
       try {
@@ -383,12 +471,20 @@ export function App() {
         if (loaded?.exists && loaded.data) {
           const restored = loaded.data;
           const disabledSet = new Set(restored.disabledSymbols);
+          const restoredPivot = restored.pivotEngulfing
+            ? validatePivotEngulfingConfig(restored.pivotEngulfing).normalized
+            : {
+                ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+                tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
+              };
 
           selectedSymbolRef.current = restored.selectedSymbol;
           settingsRef.current = restored.settings;
+          pivotEngulfingRef.current = restoredPivot;
           hydratedOverrides = {
             selectedSymbol: restored.selectedSymbol,
             settings: restored.settings,
+            pivotEngulfing: restoredPivot,
             disabledSymbols: restored.disabledSymbols,
           };
 
@@ -399,12 +495,14 @@ export function App() {
             scannerEnabled: restored.scannerEnabled,
             disabledSymbols: restored.disabledSymbols,
             preferredAccountMode: restored.preferredAccountMode,
+            pivotEngulfing: restoredPivot,
           });
           lastSavedSnapshotRef.current = restoredSnapshotKey;
-          latestPayloadRef.current = restored;
+          latestPayloadRef.current = { ...restored, pivotEngulfing: restoredPivot };
           pendingUnsavedRef.current = false;
 
           setSettings(restored.settings);
+          setPivotEngulfing(restoredPivot);
           setManualLots(restored.manualLots);
           setSelectedSymbol(restored.selectedSymbol);
           setScannerEnabled(restored.scannerEnabled);
@@ -415,7 +513,14 @@ export function App() {
           setMarkets((prev) =>
             prev.map((m) => {
               const updatedMkt = { ...m, enabled: !disabledSet.has(m.symbol) };
-              const evalRes = evaluateMarketStrategy(updatedMkt, restored.settings);
+              const evalRes = evaluateSelectedStrategy(
+                updatedMkt,
+                restored.settings,
+                restoredPivot,
+                {},
+                simBalance,
+                restored.manualLots
+              );
               return { ...updatedMkt, confluenceScore: evalRes.score, bias: evalRes.bias };
             })
           );
@@ -426,7 +531,11 @@ export function App() {
             appendLog('Recovered saved settings from backup profile', 'warning', 'info');
           } else {
             appendLog(
-              `Restored saved settings (${restored.selectedSymbol} · ${restored.settings.timeframe} · ${restored.settings.strategy} · ${restored.manualLots.toFixed(2)} lots)`,
+              `Restored saved settings (${restored.selectedSymbol} · ${
+                restored.settings.strategy === 'Pivot Engulfing'
+                  ? restoredPivot.entryTimeframe
+                  : restored.settings.timeframe
+              } · ${restored.settings.strategy} · ${restored.manualLots.toFixed(2)} lots)`,
               'info',
               'check'
             );
@@ -439,6 +548,7 @@ export function App() {
             scannerEnabled: true,
             disabledSymbols: [],
             preferredAccountMode: 'DEMO',
+            pivotEngulfing: DEFAULT_PIVOT_ENGULFING_CONFIG,
           });
         }
       } catch {
@@ -529,7 +639,13 @@ export function App() {
 
   // Order execution (supports both LIVE_MT5 verified execution & SIMULATION fallback)
   const executeOrder = useCallback(
-    async (symbolName: string, side: OrderSide, lots: number, source: 'MANUAL' | 'AUTO') => {
+    async (
+      symbolName: string,
+      side: OrderSide,
+      lots: number,
+      source: 'MANUAL' | 'AUTO',
+      overrides?: { slPips?: number; tpPips?: number }
+    ) => {
       if (emergencyStopped && source === 'AUTO') {
         return;
       }
@@ -566,6 +682,9 @@ export function App() {
         return;
       }
 
+      const effectiveSlPips = overrides?.slPips ?? settings.stopLossPips;
+      const effectiveTpPips = overrides?.tpPips ?? settings.takeProfitPips;
+
       if (dataSourceMode === 'LIVE_MT5') {
         if (!bridgeStatus?.mt5Connected) {
           appendLog('Order Blocked: MT5 Bridge disconnected', 'error', 'stop');
@@ -578,8 +697,8 @@ export function App() {
             symbol: symbolName,
             side,
             lots,
-            slPips: settings.stopLossPips,
-            tpPips: settings.takeProfitPips,
+            slPips: effectiveSlPips,
+            tpPips: effectiveTpPips,
             expectedMode: accountMode,
             confirmReal: realConfirmed,
             source,
@@ -604,8 +723,8 @@ export function App() {
 
       // Preview Simulation Mode execution
       const entryPrice = side === 'BUY' ? market.ask : market.bid;
-      const slDist = settings.stopLossPips * market.pipSize;
-      const tpDist = settings.takeProfitPips * market.pipSize;
+      const slDist = effectiveSlPips * market.pipSize;
+      const tpDist = effectiveTpPips * market.pipSize;
       const sl = Number(
         (side === 'BUY' ? entryPrice - slDist : entryPrice + slDist).toFixed(market.decimals)
       );
@@ -747,7 +866,9 @@ export function App() {
     setEmergencyStopped(false);
     if (!autoTrade) {
       setAutoTrade(true);
-      appendLog(`Auto Trade Armed (${settings.strategy} · ${settings.timeframe})`, 'success', 'rocket');
+      const tfLabel =
+        settings.strategy === 'Pivot Engulfing' ? pivotEngulfing.entryTimeframe : settings.timeframe;
+      appendLog(`Auto Trade Armed (${settings.strategy} · ${tfLabel})`, 'success', 'rocket');
     }
   };
 
@@ -779,9 +900,17 @@ export function App() {
     }
 
     appendLog(`[SIM] Scanning Markets... ${totalAvailableSymbols} symbols evaluated`, 'info', 'chart');
+    const bal = liveAccount?.balance ?? simBalance;
     setMarkets((prev) =>
       prev.map((m) => {
-        const evalRes = evaluateMarketStrategy(m, settings);
+        const evalRes = evaluateSelectedStrategy(
+          m,
+          settings,
+          pivotEngulfing,
+          pivotTrendCandles,
+          bal,
+          manualLots
+        );
         return { ...m, confluenceScore: evalRes.score, bias: evalRes.bias };
       })
     );
@@ -797,6 +926,36 @@ export function App() {
   const updateSetting = <K extends keyof TradingSettings>(key: K, value: TradingSettings[K]) => {
     setSettings((prev) => ({ ...prev, [key]: value }));
   };
+
+  const updatePivotSetting = <K extends keyof PivotEngulfingConfig>(
+    key: K,
+    value: PivotEngulfingConfig[K]
+  ) => {
+    setPivotEngulfing((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const pivotValidation = useMemo(
+    () => validatePivotEngulfingConfig(pivotEngulfing),
+    [pivotEngulfing]
+  );
+
+  // Immediately re-evaluate scanner scores & biases on settings change (never places any trade)
+  useEffect(() => {
+    const bal = liveAccountRef.current?.balance ?? simBalance;
+    setMarkets((prev) =>
+      prev.map((m) => {
+        const evalRes = evaluateSelectedStrategy(
+          m,
+          settings,
+          pivotEngulfing,
+          pivotTrendCandles,
+          bal,
+          manualLots
+        );
+        return { ...m, confluenceScore: evalRes.score, bias: evalRes.bias };
+      })
+    );
+  }, [settings, pivotEngulfing, pivotTrendCandles, simBalance, manualLots]);
 
   const requestSwitchAccountMode = (nextMode: 'DEMO' | 'REAL') => {
     if (nextMode === 'DEMO') {
@@ -825,8 +984,9 @@ export function App() {
       scannerEnabled,
       disabledSymbols,
       preferredAccountMode: accountMode,
+      pivotEngulfing,
     }),
-    [settings, manualLots, selectedSymbol, scannerEnabled, disabledSymbols, accountMode]
+    [settings, manualLots, selectedSymbol, scannerEnabled, disabledSymbols, accountMode, pivotEngulfing]
   );
 
   const currentSnapshotKey = useMemo(
@@ -839,6 +999,19 @@ export function App() {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
+      }
+
+      if (payload.pivotEngulfing) {
+        const check = validatePivotEngulfingConfig(payload.pivotEngulfing);
+        if (!check.valid) {
+          const firstErr =
+            Object.values(check.errors)[0] || 'Fix invalid Pivot Engulfing parameters before saving';
+          setSaveSettingsError(firstErr);
+          if (source === 'manual') {
+            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
+          }
+          return;
+        }
       }
 
       setIsSavingSettings(true);
@@ -895,6 +1068,14 @@ export function App() {
       return;
     }
 
+    if (!pivotValidation.valid) {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      return;
+    }
+
     setSaveSettingsError(null);
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
@@ -909,12 +1090,19 @@ export function App() {
         autoSaveTimerRef.current = null;
       }
     };
-  }, [currentSettingsPayload, currentSnapshotKey, performSaveSettings]);
+  }, [currentSettingsPayload, currentSnapshotKey, pivotValidation.valid, performSaveSettings]);
 
   // Flush any pending unsaved changes cleanly if window/browser is closed before debounce completes
   useEffect(() => {
     const handleUnload = () => {
-      if (hasHydratedSettingsRef.current && pendingUnsavedRef.current && latestPayloadRef.current) {
+      if (
+        hasHydratedSettingsRef.current &&
+        pendingUnsavedRef.current &&
+        latestPayloadRef.current &&
+        validatePivotEngulfingConfig(
+          latestPayloadRef.current.pivotEngulfing ?? DEFAULT_PIVOT_ENGULFING_CONFIG
+        ).valid
+      ) {
         flushPersistedSettingsOnUnload(latestPayloadRef.current);
       }
     };
@@ -924,6 +1112,9 @@ export function App() {
     };
   }, []);
 
+  const effectiveChartTimeframe: Timeframe =
+    settings.strategy === 'Pivot Engulfing' ? pivotEngulfing.entryTimeframe : settings.timeframe;
+
   // Immediate chart candle reload whenever user switches currency pair or timeframe in LIVE_MT5
   useEffect(() => {
     if (dataSourceMode !== 'LIVE_MT5' || !bridgeStatus?.mt5Connected) {
@@ -932,12 +1123,28 @@ export function App() {
 
     let cancelled = false;
     const reqSymbol = selectedSymbol;
-    const reqTimeframe = settings.timeframe;
+    const reqTimeframe = effectiveChartTimeframe;
+    const isPivotMode = settings.strategy === 'Pivot Engulfing';
+    const trendTf = pivotEngulfing.trendTimeframe;
+    const candleLimit = isPivotMode ? 200 : 80;
 
     (async () => {
       try {
-        const freshCandles = await bridgeClientRef.current.getCandles(reqSymbol, reqTimeframe, 80);
+        const freshCandles = await bridgeClientRef.current.getCandles(reqSymbol, reqTimeframe, candleLimit);
         if (cancelled || freshCandles.length === 0) return;
+
+        let nextTrendMap = pivotTrendCandlesRef.current;
+        if (isPivotMode && trendTf !== reqTimeframe) {
+          try {
+            const fetchedTrend = await bridgeClientRef.current.getCandles(reqSymbol, trendTf, 200);
+            if (!cancelled && fetchedTrend.length > 0) {
+              nextTrendMap = { ...nextTrendMap, [reqSymbol]: fetchedTrend };
+              setPivotTrendCandles((prev) => ({ ...prev, [reqSymbol]: fetchedTrend }));
+            }
+          } catch {
+            // Fall back smoothly to causal resampling of entry bars
+          }
+        }
 
         lastLoadedTimeframeRef.current = reqTimeframe;
         lastCandleErrorKeyRef.current = '';
@@ -965,7 +1172,14 @@ export function App() {
               dayChange: computedChange,
               dayChangePct: computedPct,
             };
-            const evalRes = evaluateMarketStrategy(enriched, settingsRef.current);
+            const evalRes = evaluateSelectedStrategy(
+              enriched,
+              settingsRef.current,
+              pivotEngulfingRef.current,
+              nextTrendMap,
+              liveAccountRef.current?.balance ?? simBalance,
+              manualLotsRef.current
+            );
             return {
               ...enriched,
               confluenceScore: evalRes.score,
@@ -987,7 +1201,16 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [dataSourceMode, bridgeStatus?.mt5Connected, selectedSymbol, settings.timeframe, appendLog]);
+  }, [
+    dataSourceMode,
+    bridgeStatus?.mt5Connected,
+    selectedSymbol,
+    effectiveChartTimeframe,
+    settings.strategy,
+    pivotEngulfing.trendTimeframe,
+    simBalance,
+    appendLog,
+  ]);
 
   // Live MT5 Polling Loop (sequential and isolated from markets/openTrades state churn)
   useEffect(() => {
@@ -1010,28 +1233,32 @@ export function App() {
       ) {
         autoTickCounterRef.current += 1;
         const activeSettings = settingsRef.current;
+        const activePivot = pivotEngulfingRef.current;
         const currentOpenTrades = openTradesRef.current;
         if (
           autoTickCounterRef.current % 3 === 0 &&
           currentOpenTrades.length < activeSettings.maxOpenTrades
         ) {
           for (const m of marketsRef.current) {
-            const evalRes = evaluateMarketStrategy(m, activeSettings);
+            const evalRes = evaluateSelectedStrategy(
+              m,
+              activeSettings,
+              activePivot,
+              pivotTrendCandlesRef.current,
+              liveAccountRef.current?.balance ?? simBalance,
+              manualLotsRef.current
+            );
             const alreadyOpen = currentOpenTrades.some((t) => t.symbol === m.symbol);
             if (evalRes.signal && !alreadyOpen) {
-              const lots = calculateCompliantLotSize(
-                liveAccountRef.current?.balance ?? simBalance,
-                activeSettings.riskPerTrade,
-                activeSettings.stopLossPips,
-                m,
-                manualLotsRef.current
-              );
               appendLog(
                 `Signal Detected: ${evalRes.signal} ${m.symbol} (${evalRes.reason})`,
                 'info',
                 'search'
               );
-              await executeOrder(m.symbol, evalRes.signal, lots, 'AUTO');
+              await executeOrder(m.symbol, evalRes.signal, evalRes.lots, 'AUTO', {
+                slPips: evalRes.slPips,
+                tpPips: evalRes.tpPips,
+              });
               break;
             }
           }
@@ -1084,7 +1311,14 @@ export function App() {
             dayChangePct: nextPct,
             candles,
           };
-          const evalRes = evaluateMarketStrategy(enriched, settings);
+          const evalRes = evaluateSelectedStrategy(
+            enriched,
+            settings,
+            pivotEngulfing,
+            pivotTrendCandles,
+            simBalance,
+            manualLots
+          );
           return {
             ...enriched,
             confluenceScore: evalRes.score,
@@ -1111,24 +1345,53 @@ export function App() {
         autoTickCounterRef.current += 1;
         if (autoTickCounterRef.current % 6 === 0 && openTrades.length < settings.maxOpenTrades) {
           const tradable = markets.filter((m) => m.enabled !== false && m.tradable !== false);
-          const candidate =
-            tradable.find((m) => evaluateMarketStrategy(m, settings).signal !== null) ?? tradable[0];
-          if (candidate) {
-            const evalRes = evaluateMarketStrategy(candidate, settings);
-            const side: OrderSide = evalRes.signal ?? 'BUY';
-            const lots = calculateCompliantLotSize(
-              simBalance,
-              settings.riskPerTrade,
-              settings.stopLossPips,
-              candidate,
-              manualLots
-            );
-            appendLog(
-              `[SIM] Signal Detected: ${side} ${candidate.symbol} (Confluence ${evalRes.score}/9)`,
-              'info',
-              'search'
-            );
-            void executeOrder(candidate.symbol, side, lots, 'AUTO');
+          if (settings.strategy === 'Pivot Engulfing') {
+            const evaluated = tradable
+              .map((m) => ({
+                m,
+                evalRes: evaluatePivotEngulfingForMarket(
+                  m,
+                  pivotEngulfing,
+                  pivotTrendCandles[m.symbol],
+                  simBalance,
+                  manualLots
+                ),
+              }))
+              .find((item) => item.evalRes.signal !== null);
+            if (evaluated && evaluated.evalRes.signal) {
+              appendLog(
+                `[SIM] Pivot Engulfing Signal: ${evaluated.evalRes.signal} ${evaluated.m.symbol} (${evaluated.evalRes.reason})`,
+                'info',
+                'search'
+              );
+              void executeOrder(
+                evaluated.m.symbol,
+                evaluated.evalRes.signal,
+                evaluated.evalRes.lots,
+                'AUTO',
+                { slPips: evaluated.evalRes.slPips, tpPips: evaluated.evalRes.tpPips }
+              );
+            }
+          } else {
+            const candidate =
+              tradable.find((m) => evaluateMarketStrategy(m, settings).signal !== null) ?? tradable[0];
+            if (candidate) {
+              const evalRes = evaluateMarketStrategy(candidate, settings);
+              const side: OrderSide = evalRes.signal ?? 'BUY';
+              const lots = calculateCompliantLotSize(
+                simBalance,
+                settings.riskPerTrade,
+                settings.stopLossPips,
+                candidate,
+                manualLots
+              );
+              appendLog(
+                `[SIM] Signal Detected: ${side} ${candidate.symbol} (Confluence ${evalRes.score}/9)`,
+                'info',
+                'search'
+              );
+              void executeOrder(candidate.symbol, side, lots, 'AUTO');
+            }
           }
         }
       }
@@ -1143,6 +1406,8 @@ export function App() {
     markets,
     openTrades,
     settings,
+    pivotEngulfing,
+    pivotTrendCandles,
     simBalance,
     manualLots,
     executeOrder,
@@ -1199,6 +1464,27 @@ export function App() {
   };
 
   const isLiveConnected = dataSourceMode === 'LIVE_MT5' && Boolean(bridgeStatus?.mt5Connected);
+
+  const activePivotEvaluation = useMemo<StrategyEvaluationResult | null>(() => {
+    if (settings.strategy !== 'Pivot Engulfing' || !activeMarket) {
+      return null;
+    }
+    return evaluatePivotEngulfingForMarket(
+      activeMarket,
+      pivotEngulfing,
+      pivotTrendCandles[activeMarket.symbol],
+      liveAccount?.balance ?? simBalance,
+      manualLots
+    ).evaluation;
+  }, [
+    settings.strategy,
+    activeMarket,
+    pivotEngulfing,
+    pivotTrendCandles,
+    liveAccount?.balance,
+    simBalance,
+    manualLots,
+  ]);
 
   return (
     <div className="min-h-screen bg-[#090d14] text-slate-100 flex flex-col justify-between select-none">
@@ -1502,11 +1788,22 @@ export function App() {
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-slate-300 whitespace-nowrap">Timeframe:</span>
                             <select
-                              value={settings.timeframe}
-                              onChange={(e) => updateSetting('timeframe', e.target.value as Timeframe)}
+                              value={effectiveChartTimeframe}
+                              onChange={(e) => {
+                                const nextTf = e.target.value as Timeframe;
+                                if (settings.strategy === 'Pivot Engulfing') {
+                                  updatePivotSetting('entryTimeframe', nextTf);
+                                } else {
+                                  updateSetting('timeframe', nextTf);
+                                }
+                              }}
                               className="w-[105px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
                             >
-                              {(['M1', 'M5', 'M15', 'M30', 'H1', 'H4'] as Timeframe[]).map((tf) => (
+                              {(
+                                (settings.strategy === 'Pivot Engulfing'
+                                  ? ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1']
+                                  : ['M1', 'M5', 'M15', 'M30', 'H1', 'H4']) as Timeframe[]
+                              ).map((tf) => (
                                 <option key={tf} value={tf}>{tf}</option>
                               ))}
                             </select>
@@ -1519,11 +1816,17 @@ export function App() {
                               onChange={(e) => updateSetting('strategy', e.target.value as TradingStrategy)}
                               className="w-[105px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
                             >
-                              {(['Confluence', 'EMA Cross', 'Breakout', 'Scalping'] as TradingStrategy[]).map(
-                                (st) => (
-                                  <option key={st} value={st}>{st}</option>
-                                )
-                              )}
+                              {(
+                                [
+                                  'Confluence',
+                                  'EMA Cross',
+                                  'Breakout',
+                                  'Scalping',
+                                  'Pivot Engulfing',
+                                ] as TradingStrategy[]
+                              ).map((st) => (
+                                <option key={st} value={st}>{st}</option>
+                              ))}
                             </select>
                           </div>
                         </div>
@@ -1675,8 +1978,9 @@ export function App() {
                   <div className="xl:col-span-9 min-h-[255px]">
                     <CandlestickChart
                       market={activeMarket}
-                      timeframe={settings.timeframe}
+                      timeframe={effectiveChartTimeframe}
                       openTrades={openTrades}
+                      pivotEngulfingEvaluation={activePivotEvaluation}
                     />
                   </div>
 
@@ -1985,6 +2289,8 @@ export function App() {
             {activeTab === 'settings' && (
               <SettingsView
                 settings={settings}
+                pivotEngulfing={pivotEngulfing}
+                pivotValidationErrors={pivotValidation.errors}
                 manualLots={manualLots}
                 selectedSymbol={selectedSymbol}
                 scannerEnabled={scannerEnabled}
@@ -1995,6 +2301,14 @@ export function App() {
                 lastSavedAt={lastSavedAt}
                 saveError={saveSettingsError}
                 onUpdateSettings={updateSetting}
+                onUpdatePivotEngulfing={updatePivotSetting}
+                onResetPivotDefaults={() => {
+                  setPivotEngulfing({
+                    ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+                    tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
+                  });
+                  appendLog('Pivot Engulfing parameters reset to defaults', 'info', 'info');
+                }}
                 onChangeManualLots={(nextLots) => {
                   const clamped = Math.max(0.01, Math.min(100, Number(nextLots.toFixed(2))));
                   setManualLots(clamped);
@@ -2006,6 +2320,10 @@ export function App() {
                 onSaveSettings={handleSaveSettings}
                 onResetDefaults={() => {
                   setSettings(INITIAL_SETTINGS);
+                  setPivotEngulfing({
+                    ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+                    tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
+                  });
                   setManualLots(0.1);
                   setSelectedSymbol('XAUUSDm');
                   setScannerEnabled(true);

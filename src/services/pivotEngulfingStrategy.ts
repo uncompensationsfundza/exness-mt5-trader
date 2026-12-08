@@ -1,3 +1,23 @@
+import {
+  Candle,
+  MarketBias,
+  MarketSymbol,
+  OrderSide,
+  PivotEngulfingConfig,
+  PivotTimeframe,
+  StopLossMethod,
+  StrategyTimeframe,
+  TakeProfitMethod,
+} from '../types/trading';
+
+export type {
+  PivotEngulfingConfig,
+  PivotTimeframe,
+  StopLossMethod,
+  StrategyTimeframe,
+  TakeProfitMethod,
+};
+
 export type SignalDirection = 'BUY' | 'SELL';
 
 export type SignalStatus =
@@ -7,6 +27,7 @@ export type SignalStatus =
   | 'REJECTED_VOLUME'
   | 'REJECTED_WEAK_CANDLE'
   | 'REJECTED_COST_OR_STRUCTURE'
+  | 'REJECTED_PERMISSION'
   | 'UNFINISHED_CANDLE_IGNORED';
 
 export type SignalMarkerShape = 'FILLED_TRIANGLE' | 'HOLLOW_TRIANGLE' | 'GREY_TRIANGLE' | 'NONE';
@@ -14,7 +35,7 @@ export type SignalMarkerShape = 'FILLED_TRIANGLE' | 'HOLLOW_TRIANGLE' | 'GREY_TR
 export type SignalMarkerColor = 'GREEN' | 'RED' | 'GREY' | 'NONE';
 
 export interface StrategyBar {
-  /** Unix epoch timestamp in seconds (required for causal hourly pivot bucketing). */
+  /** Unix epoch timestamp in seconds (required for causal pivot and MTF bucketing). */
   time: number;
   timeLabel?: string;
   open: number;
@@ -27,9 +48,9 @@ export interface StrategyBar {
 }
 
 export interface HourlyPivots {
-  /** Unix hour bucket index (Math.floor(time / 3600)) for the bar using these levels. */
+  /** Period bucket index (Math.floor(time / periodSec)) for the bar using these levels. */
   hourBucket: number;
-  /** Source completed hour bucket (hourBucket - 1) used to calculate P/R1/R2/S1/S2. */
+  /** Source completed period bucket (hourBucket - 1) used to calculate P/R1/R2/S1/S2. */
   sourceHourBucket: number;
   p: number;
   r1: number;
@@ -37,6 +58,8 @@ export interface HourlyPivots {
   s1: number;
   s2: number;
 }
+
+export type PeriodPivots = HourlyPivots;
 
 export interface TradingCostSpec {
   /** Instrument price move equal to 1 pip (e.g. 0.10 for XAUUSDm, 0.0001 for EURUSDm). */
@@ -53,30 +76,6 @@ export interface TradingCostSpec {
   commissionPerLotRoundTrip: number;
   /** Reference lot size used when estimating cost impact on R:R pre-trade. */
   referenceLots: number;
-}
-
-export interface PivotEngulfingConfig {
-  fastEmaPeriod: number;
-  slowEmaPeriod: number;
-  smaTrendPeriod: number;
-  smaSlopeLookback: number;
-  atrPeriod: number;
-  volumeSmaPeriod: number;
-  minVolumeRatio: number;
-  minEmaSeparationAtr: number;
-  minSmaSlopeAtr: number;
-  minCandleRangeAtr: number;
-  minBodyToRangeRatio: number;
-  minEngulfBodyRatio: number;
-  slAtrBuffer: number;
-  minSlAtr: number;
-  rewardRiskRatio: number;
-  minNetRewardRisk: number;
-  /**
-   * When true, the final bar in a live array is treated as still forming unless
-   * bar.isClosed === true explicitly confirms closure.
-   */
-  assumeLatestCandleForming: boolean;
 }
 
 export interface IndicatorSnapshot {
@@ -117,7 +116,15 @@ export interface SignalSummary {
   rejectedVolumeGrey: number;
   rejectedWeakCandle: number;
   rejectedCostOrStructure: number;
+  rejectedPermission: number;
   ignoredUnfinishedCandles: number;
+}
+
+export interface IndicatorSeriesBundle {
+  fastEmaSeries: number[];
+  slowEmaSeries: number[];
+  smaTrendSeries: number[];
+  pivotSeries: Array<HourlyPivots | null>;
 }
 
 export interface StrategyEvaluationResult {
@@ -126,25 +133,91 @@ export interface StrategyEvaluationResult {
   signals: PivotEngulfingSignal[];
   executableSignals: PivotEngulfingSignal[];
   summary: SignalSummary;
+  series: IndicatorSeriesBundle;
+}
+
+export interface EvaluateStrategyOptions {
+  symbol?: string;
+  trendBars?: StrategyBar[];
+}
+
+export interface PivotEngulfingValidationResult {
+  valid: boolean;
+  errors: Record<string, string>;
+  normalized: PivotEngulfingConfig;
+}
+
+export const VALID_STRATEGY_TIMEFRAMES: readonly StrategyTimeframe[] = [
+  'M1',
+  'M5',
+  'M15',
+  'M30',
+  'H1',
+  'H4',
+  'D1',
+];
+
+export const VALID_PIVOT_TIMEFRAMES: readonly PivotTimeframe[] = ['M15', 'M30', 'H1', 'H4', 'D1'];
+
+export const VALID_STOP_LOSS_METHODS: readonly StopLossMethod[] = [
+  'ATR_STRUCTURE',
+  'ATR_MULTIPLIER',
+  'FIXED_PIPS',
+  'PIVOT_LEVEL',
+];
+
+export const VALID_TAKE_PROFIT_METHODS: readonly TakeProfitMethod[] = [
+  'PIVOT_RR',
+  'FIXED_RR',
+  'FIXED_PIPS',
+  'PIVOT_LEVEL',
+];
+
+export const TIMEFRAME_SECONDS: Record<StrategyTimeframe, number> = {
+  M1: 60,
+  M5: 300,
+  M15: 900,
+  M30: 1800,
+  H1: 3600,
+  H4: 14400,
+  D1: 86400,
+};
+
+export function timeframeToSeconds(tf: StrategyTimeframe): number {
+  return TIMEFRAME_SECONDS[tf] ?? 900;
 }
 
 export const DEFAULT_PIVOT_ENGULFING_CONFIG: PivotEngulfingConfig = {
+  entryTimeframe: 'M15',
+  trendTimeframe: 'M15',
+  pivotTimeframe: 'H1',
   fastEmaPeriod: 9,
   slowEmaPeriod: 21,
   smaTrendPeriod: 50,
   smaSlopeLookback: 5,
   atrPeriod: 14,
+  enableVolumeConfirmation: true,
   volumeSmaPeriod: 20,
   minVolumeRatio: 1.2,
+  requireEngulfingConfirmation: true,
   minEmaSeparationAtr: 0.12,
   minSmaSlopeAtr: 0.05,
   minCandleRangeAtr: 0.55,
   minBodyToRangeRatio: 0.5,
   minEngulfBodyRatio: 1.05,
+  stopLossMethod: 'ATR_STRUCTURE',
+  fixedStopLossPips: 25,
   slAtrBuffer: 0.25,
+  slAtrMultiplier: 1.5,
   minSlAtr: 1.0,
+  takeProfitMethod: 'PIVOT_RR',
+  fixedTakeProfitPips: 50,
   rewardRiskRatio: 2.0,
   minNetRewardRisk: 1.3,
+  riskPerTradePct: 1.0,
+  tradingSymbols: ['XAUUSDm', 'EURUSDm', 'GBPUSDm'],
+  allowBuy: true,
+  allowSell: true,
   assumeLatestCandleForming: true,
 };
 
@@ -167,6 +240,334 @@ export const DEFAULT_EURUSD_COST_SPEC: TradingCostSpec = {
   commissionPerLotRoundTrip: 7.0,
   referenceLots: 0.1,
 };
+
+export function validatePivotEngulfingConfig(raw: unknown): PivotEngulfingValidationResult {
+  const defaults = DEFAULT_PIVOT_ENGULFING_CONFIG;
+  const errors: Record<string, string> = {};
+  const obj =
+    typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+
+  const pickTf = (
+    val: unknown,
+    allowed: readonly StrategyTimeframe[],
+    fallback: StrategyTimeframe,
+    field: string
+  ): StrategyTimeframe => {
+    if (val === undefined) return fallback;
+    if (typeof val === 'string' && (allowed as readonly string[]).includes(val)) {
+      return val as StrategyTimeframe;
+    }
+    errors[field] = `Unsupported timeframe (${String(val)})`;
+    return fallback;
+  };
+
+  const pickPivotTf = (val: unknown, fallback: PivotTimeframe): PivotTimeframe => {
+    if (val === undefined) return fallback;
+    if (typeof val === 'string' && (VALID_PIVOT_TIMEFRAMES as readonly string[]).includes(val)) {
+      return val as PivotTimeframe;
+    }
+    errors.pivotTimeframe = `Unsupported pivot timeframe (${String(val)})`;
+    return fallback;
+  };
+
+  const pickInt = (
+    val: unknown,
+    min: number,
+    max: number,
+    fallback: number,
+    field: string,
+    label: string
+  ): number => {
+    if (val === undefined) return fallback;
+    if (typeof val === 'number' && Number.isFinite(val) && Number.isInteger(val) && val >= min && val <= max) {
+      return val;
+    }
+    errors[field] = `${label} must be an integer between ${min} and ${max}`;
+    return fallback;
+  };
+
+  const pickFloat = (
+    val: unknown,
+    min: number,
+    max: number,
+    fallback: number,
+    field: string,
+    label: string
+  ): number => {
+    if (val === undefined) return fallback;
+    if (typeof val === 'number' && Number.isFinite(val) && val >= min && val <= max) {
+      return Number(val.toFixed(4));
+    }
+    errors[field] = `${label} must be between ${min} and ${max}`;
+    return fallback;
+  };
+
+  const entryTimeframe = pickTf(
+    obj.entryTimeframe,
+    VALID_STRATEGY_TIMEFRAMES,
+    defaults.entryTimeframe,
+    'entryTimeframe'
+  );
+  const trendTimeframe = pickTf(
+    obj.trendTimeframe,
+    VALID_STRATEGY_TIMEFRAMES,
+    defaults.trendTimeframe,
+    'trendTimeframe'
+  );
+  const pivotTimeframe = pickPivotTf(obj.pivotTimeframe, defaults.pivotTimeframe);
+
+  const fastEmaPeriod = pickInt(
+    obj.fastEmaPeriod,
+    2,
+    200,
+    defaults.fastEmaPeriod,
+    'fastEmaPeriod',
+    'EMA Fast Period'
+  );
+  const slowEmaPeriod = pickInt(
+    obj.slowEmaPeriod,
+    3,
+    400,
+    defaults.slowEmaPeriod,
+    'slowEmaPeriod',
+    'EMA Slow Period'
+  );
+  if (slowEmaPeriod <= fastEmaPeriod && !errors.slowEmaPeriod) {
+    errors.slowEmaPeriod = 'EMA Slow Period must be greater than EMA Fast Period';
+  }
+
+  const smaTrendPeriod = pickInt(
+    obj.smaTrendPeriod,
+    5,
+    400,
+    defaults.smaTrendPeriod,
+    'smaTrendPeriod',
+    'SMA Trend Period'
+  );
+  const smaSlopeLookback = pickInt(
+    obj.smaSlopeLookback,
+    1,
+    50,
+    defaults.smaSlopeLookback,
+    'smaSlopeLookback',
+    'SMA Slope Lookback'
+  );
+  const atrPeriod = pickInt(obj.atrPeriod, 3, 100, defaults.atrPeriod, 'atrPeriod', 'ATR Period');
+  const volumeSmaPeriod = pickInt(
+    obj.volumeSmaPeriod,
+    3,
+    200,
+    defaults.volumeSmaPeriod,
+    'volumeSmaPeriod',
+    'Volume SMA Period'
+  );
+
+  const minVolumeRatio = pickFloat(
+    obj.minVolumeRatio,
+    0.1,
+    10,
+    defaults.minVolumeRatio,
+    'minVolumeRatio',
+    'Minimum Volume Ratio'
+  );
+  const minEmaSeparationAtr = pickFloat(
+    obj.minEmaSeparationAtr,
+    0,
+    5,
+    defaults.minEmaSeparationAtr,
+    'minEmaSeparationAtr',
+    'Minimum EMA Separation (ATR)'
+  );
+  const minSmaSlopeAtr = pickFloat(
+    obj.minSmaSlopeAtr,
+    0,
+    5,
+    defaults.minSmaSlopeAtr,
+    'minSmaSlopeAtr',
+    'Minimum SMA Slope (ATR)'
+  );
+  const minCandleRangeAtr = pickFloat(
+    obj.minCandleRangeAtr,
+    0.1,
+    5,
+    defaults.minCandleRangeAtr,
+    'minCandleRangeAtr',
+    'Minimum Candle Range (ATR)'
+  );
+  const minBodyToRangeRatio = pickFloat(
+    obj.minBodyToRangeRatio,
+    0.1,
+    0.95,
+    defaults.minBodyToRangeRatio,
+    'minBodyToRangeRatio',
+    'Minimum Body/Range Ratio'
+  );
+  const minEngulfBodyRatio = pickFloat(
+    obj.minEngulfBodyRatio,
+    0.5,
+    5,
+    defaults.minEngulfBodyRatio,
+    'minEngulfBodyRatio',
+    'Minimum Engulfing Body Ratio'
+  );
+
+  let stopLossMethod = defaults.stopLossMethod;
+  if (obj.stopLossMethod !== undefined) {
+    if (
+      typeof obj.stopLossMethod === 'string' &&
+      (VALID_STOP_LOSS_METHODS as readonly string[]).includes(obj.stopLossMethod)
+    ) {
+      stopLossMethod = obj.stopLossMethod as StopLossMethod;
+    } else {
+      errors.stopLossMethod = 'Invalid Stop-Loss method';
+    }
+  }
+  const fixedStopLossPips = pickFloat(
+    obj.fixedStopLossPips,
+    1,
+    5000,
+    defaults.fixedStopLossPips,
+    'fixedStopLossPips',
+    'Fixed Stop-Loss (pips)'
+  );
+  const slAtrBuffer = pickFloat(
+    obj.slAtrBuffer,
+    0,
+    5,
+    defaults.slAtrBuffer,
+    'slAtrBuffer',
+    'Stop-Loss ATR Buffer'
+  );
+  const slAtrMultiplier = pickFloat(
+    obj.slAtrMultiplier,
+    0.3,
+    10,
+    defaults.slAtrMultiplier,
+    'slAtrMultiplier',
+    'Stop-Loss ATR Multiplier'
+  );
+  const minSlAtr = pickFloat(obj.minSlAtr, 0.2, 10, defaults.minSlAtr, 'minSlAtr', 'Minimum SL (ATR)');
+
+  let takeProfitMethod = defaults.takeProfitMethod;
+  if (obj.takeProfitMethod !== undefined) {
+    if (
+      typeof obj.takeProfitMethod === 'string' &&
+      (VALID_TAKE_PROFIT_METHODS as readonly string[]).includes(obj.takeProfitMethod)
+    ) {
+      takeProfitMethod = obj.takeProfitMethod as TakeProfitMethod;
+    } else {
+      errors.takeProfitMethod = 'Invalid Take-Profit method';
+    }
+  }
+  const fixedTakeProfitPips = pickFloat(
+    obj.fixedTakeProfitPips,
+    1,
+    10000,
+    defaults.fixedTakeProfitPips,
+    'fixedTakeProfitPips',
+    'Fixed Take-Profit (pips)'
+  );
+  const rewardRiskRatio = pickFloat(
+    obj.rewardRiskRatio,
+    0.5,
+    10,
+    defaults.rewardRiskRatio,
+    'rewardRiskRatio',
+    'Reward:Risk Ratio'
+  );
+  const minNetRewardRisk = pickFloat(
+    obj.minNetRewardRisk,
+    0.5,
+    8,
+    defaults.minNetRewardRisk,
+    'minNetRewardRisk',
+    'Minimum Net Reward:Risk'
+  );
+  const riskPerTradePct = pickFloat(
+    obj.riskPerTradePct,
+    0.1,
+    10,
+    defaults.riskPerTradePct,
+    'riskPerTradePct',
+    'Risk Percentage'
+  );
+
+  let tradingSymbols = [...defaults.tradingSymbols];
+  if (obj.tradingSymbols !== undefined) {
+    if (Array.isArray(obj.tradingSymbols)) {
+      const cleaned = Array.from(
+        new Set(
+          obj.tradingSymbols
+            .filter((s): s is string => typeof s === 'string' && s.trim().length > 0 && s.trim().length <= 32)
+            .map((s) => s.trim())
+        )
+      );
+      if (cleaned.length === 0) {
+        errors.tradingSymbols = 'Select at least one trading symbol';
+        tradingSymbols = [];
+      } else {
+        tradingSymbols = cleaned;
+      }
+    } else {
+      errors.tradingSymbols = 'Trading symbols must be a list of symbol names';
+    }
+  }
+
+  const enableVolumeConfirmation =
+    typeof obj.enableVolumeConfirmation === 'boolean'
+      ? obj.enableVolumeConfirmation
+      : defaults.enableVolumeConfirmation;
+  const requireEngulfingConfirmation =
+    typeof obj.requireEngulfingConfirmation === 'boolean'
+      ? obj.requireEngulfingConfirmation
+      : defaults.requireEngulfingConfirmation;
+  const allowBuy = typeof obj.allowBuy === 'boolean' ? obj.allowBuy : defaults.allowBuy;
+  const allowSell = typeof obj.allowSell === 'boolean' ? obj.allowSell : defaults.allowSell;
+  const assumeLatestCandleForming =
+    typeof obj.assumeLatestCandleForming === 'boolean'
+      ? obj.assumeLatestCandleForming
+      : defaults.assumeLatestCandleForming;
+
+  return {
+    valid: Object.keys(errors).length === 0,
+    errors,
+    normalized: {
+      entryTimeframe,
+      trendTimeframe,
+      pivotTimeframe,
+      fastEmaPeriod,
+      slowEmaPeriod,
+      smaTrendPeriod,
+      smaSlopeLookback,
+      atrPeriod,
+      enableVolumeConfirmation,
+      volumeSmaPeriod,
+      minVolumeRatio,
+      requireEngulfingConfirmation,
+      minEmaSeparationAtr,
+      minSmaSlopeAtr,
+      minCandleRangeAtr,
+      minBodyToRangeRatio,
+      minEngulfBodyRatio,
+      stopLossMethod,
+      fixedStopLossPips,
+      slAtrBuffer,
+      slAtrMultiplier,
+      minSlAtr,
+      takeProfitMethod,
+      fixedTakeProfitPips,
+      rewardRiskRatio,
+      minNetRewardRisk,
+      riskPerTradePct,
+      tradingSymbols,
+      allowBuy,
+      allowSell,
+      assumeLatestCandleForming,
+    },
+  };
+}
 
 function roundPrice(value: number, decimals: number): number {
   const factor = Math.pow(10, decimals);
@@ -245,37 +646,41 @@ export function calculateAtrSeries(bars: StrategyBar[], period: number): number[
 }
 
 /**
- * Computes causal Hourly Floor Pivot Levels (P, R1, R2, S1, S2) for each bar using
- * ONLY the most recent completed UTC hour strictly before the bar's current hour.
- * Zero future information from the active hour is ever exposed.
+ * Computes causal Floor Pivot Levels (P, R1, R2, S1, S2) for each bar using ONLY
+ * the most recent completed period strictly before the bar's current bucket on `pivotTimeframe`.
  */
-export function calculateCausalHourlyPivots(bars: StrategyBar[], decimals: number): Array<HourlyPivots | null> {
+export function calculateCausalPivots(
+  bars: StrategyBar[],
+  pivotTimeframe: PivotTimeframe,
+  decimals: number
+): Array<HourlyPivots | null> {
   const out = new Array<HourlyPivots | null>(bars.length).fill(null);
   if (bars.length === 0) {
     return out;
   }
 
-  let activeHourBucket = Math.floor(bars[0].time / 3600);
-  let activeHourHigh = bars[0].high;
-  let activeHourLow = bars[0].low;
-  let activeHourClose = bars[0].close;
+  const bucketSeconds = timeframeToSeconds(pivotTimeframe);
+  let activeBucket = Math.floor(bars[0].time / bucketSeconds);
+  let activeHigh = bars[0].high;
+  let activeLow = bars[0].low;
+  let activeClose = bars[0].close;
 
   let lastCompletedPivots: Omit<HourlyPivots, 'hourBucket'> | null = null;
 
   for (let i = 0; i < bars.length; i++) {
     const bar = bars[i];
-    const hourBucket = Math.floor(bar.time / 3600);
+    const bucket = Math.floor(bar.time / bucketSeconds);
 
-    if (hourBucket > activeHourBucket) {
-      const range = activeHourHigh - activeHourLow;
-      const p = (activeHourHigh + activeHourLow + activeHourClose) / 3;
-      const r1 = 2 * p - activeHourLow;
-      const s1 = 2 * p - activeHourHigh;
+    if (bucket > activeBucket) {
+      const range = activeHigh - activeLow;
+      const p = (activeHigh + activeLow + activeClose) / 3;
+      const r1 = 2 * p - activeLow;
+      const s1 = 2 * p - activeHigh;
       const r2 = p + range;
       const s2 = p - range;
 
       lastCompletedPivots = {
-        sourceHourBucket: activeHourBucket,
+        sourceHourBucket: activeBucket,
         p: roundPrice(p, decimals),
         r1: roundPrice(r1, decimals),
         r2: roundPrice(r2, decimals),
@@ -283,19 +688,19 @@ export function calculateCausalHourlyPivots(bars: StrategyBar[], decimals: numbe
         s2: roundPrice(s2, decimals),
       };
 
-      activeHourBucket = hourBucket;
-      activeHourHigh = bar.high;
-      activeHourLow = bar.low;
-      activeHourClose = bar.close;
+      activeBucket = bucket;
+      activeHigh = bar.high;
+      activeLow = bar.low;
+      activeClose = bar.close;
     } else {
-      activeHourHigh = Math.max(activeHourHigh, bar.high);
-      activeHourLow = Math.min(activeHourLow, bar.low);
-      activeHourClose = bar.close;
+      activeHigh = Math.max(activeHigh, bar.high);
+      activeLow = Math.min(activeLow, bar.low);
+      activeClose = bar.close;
     }
 
     if (lastCompletedPivots) {
       out[i] = {
-        hourBucket,
+        hourBucket: bucket,
         ...lastCompletedPivots,
       };
     }
@@ -304,7 +709,145 @@ export function calculateCausalHourlyPivots(bars: StrategyBar[], decimals: numbe
   return out;
 }
 
-interface EngulfingCheck {
+/** Backward-compatible H1 wrapper around causal period pivots. */
+export function calculateCausalHourlyPivots(
+  bars: StrategyBar[],
+  decimals: number
+): Array<HourlyPivots | null> {
+  return calculateCausalPivots(bars, 'H1', decimals);
+}
+
+/** Resamples closed entry bars causally into completed higher-timeframe buckets. */
+function resampleCausalBars(bars: StrategyBar[], targetSeconds: number): StrategyBar[] {
+  const buckets: StrategyBar[] = [];
+  let activeBucketIdx: number | null = null;
+  let cur: StrategyBar | null = null;
+
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    if (b.isClosed === false) continue;
+    const bucketIdx = Math.floor(b.time / targetSeconds);
+    if (activeBucketIdx === null || bucketIdx > activeBucketIdx) {
+      if (cur) {
+        buckets.push({ ...cur, isClosed: true });
+      }
+      activeBucketIdx = bucketIdx;
+      cur = {
+        time: bucketIdx * targetSeconds,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: b.volume,
+        isClosed: true,
+      };
+    } else if (cur) {
+      cur.high = Math.max(cur.high, b.high);
+      cur.low = Math.min(cur.low, b.low);
+      cur.close = b.close;
+      cur.volume += b.volume;
+    }
+  }
+  return buckets;
+}
+
+interface AlignedTrendState {
+  fastEmaSeries: number[];
+  slowEmaSeries: number[];
+  smaTrendSeries: number[];
+  smaSlopeSeries: number[];
+  readySeries: boolean[];
+}
+
+function resolveAlignedTrendState(
+  entryBars: StrategyBar[],
+  config: PivotEngulfingConfig,
+  explicitTrendBars?: StrategyBar[]
+): AlignedTrendState {
+  const n = entryBars.length;
+  const entrySec = timeframeToSeconds(config.entryTimeframe);
+  const trendSec = timeframeToSeconds(config.trendTimeframe);
+
+  // Same timeframe (or finer trend timeframe requested without separate series): compute directly on entry bars
+  if (trendSec <= entrySec && (!explicitTrendBars || explicitTrendBars.length === 0)) {
+    const closes = entryBars.map((b) => b.close);
+    const fast = calculateEmaSeries(closes, config.fastEmaPeriod);
+    const slow = calculateEmaSeries(closes, config.slowEmaPeriod);
+    const sma = calculateSmaSeries(closes, config.smaTrendPeriod);
+    const slope = new Array<number>(n).fill(NaN);
+    const ready = new Array<boolean>(n).fill(false);
+    const warmup = Math.max(
+      config.fastEmaPeriod,
+      config.slowEmaPeriod,
+      config.smaTrendPeriod + config.smaSlopeLookback
+    );
+    for (let i = 0; i < n; i++) {
+      const prevSma = i >= config.smaSlopeLookback ? sma[i - config.smaSlopeLookback] : NaN;
+      slope[i] = Number.isFinite(sma[i]) && Number.isFinite(prevSma) ? sma[i] - prevSma : NaN;
+      ready[i] =
+        i >= warmup &&
+        Number.isFinite(fast[i]) &&
+        Number.isFinite(slow[i]) &&
+        Number.isFinite(sma[i]) &&
+        Number.isFinite(slope[i]);
+    }
+    return { fastEmaSeries: fast, slowEmaSeries: slow, smaTrendSeries: sma, smaSlopeSeries: slope, readySeries: ready };
+  }
+
+  const trendBarsSource =
+    explicitTrendBars && explicitTrendBars.length > 0
+      ? explicitTrendBars.filter((b) => b.isClosed !== false)
+      : resampleCausalBars(entryBars, trendSec);
+
+  const trendCloses = trendBarsSource.map((b) => b.close);
+  const trendFast = calculateEmaSeries(trendCloses, config.fastEmaPeriod);
+  const trendSlow = calculateEmaSeries(trendCloses, config.slowEmaPeriod);
+  const trendSma = calculateSmaSeries(trendCloses, config.smaTrendPeriod);
+
+  const fastOut = new Array<number>(n).fill(NaN);
+  const slowOut = new Array<number>(n).fill(NaN);
+  const smaOut = new Array<number>(n).fill(NaN);
+  const slopeOut = new Array<number>(n).fill(NaN);
+  const readyOut = new Array<boolean>(n).fill(false);
+
+  const trendWarmup = Math.max(
+    config.fastEmaPeriod - 1,
+    config.slowEmaPeriod - 1,
+    config.smaTrendPeriod - 1 + config.smaSlopeLookback
+  );
+
+  let ptr = -1;
+  for (let i = 0; i < n; i++) {
+    const currBarCloseTime = entryBars[i].time + entrySec;
+    while (ptr + 1 < trendBarsSource.length && trendBarsSource[ptr + 1].time + trendSec <= currBarCloseTime) {
+      ptr += 1;
+    }
+    if (ptr >= 0) {
+      fastOut[i] = trendFast[ptr];
+      slowOut[i] = trendSlow[ptr];
+      smaOut[i] = trendSma[ptr];
+      const prevSma = ptr >= config.smaSlopeLookback ? trendSma[ptr - config.smaSlopeLookback] : NaN;
+      slopeOut[i] =
+        Number.isFinite(smaOut[i]) && Number.isFinite(prevSma) ? smaOut[i] - prevSma : NaN;
+      readyOut[i] =
+        ptr >= trendWarmup &&
+        Number.isFinite(fastOut[i]) &&
+        Number.isFinite(slowOut[i]) &&
+        Number.isFinite(smaOut[i]) &&
+        Number.isFinite(slopeOut[i]);
+    }
+  }
+
+  return {
+    fastEmaSeries: fastOut,
+    slowEmaSeries: slowOut,
+    smaTrendSeries: smaOut,
+    smaSlopeSeries: slopeOut,
+    readySeries: readyOut,
+  };
+}
+
+interface CandleSetupCheck {
   direction: SignalDirection;
   currBody: number;
   prevBody: number;
@@ -313,52 +856,83 @@ interface EngulfingCheck {
   bodyEngulfRatio: number;
 }
 
-function detectClassicalEngulfing(prev: StrategyBar, curr: StrategyBar): EngulfingCheck | null {
+function detectCandidateCandleSetup(
+  prev: StrategyBar,
+  curr: StrategyBar,
+  requireEngulfingConfirmation: boolean
+): CandleSetupCheck | null {
   const prevDiff = prev.close - prev.open;
   const currDiff = curr.close - curr.open;
   const prevBody = Math.abs(prevDiff);
   const currBody = Math.abs(currDiff);
   const currRange = curr.high - curr.low;
 
-  if (prevBody <= 0 || currBody <= 0 || currRange <= 0) {
+  if (currBody <= 0 || currRange <= 0) {
     return null;
   }
 
   const tol = currRange * 1e-6;
-  const isBullishEngulfing =
-    prevDiff < 0 &&
-    currDiff > 0 &&
-    curr.open <= prev.close + tol &&
-    curr.close >= prev.open - tol;
 
-  if (isBullishEngulfing) {
+  if (requireEngulfingConfirmation) {
+    if (prevBody <= 0) return null;
+
+    const isBullishEngulfing =
+      prevDiff < 0 &&
+      currDiff > 0 &&
+      curr.open <= prev.close + tol &&
+      curr.close >= prev.open - tol;
+
+    if (isBullishEngulfing) {
+      return {
+        direction: 'BUY',
+        currBody,
+        prevBody,
+        currRange,
+        bodyToRange: currBody / currRange,
+        bodyEngulfRatio: currBody / prevBody,
+      };
+    }
+
+    const isBearishEngulfing =
+      prevDiff > 0 &&
+      currDiff < 0 &&
+      curr.open >= prev.close - tol &&
+      curr.close <= prev.open + tol;
+
+    if (isBearishEngulfing) {
+      return {
+        direction: 'SELL',
+        currBody,
+        prevBody,
+        currRange,
+        bodyToRange: currBody / currRange,
+        bodyEngulfRatio: currBody / prevBody,
+      };
+    }
+    return null;
+  }
+
+  // Non-engulfing directional expansion confirmation mode
+  if (currDiff > 0 && curr.close > prev.high) {
     return {
       direction: 'BUY',
       currBody,
-      prevBody,
+      prevBody: Math.max(prevBody, currRange * 0.25),
       currRange,
       bodyToRange: currBody / currRange,
-      bodyEngulfRatio: currBody / prevBody,
+      bodyEngulfRatio: prevBody > 0 ? currBody / prevBody : 1.5,
     };
   }
-
-  const isBearishEngulfing =
-    prevDiff > 0 &&
-    currDiff < 0 &&
-    curr.open >= prev.close - tol &&
-    curr.close <= prev.open + tol;
-
-  if (isBearishEngulfing) {
+  if (currDiff < 0 && curr.close < prev.low) {
     return {
       direction: 'SELL',
       currBody,
-      prevBody,
+      prevBody: Math.max(prevBody, currRange * 0.25),
       currRange,
       bodyToRange: currBody / currRange,
-      bodyEngulfRatio: currBody / prevBody,
+      bodyEngulfRatio: prevBody > 0 ? currBody / prevBody : 1.5,
     };
   }
-
   return null;
 }
 
@@ -379,95 +953,134 @@ function computeStopAndTarget(
   atr: number,
   pivots: HourlyPivots,
   config: PivotEngulfingConfig,
-  decimals: number
+  costSpec: TradingCostSpec
 ): { stopLoss: number; takeProfit: number; riskDistance: number; rewardDistance: number } {
   const entry = curr.close;
-  const minRisk = config.minSlAtr * atr;
+  const decimals = costSpec.decimals;
+  const minRisk = Math.max(costSpec.pipSize, config.minSlAtr * atr);
   const buffer = config.slAtrBuffer * atr;
 
-  if (direction === 'BUY') {
-    const structuralLow = Math.min(curr.low, prev.low);
-    const rawSl = structuralLow - buffer;
-    const riskDistance = Math.max(entry - rawSl, minRisk);
-    const stopLoss = roundPrice(entry - riskDistance, decimals);
-
-    const baseTp = entry + riskDistance * config.rewardRiskRatio;
-    const minPivotSnap = entry + riskDistance * 1.6;
-    const maxPivotSnap = entry + riskDistance * 2.6;
-    const candidatePivots = [pivots.p, pivots.r1, pivots.r2].filter(
-      (lvl) => lvl >= minPivotSnap && lvl <= maxPivotSnap
-    );
-    const snappedTp =
-      candidatePivots.length > 0 ? candidatePivots[0] - 0.05 * atr : baseTp;
-    const takeProfit = roundPrice(Math.max(snappedTp, minPivotSnap), decimals);
-    return {
-      stopLoss,
-      takeProfit,
-      riskDistance: entry - stopLoss,
-      rewardDistance: takeProfit - entry,
-    };
+  let rawRiskDistance = minRisk;
+  if (config.stopLossMethod === 'FIXED_PIPS') {
+    rawRiskDistance = Math.max(costSpec.pipSize, config.fixedStopLossPips * costSpec.pipSize);
+  } else if (config.stopLossMethod === 'ATR_MULTIPLIER') {
+    rawRiskDistance = Math.max(minRisk, config.slAtrMultiplier * atr);
+  } else if (config.stopLossMethod === 'PIVOT_LEVEL') {
+    if (direction === 'BUY') {
+      const belowPivots = [pivots.p, pivots.s1, pivots.s2]
+        .filter((lvl) => lvl < entry)
+        .sort((a, b) => b - a);
+      const pivotStop = belowPivots.length > 0 ? belowPivots[0] - buffer : entry - minRisk;
+      rawRiskDistance = Math.max(entry - pivotStop, minRisk);
+    } else {
+      const abovePivots = [pivots.p, pivots.r1, pivots.r2]
+        .filter((lvl) => lvl > entry)
+        .sort((a, b) => a - b);
+      const pivotStop = abovePivots.length > 0 ? abovePivots[0] + buffer : entry + minRisk;
+      rawRiskDistance = Math.max(pivotStop - entry, minRisk);
+    }
+  } else {
+    // ATR_STRUCTURE (default)
+    if (direction === 'BUY') {
+      const structuralLow = Math.min(curr.low, prev.low);
+      const rawSl = structuralLow - buffer;
+      rawRiskDistance = Math.max(entry - rawSl, minRisk);
+    } else {
+      const structuralHigh = Math.max(curr.high, prev.high);
+      const rawSl = structuralHigh + buffer;
+      rawRiskDistance = Math.max(rawSl - entry, minRisk);
+    }
   }
 
-  const structuralHigh = Math.max(curr.high, prev.high);
-  const rawSl = structuralHigh + buffer;
-  const riskDistance = Math.max(rawSl - entry, minRisk);
-  const stopLoss = roundPrice(entry + riskDistance, decimals);
+  const stopLoss = roundPrice(
+    direction === 'BUY' ? entry - rawRiskDistance : entry + rawRiskDistance,
+    decimals
+  );
+  const riskDistance = Math.max(costSpec.pipSize, Math.abs(entry - stopLoss));
 
-  const baseTp = entry - riskDistance * config.rewardRiskRatio;
-  const maxPivotSnap = entry - riskDistance * 1.6;
-  const minPivotSnap = entry - riskDistance * 2.6;
-  const candidatePivots = [pivots.p, pivots.s1, pivots.s2]
-    .filter((lvl) => lvl <= maxPivotSnap && lvl >= minPivotSnap)
-    .sort((a, b) => b - a);
-  const snappedTp =
-    candidatePivots.length > 0 ? candidatePivots[0] + 0.05 * atr : baseTp;
-  const takeProfit = roundPrice(Math.min(snappedTp, maxPivotSnap), decimals);
+  let takeProfit: number;
+  if (config.takeProfitMethod === 'FIXED_PIPS') {
+    const tpDist = Math.max(costSpec.pipSize, config.fixedTakeProfitPips * costSpec.pipSize);
+    takeProfit = roundPrice(direction === 'BUY' ? entry + tpDist : entry - tpDist, decimals);
+  } else if (config.takeProfitMethod === 'FIXED_RR') {
+    const tpDist = riskDistance * config.rewardRiskRatio;
+    takeProfit = roundPrice(direction === 'BUY' ? entry + tpDist : entry - tpDist, decimals);
+  } else if (config.takeProfitMethod === 'PIVOT_LEVEL') {
+    if (direction === 'BUY') {
+      const targets = [pivots.p, pivots.r1, pivots.r2]
+        .filter((lvl) => lvl >= entry + riskDistance * 1.2)
+        .sort((a, b) => a - b);
+      takeProfit = roundPrice(
+        targets.length > 0 ? targets[0] : entry + riskDistance * config.rewardRiskRatio,
+        decimals
+      );
+    } else {
+      const targets = [pivots.p, pivots.s1, pivots.s2]
+        .filter((lvl) => lvl <= entry - riskDistance * 1.2)
+        .sort((a, b) => b - a);
+      takeProfit = roundPrice(
+        targets.length > 0 ? targets[0] : entry - riskDistance * config.rewardRiskRatio,
+        decimals
+      );
+    }
+  } else {
+    // PIVOT_RR (default)
+    const baseTp =
+      direction === 'BUY'
+        ? entry + riskDistance * config.rewardRiskRatio
+        : entry - riskDistance * config.rewardRiskRatio;
+    if (direction === 'BUY') {
+      const minPivotSnap = entry + riskDistance * Math.max(1.2, config.rewardRiskRatio * 0.8);
+      const maxPivotSnap = entry + riskDistance * Math.max(config.rewardRiskRatio * 1.3, 2.6);
+      const candidatePivots = [pivots.p, pivots.r1, pivots.r2].filter(
+        (lvl) => lvl >= minPivotSnap && lvl <= maxPivotSnap
+      );
+      const snappedTp = candidatePivots.length > 0 ? candidatePivots[0] - 0.05 * atr : baseTp;
+      takeProfit = roundPrice(Math.max(snappedTp, minPivotSnap), decimals);
+    } else {
+      const maxPivotSnap = entry - riskDistance * Math.max(1.2, config.rewardRiskRatio * 0.8);
+      const minPivotSnap = entry - riskDistance * Math.max(config.rewardRiskRatio * 1.3, 2.6);
+      const candidatePivots = [pivots.p, pivots.s1, pivots.s2]
+        .filter((lvl) => lvl <= maxPivotSnap && lvl >= minPivotSnap)
+        .sort((a, b) => b - a);
+      const snappedTp = candidatePivots.length > 0 ? candidatePivots[0] + 0.05 * atr : baseTp;
+      takeProfit = roundPrice(Math.min(snappedTp, maxPivotSnap), decimals);
+    }
+  }
+
   return {
     stopLoss,
     takeProfit,
-    riskDistance: stopLoss - entry,
-    rewardDistance: entry - takeProfit,
+    riskDistance,
+    rewardDistance: Math.abs(takeProfit - entry),
   };
 }
 
 /**
- * Evaluates closed historical/intraday bars with the isolated Pivot Engulfing strategy.
- * Classifies every pattern as:
- * - FILLED_TRIANGLE (GREEN / RED): Accepted BUY / SELL setup
- * - HOLLOW_TRIANGLE (GREEN / RED): Engulfing rejected by trend-bias / sideways / pivot confirmation
- * - GREY_TRIANGLE (GREY): Engulfing rejected by volume confirmation
+ * Evaluates closed historical/intraday bars with the isolated, fully configurable Pivot Engulfing strategy.
  */
 export function evaluatePivotEngulfingStrategy(
   bars: StrategyBar[],
   configOverrides: Partial<PivotEngulfingConfig> = {},
-  costOverrides: Partial<TradingCostSpec> = {}
+  costOverrides: Partial<TradingCostSpec> = {},
+  options: EvaluateStrategyOptions = {}
 ): StrategyEvaluationResult {
-  const config: PivotEngulfingConfig = {
+  const { normalized: config } = validatePivotEngulfingConfig({
     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
     ...configOverrides,
-  };
+  });
   const costSpec: TradingCostSpec = {
     ...DEFAULT_XAUUSD_COST_SPEC,
     ...costOverrides,
   };
 
-  const closes = bars.map((b) => b.close);
   const volumes = bars.map((b) => b.volume);
-
-  const fastEmaSeries = calculateEmaSeries(closes, config.fastEmaPeriod);
-  const slowEmaSeries = calculateEmaSeries(closes, config.slowEmaPeriod);
-  const smaTrendSeries = calculateSmaSeries(closes, config.smaTrendPeriod);
+  const trendState = resolveAlignedTrendState(bars, config, options.trendBars);
   const atrSeries = calculateAtrSeries(bars, config.atrPeriod);
   const volumeSmaSeries = calculateSmaSeries(volumes, config.volumeSmaPeriod);
-  const pivotSeries = calculateCausalHourlyPivots(bars, costSpec.decimals);
+  const pivotSeries = calculateCausalPivots(bars, config.pivotTimeframe, costSpec.decimals);
 
-  const warmupBars = Math.max(
-    config.fastEmaPeriod,
-    config.slowEmaPeriod,
-    config.smaTrendPeriod + config.smaSlopeLookback,
-    config.atrPeriod + 1,
-    config.volumeSmaPeriod
-  );
+  const entryWarmup = Math.max(config.atrPeriod + 1, config.volumeSmaPeriod);
 
   const signals: PivotEngulfingSignal[] = [];
   const summary: SignalSummary = {
@@ -478,23 +1091,25 @@ export function evaluatePivotEngulfingStrategy(
     rejectedVolumeGrey: 0,
     rejectedWeakCandle: 0,
     rejectedCostOrStructure: 0,
+    rejectedPermission: 0,
     ignoredUnfinishedCandles: 0,
   };
 
   const totalCostPrice = estimateTotalCostPriceUnits(costSpec);
+  const symbolAllowed =
+    !options.symbol ||
+    config.tradingSymbols.length === 0 ||
+    config.tradingSymbols.some((s) => s.toLowerCase() === options.symbol!.toLowerCase());
 
   for (let i = 1; i < bars.length; i++) {
     const prev = bars[i - 1];
     const curr = bars[i];
     const timeLabel = curr.timeLabel || formatIsoTime(curr.time);
 
-    const fastEma = fastEmaSeries[i];
-    const slowEma = slowEmaSeries[i];
-    const smaTrend = smaTrendSeries[i];
-    const prevSma =
-      i >= config.smaSlopeLookback ? smaTrendSeries[i - config.smaSlopeLookback] : NaN;
-    const smaSlope =
-      Number.isFinite(smaTrend) && Number.isFinite(prevSma) ? smaTrend - prevSma : NaN;
+    const fastEma = trendState.fastEmaSeries[i];
+    const slowEma = trendState.slowEmaSeries[i];
+    const smaTrend = trendState.smaTrendSeries[i];
+    const smaSlope = trendState.smaSlopeSeries[i];
     const atr = atrSeries[i];
     const volumeSma = volumeSmaSeries[i];
     const volumeRatio =
@@ -517,7 +1132,11 @@ export function evaluatePivotEngulfingStrategy(
     const isUnfinished = curr.isClosed === false || isLatestAssumedForming;
 
     if (isUnfinished) {
-      const patternPreview = detectClassicalEngulfing(prev, curr);
+      const patternPreview = detectCandidateCandleSetup(
+        prev,
+        curr,
+        config.requireEngulfingConfirmation
+      );
       if (patternPreview || curr.isClosed === false) {
         summary.ignoredUnfinishedCandles += 1;
         signals.push({
@@ -544,11 +1163,8 @@ export function evaluatePivotEngulfingStrategy(
     }
 
     if (
-      i < warmupBars ||
-      !Number.isFinite(fastEma) ||
-      !Number.isFinite(slowEma) ||
-      !Number.isFinite(smaTrend) ||
-      !Number.isFinite(smaSlope) ||
+      i < entryWarmup ||
+      !trendState.readySeries[i] ||
       !Number.isFinite(atr) ||
       atr <= 0 ||
       !pivots
@@ -556,29 +1172,29 @@ export function evaluatePivotEngulfingStrategy(
       continue;
     }
 
-    const engulfing = detectClassicalEngulfing(prev, curr);
-    if (!engulfing) {
+    const setup = detectCandidateCandleSetup(prev, curr, config.requireEngulfingConfirmation);
+    if (!setup) {
       continue;
     }
 
-    // Step 1: Reject weak / tiny-body / dead-chop engulfings before classification
-    const rangeAtrRatio = engulfing.currRange / atr;
+    // Step 1: Reject weak / tiny-body / dead-chop patterns before classification
+    const rangeAtrRatio = setup.currRange / atr;
     if (
       rangeAtrRatio < config.minCandleRangeAtr ||
-      engulfing.bodyToRange < config.minBodyToRangeRatio ||
-      engulfing.bodyEngulfRatio < config.minEngulfBodyRatio
+      setup.bodyToRange < config.minBodyToRangeRatio ||
+      (config.requireEngulfingConfirmation && setup.bodyEngulfRatio < config.minEngulfBodyRatio)
     ) {
       summary.rejectedWeakCandle += 1;
       signals.push({
         barIndex: i,
         time: curr.time,
         timeLabel,
-        direction: engulfing.direction,
+        direction: setup.direction,
         status: 'REJECTED_WEAK_CANDLE',
         markerShape: 'NONE',
         markerColor: 'NONE',
         executable: false,
-        reason: `Rejected (Weak Signal): range=${rangeAtrRatio.toFixed(2)}x ATR (min ${config.minCandleRangeAtr.toFixed(2)}), body/range=${engulfing.bodyToRange.toFixed(2)} (min ${config.minBodyToRangeRatio.toFixed(2)}), engulf=${engulfing.bodyEngulfRatio.toFixed(2)}x (min ${config.minEngulfBodyRatio.toFixed(2)}x).`,
+        reason: `Rejected (Weak Signal): range=${rangeAtrRatio.toFixed(2)}x ATR (min ${config.minCandleRangeAtr.toFixed(2)}), body/range=${setup.bodyToRange.toFixed(2)} (min ${config.minBodyToRangeRatio.toFixed(2)}), engulf=${setup.bodyEngulfRatio.toFixed(2)}x.`,
         referenceEntryPrice: null,
         stopLoss: null,
         takeProfit: null,
@@ -591,60 +1207,80 @@ export function evaluatePivotEngulfingStrategy(
     }
 
     const { stopLoss, takeProfit, riskDistance, rewardDistance } = computeStopAndTarget(
-      engulfing.direction,
+      setup.direction,
       prev,
       curr,
       atr,
       pivots,
       config,
-      costSpec.decimals
+      costSpec
     );
 
-    // Step 2: Trend-bias, sideways market filter, and hourly pivot bias confirmation -> HOLLOW TRIANGLE on failure
+    // Step 2: Trend-bias, sideways market filter, and pivot bias confirmation -> HOLLOW TRIANGLE on failure
     const emaDiff = fastEma - slowEma;
     const minSep = config.minEmaSeparationAtr * atr;
     const minSlope = config.minSmaSlopeAtr * atr;
     const trendReasons: string[] = [];
 
-    if (engulfing.direction === 'BUY') {
+    if (setup.direction === 'BUY') {
       if (emaDiff <= 0) {
-        trendReasons.push(`Fast EMA(${config.fastEmaPeriod}) <= Slow EMA(${config.slowEmaPeriod})`);
+        trendReasons.push(
+          `${config.trendTimeframe} Fast EMA(${config.fastEmaPeriod}) <= Slow EMA(${config.slowEmaPeriod})`
+        );
       } else if (emaDiff < minSep) {
         trendReasons.push(
           `Sideways EMA compression (${(emaDiff / atr).toFixed(2)} ATR < ${config.minEmaSeparationAtr.toFixed(2)} ATR)`
         );
       }
       if (curr.close <= smaTrend) {
-        trendReasons.push(`Close ${curr.close.toFixed(costSpec.decimals)} <= SMA(${config.smaTrendPeriod}) ${smaTrend.toFixed(costSpec.decimals)}`);
+        trendReasons.push(
+          `Close ${curr.close.toFixed(costSpec.decimals)} <= ${config.trendTimeframe} SMA(${config.smaTrendPeriod}) ${smaTrend.toFixed(costSpec.decimals)}`
+        );
       }
       if (smaSlope < minSlope) {
-        trendReasons.push(`SMA slope ${(smaSlope / atr).toFixed(2)} ATR < +${config.minSmaSlopeAtr.toFixed(2)} ATR (flat/downtrend)`);
+        trendReasons.push(
+          `SMA slope ${(smaSlope / atr).toFixed(2)} ATR < +${config.minSmaSlopeAtr.toFixed(2)} ATR`
+        );
       }
       if (curr.close < pivots.s1) {
-        trendReasons.push(`Price ${curr.close.toFixed(costSpec.decimals)} below hourly S1 ${pivots.s1.toFixed(costSpec.decimals)}`);
+        trendReasons.push(
+          `Price ${curr.close.toFixed(costSpec.decimals)} below ${config.pivotTimeframe} S1 ${pivots.s1.toFixed(costSpec.decimals)}`
+        );
       }
       if (curr.close >= pivots.r2 - 0.35 * riskDistance) {
-        trendReasons.push(`Chasing into hourly R2 ceiling (${pivots.r2.toFixed(costSpec.decimals)})`);
+        trendReasons.push(
+          `Chasing into ${config.pivotTimeframe} R2 ceiling (${pivots.r2.toFixed(costSpec.decimals)})`
+        );
       }
     } else {
       if (emaDiff >= 0) {
-        trendReasons.push(`Fast EMA(${config.fastEmaPeriod}) >= Slow EMA(${config.slowEmaPeriod})`);
+        trendReasons.push(
+          `${config.trendTimeframe} Fast EMA(${config.fastEmaPeriod}) >= Slow EMA(${config.slowEmaPeriod})`
+        );
       } else if (Math.abs(emaDiff) < minSep) {
         trendReasons.push(
           `Sideways EMA compression (${(Math.abs(emaDiff) / atr).toFixed(2)} ATR < ${config.minEmaSeparationAtr.toFixed(2)} ATR)`
         );
       }
       if (curr.close >= smaTrend) {
-        trendReasons.push(`Close ${curr.close.toFixed(costSpec.decimals)} >= SMA(${config.smaTrendPeriod}) ${smaTrend.toFixed(costSpec.decimals)}`);
+        trendReasons.push(
+          `Close ${curr.close.toFixed(costSpec.decimals)} >= ${config.trendTimeframe} SMA(${config.smaTrendPeriod}) ${smaTrend.toFixed(costSpec.decimals)}`
+        );
       }
       if (smaSlope > -minSlope) {
-        trendReasons.push(`SMA slope ${(smaSlope / atr).toFixed(2)} ATR > -${config.minSmaSlopeAtr.toFixed(2)} ATR (flat/uptrend)`);
+        trendReasons.push(
+          `SMA slope ${(smaSlope / atr).toFixed(2)} ATR > -${config.minSmaSlopeAtr.toFixed(2)} ATR`
+        );
       }
       if (curr.close > pivots.r1) {
-        trendReasons.push(`Price ${curr.close.toFixed(costSpec.decimals)} above hourly R1 ${pivots.r1.toFixed(costSpec.decimals)}`);
+        trendReasons.push(
+          `Price ${curr.close.toFixed(costSpec.decimals)} above ${config.pivotTimeframe} R1 ${pivots.r1.toFixed(costSpec.decimals)}`
+        );
       }
       if (curr.close <= pivots.s2 + 0.35 * riskDistance) {
-        trendReasons.push(`Selling into hourly S2 floor (${pivots.s2.toFixed(costSpec.decimals)})`);
+        trendReasons.push(
+          `Selling into ${config.pivotTimeframe} S2 floor (${pivots.s2.toFixed(costSpec.decimals)})`
+        );
       }
     }
 
@@ -654,10 +1290,10 @@ export function evaluatePivotEngulfingStrategy(
         barIndex: i,
         time: curr.time,
         timeLabel,
-        direction: engulfing.direction,
+        direction: setup.direction,
         status: 'REJECTED_TREND',
         markerShape: 'HOLLOW_TRIANGLE',
-        markerColor: engulfing.direction === 'BUY' ? 'GREEN' : 'RED',
+        markerColor: setup.direction === 'BUY' ? 'GREEN' : 'RED',
         executable: false,
         reason: `Rejected (Hollow Triangle - Trend Bias): ${trendReasons.join('; ')}.`,
         referenceEntryPrice: null,
@@ -671,14 +1307,17 @@ export function evaluatePivotEngulfingStrategy(
       continue;
     }
 
-    // Step 3: Volume confirmation -> GREY TRIANGLE on failure
-    if (!Number.isFinite(volumeSma) || volumeSma <= 0 || curr.volume <= 0 || volumeRatio < config.minVolumeRatio) {
+    // Step 3: Volume confirmation (configurable toggle) -> GREY TRIANGLE on failure
+    if (
+      config.enableVolumeConfirmation &&
+      (!Number.isFinite(volumeSma) || volumeSma <= 0 || curr.volume <= 0 || volumeRatio < config.minVolumeRatio)
+    ) {
       summary.rejectedVolumeGrey += 1;
       signals.push({
         barIndex: i,
         time: curr.time,
         timeLabel,
-        direction: engulfing.direction,
+        direction: setup.direction,
         status: 'REJECTED_VOLUME',
         markerShape: 'GREY_TRIANGLE',
         markerColor: 'GREY',
@@ -695,7 +1334,35 @@ export function evaluatePivotEngulfingStrategy(
       continue;
     }
 
-    // Step 4: Cost-adjusted Reward:Risk check (accounts for spread + slippage + commission)
+    // Step 4: Symbol & BUY/SELL permission guardrails
+    const dirAllowed = setup.direction === 'BUY' ? config.allowBuy : config.allowSell;
+    if (!symbolAllowed || !dirAllowed) {
+      summary.rejectedPermission += 1;
+      const permReason = !symbolAllowed
+        ? `Symbol ${options.symbol} excluded in Pivot Engulfing trading symbols list`
+        : `${setup.direction} signals disabled in Pivot Engulfing settings`;
+      signals.push({
+        barIndex: i,
+        time: curr.time,
+        timeLabel,
+        direction: setup.direction,
+        status: 'REJECTED_PERMISSION',
+        markerShape: 'NONE',
+        markerColor: 'NONE',
+        executable: false,
+        reason: `Rejected (Permission): ${permReason}.`,
+        referenceEntryPrice: null,
+        stopLoss: null,
+        takeProfit: null,
+        riskDistance,
+        rewardDistance,
+        netRewardRisk: null,
+        indicators,
+      });
+      continue;
+    }
+
+    // Step 5: Cost-adjusted Reward:Risk check (accounts for spread + slippage + commission)
     const netReward = rewardDistance - totalCostPrice;
     const netRisk = riskDistance + totalCostPrice;
     const netRewardRisk = netRisk > 0 ? netReward / netRisk : 0;
@@ -706,7 +1373,7 @@ export function evaluatePivotEngulfingStrategy(
         barIndex: i,
         time: curr.time,
         timeLabel,
-        direction: engulfing.direction,
+        direction: setup.direction,
         status: 'REJECTED_COST_OR_STRUCTURE',
         markerShape: 'NONE',
         markerColor: 'NONE',
@@ -723,15 +1390,15 @@ export function evaluatePivotEngulfingStrategy(
       continue;
     }
 
-    // Step 5: Accepted signal -> FILLED TRIANGLE
-    if (engulfing.direction === 'BUY') {
+    // Step 6: Accepted signal -> FILLED TRIANGLE
+    if (setup.direction === 'BUY') {
       summary.acceptedBuy += 1;
     } else {
       summary.acceptedSell += 1;
     }
 
     const pivotContext =
-      engulfing.direction === 'BUY'
+      setup.direction === 'BUY'
         ? `P=${pivots.p.toFixed(costSpec.decimals)} R1=${pivots.r1.toFixed(costSpec.decimals)} R2=${pivots.r2.toFixed(costSpec.decimals)}`
         : `P=${pivots.p.toFixed(costSpec.decimals)} S1=${pivots.s1.toFixed(costSpec.decimals)} S2=${pivots.s2.toFixed(costSpec.decimals)}`;
 
@@ -739,12 +1406,12 @@ export function evaluatePivotEngulfingStrategy(
       barIndex: i,
       time: curr.time,
       timeLabel,
-      direction: engulfing.direction,
-      status: engulfing.direction === 'BUY' ? 'ACCEPTED_BUY' : 'ACCEPTED_SELL',
+      direction: setup.direction,
+      status: setup.direction === 'BUY' ? 'ACCEPTED_BUY' : 'ACCEPTED_SELL',
       markerShape: 'FILLED_TRIANGLE',
-      markerColor: engulfing.direction === 'BUY' ? 'GREEN' : 'RED',
+      markerColor: setup.direction === 'BUY' ? 'GREEN' : 'RED',
       executable: true,
-      reason: `Accepted (${engulfing.direction === 'BUY' ? 'Filled Green' : 'Filled Red'} Triangle): closed ${engulfing.direction === 'BUY' ? 'bullish' : 'bearish'} engulfing (${engulfing.bodyEngulfRatio.toFixed(2)}x body), EMA(${config.fastEmaPeriod}/${config.slowEmaPeriod}) & SMA(${config.smaTrendPeriod}) trend aligned, volume ${volumeRatio.toFixed(2)}x avg, hourly ${pivotContext}, net R:R=${netRewardRisk.toFixed(2)}.`,
+      reason: `Accepted (${setup.direction === 'BUY' ? 'Filled Green' : 'Filled Red'} Triangle): ${config.requireEngulfingConfirmation ? 'closed engulfing' : 'directional expansion'} (${setup.bodyEngulfRatio.toFixed(2)}x body), ${config.trendTimeframe} EMA(${config.fastEmaPeriod}/${config.slowEmaPeriod}) & SMA(${config.smaTrendPeriod}), ${config.enableVolumeConfirmation ? `vol ${volumeRatio.toFixed(2)}x, ` : ''}${config.pivotTimeframe} ${pivotContext}, net R:R=${netRewardRisk.toFixed(2)}.`,
       referenceEntryPrice: roundPrice(curr.close, costSpec.decimals),
       stopLoss,
       takeProfit,
@@ -761,5 +1428,207 @@ export function evaluatePivotEngulfingStrategy(
     signals,
     executableSignals: signals.filter((s) => s.executable),
     summary,
+    series: {
+      fastEmaSeries: trendState.fastEmaSeries,
+      slowEmaSeries: trendState.slowEmaSeries,
+      smaTrendSeries: trendState.smaTrendSeries,
+      pivotSeries,
+    },
+  };
+}
+
+function candlesToStrategyBars(
+  candles: Candle[],
+  timeframe: StrategyTimeframe,
+  assumeLatestForming: boolean
+): StrategyBar[] {
+  const stepSec = timeframeToSeconds(timeframe);
+  const nowAnchor = Math.floor(Date.now() / 1000) - candles.length * stepSec;
+  return candles.map((c, idx) => ({
+    time: typeof c.time === 'number' && Number.isFinite(c.time) && c.time > 0 ? c.time : nowAnchor + idx * stepSec,
+    timeLabel: c.timeLabel,
+    open: c.open,
+    high: c.high,
+    low: c.low,
+    close: c.close,
+    volume: typeof c.volume === 'number' && Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 100,
+    isClosed: assumeLatestForming && idx === candles.length - 1 ? false : true,
+  }));
+}
+
+export interface PivotEngulfingMarketAssessment {
+  symbol: string;
+  score: number; // 0..9
+  bias: MarketBias;
+  signal: OrderSide | null;
+  reason: string;
+  slPips: number;
+  tpPips: number;
+  lots: number;
+  evaluation: StrategyEvaluationResult | null;
+}
+
+/**
+ * Isolated dashboard/live-market adapter for the Pivot Engulfing strategy.
+ * Leaves existing `strategyEngine.ts` completely untouched.
+ */
+export function evaluatePivotEngulfingForMarket(
+  market: MarketSymbol,
+  config: PivotEngulfingConfig,
+  trendCandles?: Candle[],
+  accountBalance = 500,
+  fallbackLots = 0.1
+): PivotEngulfingMarketAssessment {
+  if (market.tradable === false) {
+    return {
+      symbol: market.symbol,
+      score: 0,
+      bias: 'Waiting',
+      signal: null,
+      reason: market.untradableReason || 'Instrument not tradable',
+      slPips: config.fixedStopLossPips,
+      tpPips: config.fixedTakeProfitPips,
+      lots: fallbackLots,
+      evaluation: null,
+    };
+  }
+
+  if (market.enabled === false) {
+    return {
+      symbol: market.symbol,
+      score: 0,
+      bias: 'Waiting',
+      signal: null,
+      reason: 'Market disabled by user',
+      slPips: config.fixedStopLossPips,
+      tpPips: config.fixedTakeProfitPips,
+      lots: fallbackLots,
+      evaluation: null,
+    };
+  }
+
+  const symbolIncluded =
+    config.tradingSymbols.length === 0 ||
+    config.tradingSymbols.some((s) => s.toLowerCase() === market.symbol.toLowerCase());
+
+  if (!market.candles || market.candles.length < 10) {
+    return {
+      symbol: market.symbol,
+      score: 0,
+      bias: 'Waiting',
+      signal: null,
+      reason: 'Insufficient candle history',
+      slPips: config.fixedStopLossPips,
+      tpPips: config.fixedTakeProfitPips,
+      lots: fallbackLots,
+      evaluation: null,
+    };
+  }
+
+  const bars = candlesToStrategyBars(
+    market.candles,
+    config.entryTimeframe,
+    config.assumeLatestCandleForming
+  );
+  const trendBars =
+    trendCandles && trendCandles.length > 0
+      ? candlesToStrategyBars(trendCandles, config.trendTimeframe, true)
+      : undefined;
+
+  const costSpec: TradingCostSpec = {
+    pipSize: market.pipSize,
+    decimals: market.decimals,
+    contractSize: market.contractSize,
+    spreadPips: market.spreadPips,
+    slippagePipsPerSide: market.category === 'Forex' ? 0.2 : 0.3,
+    commissionPerLotRoundTrip: 7.0,
+    referenceLots: fallbackLots,
+  };
+
+  const evaluation = evaluatePivotEngulfingStrategy(bars, config, costSpec, {
+    symbol: market.symbol,
+    trendBars,
+  });
+
+  if (!symbolIncluded) {
+    return {
+      symbol: market.symbol,
+      score: 0,
+      bias: 'Waiting',
+      signal: null,
+      reason: `${market.symbol} excluded in Pivot Engulfing trading symbols`,
+      slPips: config.fixedStopLossPips,
+      tpPips: config.fixedTakeProfitPips,
+      lots: fallbackLots,
+      evaluation,
+    };
+  }
+
+  // Latest closed bar index is bars.length - 2 when latest candle is forming
+  const latestClosedIdx = config.assumeLatestCandleForming ? bars.length - 2 : bars.length - 1;
+  const latestSignal = evaluation.signals.find((s) => s.barIndex === latestClosedIdx);
+
+  const lastFast = evaluation.series.fastEmaSeries[latestClosedIdx];
+  const lastSlow = evaluation.series.slowEmaSeries[latestClosedIdx];
+  const lastSma = evaluation.series.smaTrendSeries[latestClosedIdx];
+  const refClose = bars[latestClosedIdx]?.close ?? 0;
+
+  let bias: MarketBias = 'Waiting';
+  let score = 4;
+  if (Number.isFinite(lastFast) && Number.isFinite(lastSlow) && Number.isFinite(lastSma)) {
+    const bullAligned = lastFast > lastSlow && refClose > lastSma;
+    const bearAligned = lastFast < lastSlow && refClose < lastSma;
+    if (bullAligned) {
+      bias = 'Bullish';
+      score = 7;
+    } else if (bearAligned) {
+      bias = 'Bearish';
+      score = 7;
+    }
+  }
+
+  if (latestSignal?.executable && latestSignal.direction) {
+    score = 9;
+    bias = latestSignal.direction === 'BUY' ? 'Bullish' : 'Bearish';
+    const slPips = Math.max(
+      1,
+      Math.round((latestSignal.riskDistance ?? config.fixedStopLossPips * market.pipSize) / market.pipSize)
+    );
+    const tpPips = Math.max(
+      1,
+      Math.round((latestSignal.rewardDistance ?? config.fixedTakeProfitPips * market.pipSize) / market.pipSize)
+    );
+    const riskBudgetUsd = Math.max(0.5, (accountBalance * config.riskPerTradePct) / 100);
+    const dollarRiskPerLot = (latestSignal.riskDistance ?? slPips * market.pipSize) * market.contractSize;
+    const rawLots = dollarRiskPerLot > 0 ? riskBudgetUsd / dollarRiskPerLot : fallbackLots;
+    const minVol = market.volumeMin ?? 0.01;
+    const maxVol = market.volumeMax ?? 100;
+    const step = market.volumeStep ?? 0.01;
+    const clamped = Math.min(maxVol, Math.max(minVol, rawLots));
+    const lots = Number(Math.max(minVol, Math.round(clamped / step) * step).toFixed(2));
+
+    return {
+      symbol: market.symbol,
+      score,
+      bias,
+      signal: latestSignal.direction,
+      reason: latestSignal.reason,
+      slPips,
+      tpPips,
+      lots,
+      evaluation,
+    };
+  }
+
+  return {
+    symbol: market.symbol,
+    score: latestSignal ? 5 : score,
+    bias,
+    signal: null,
+    reason: latestSignal?.reason || 'Awaiting Pivot Engulfing setup on closed candle',
+    slPips: config.fixedStopLossPips,
+    tpPips: config.fixedTakeProfitPips,
+    lots: fallbackLots,
+    evaluation,
   };
 }

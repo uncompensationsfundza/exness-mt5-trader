@@ -2,11 +2,16 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
+  PivotEngulfingConfig,
   Timeframe,
   TradingMode,
   TradingSettings,
   TradingStrategy,
 } from '../types/trading';
+import {
+  DEFAULT_PIVOT_ENGULFING_CONFIG,
+  validatePivotEngulfingConfig,
+} from '../services/pivotEngulfingStrategy';
 
 export interface PersistedAppSettings {
   version: 1;
@@ -17,6 +22,7 @@ export interface PersistedAppSettings {
   scannerEnabled: boolean;
   disabledSymbols: string[];
   preferredAccountMode: 'DEMO' | 'REAL';
+  pivotEngulfing: PivotEngulfingConfig;
 }
 
 export interface LoadSettingsResult {
@@ -45,8 +51,9 @@ const VALID_STRATEGIES: readonly TradingStrategy[] = [
   'EMA Cross',
   'Breakout',
   'Scalping',
+  'Pivot Engulfing',
 ];
-const VALID_TIMEFRAMES: readonly Timeframe[] = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4'];
+const VALID_TIMEFRAMES: readonly Timeframe[] = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 const VALID_RISK_VALUES = ['0.5%', '1%', '2%', '3%', '5%'] as const;
 const VALID_DAILY_LOSS = ['-2%', '-5%', '-10%', '-15%'] as const;
 const VALID_SYMBOL_SCOPES = [
@@ -80,6 +87,10 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
     scannerEnabled: true,
     disabledSymbols: [],
     preferredAccountMode: 'DEMO',
+    pivotEngulfing: {
+      ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+      tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
+    },
   };
 }
 
@@ -286,9 +297,26 @@ export function validatePersistedSettings(raw: unknown): {
       ? raw.updatedAt.trim()
       : '';
 
+  let pivotEngulfing = defaults.pivotEngulfing;
+  const pivotErrors: string[] = [];
+  if (raw.pivotEngulfing !== undefined) {
+    if (isPlainObject(raw.pivotEngulfing)) {
+      const checked = validatePivotEngulfingConfig(raw.pivotEngulfing);
+      pivotEngulfing = checked.normalized;
+      for (const [k, msg] of Object.entries(checked.errors)) {
+        pivotErrors.push(`pivotEngulfing.${k}: ${msg}`);
+        warnings.push(`Invalid pivotEngulfing.${k}: ${msg}`);
+      }
+    } else {
+      warnings.push('Invalid pivotEngulfing object; using defaults');
+      pivotErrors.push('Invalid pivotEngulfing payload');
+    }
+  }
+
   // Recognize whether the object actually held recognizable settings data
   const hasAnyRecognizedField =
     isPlainObject(raw.settings) ||
+    isPlainObject(raw.pivotEngulfing) ||
     raw.manualLots !== undefined ||
     raw.selectedSymbol !== undefined ||
     raw.scannerEnabled !== undefined ||
@@ -299,7 +327,7 @@ export function validatePersistedSettings(raw: unknown): {
     raw.riskPerTrade !== undefined;
 
   return {
-    valid: hasAnyRecognizedField,
+    valid: hasAnyRecognizedField && pivotErrors.length === 0,
     warnings,
     data: {
       version: 1,
@@ -310,6 +338,7 @@ export function validatePersistedSettings(raw: unknown): {
       scannerEnabled,
       disabledSymbols,
       preferredAccountMode,
+      pivotEngulfing,
     },
   };
 }
@@ -423,6 +452,10 @@ export function savePersistedSettings(
   fs.mkdirSync(dir, { recursive: true });
 
   const validated = validatePersistedSettings(input);
+  if (validated.warnings.some((w) => w.startsWith('Invalid pivotEngulfing.'))) {
+    const errMsg = validated.warnings.filter((w) => w.startsWith('Invalid pivotEngulfing.')).join('; ');
+    throw new Error(errMsg);
+  }
   const savedAt = new Date().toISOString();
   const payloadToPersist: PersistedAppSettings = {
     ...validated.data,

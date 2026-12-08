@@ -1,17 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Candle, MarketSymbol, OpenTrade, Timeframe } from '../types/trading';
+import {
+  PivotEngulfingSignal,
+  StrategyEvaluationResult,
+} from '../services/pivotEngulfingStrategy';
 import { GoldBarsIcon } from './ExnessLogo';
 
 interface CandlestickChartProps {
   market: MarketSymbol;
   timeframe: Timeframe;
   openTrades: OpenTrade[];
+  pivotEngulfingEvaluation?: StrategyEvaluationResult | null;
 }
 
 export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   market,
   timeframe,
   openTrades,
+  pivotEngulfingEvaluation = null,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -24,6 +30,16 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const inspectedCandle: Candle | undefined =
     hoverIdx !== null && candles[hoverIdx] ? candles[hoverIdx] : lastCandle;
   const symbolTrades = openTrades.filter((t) => t.symbol === market.symbol);
+  const signalsByBar = new Map<number, PivotEngulfingSignal>();
+  if (pivotEngulfingEvaluation) {
+    for (const sig of pivotEngulfingEvaluation.signals) {
+      if (sig.markerShape !== 'NONE') {
+        signalsByBar.set(sig.barIndex, sig);
+      }
+    }
+  }
+  const inspectedSignal: PivotEngulfingSignal | undefined =
+    hoverIdx !== null ? signalsByBar.get(hoverIdx) : undefined;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -182,25 +198,84 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
     });
 
-    // EMA 200 yellow curve
-    ctx.strokeStyle = '#facc15';
-    ctx.lineWidth = 2.4;
-    ctx.lineJoin = 'round';
-    ctx.beginPath();
-    let startedEma = false;
-    candles.forEach((c, idx) => {
-      if (!Number.isFinite(c.ema200) || c.ema200 <= 0) return;
-      const x = padLeft + idx * stepX + stepX / 2;
-      const y = priceToY(c.ema200);
-      if (!startedEma) {
-        ctx.moveTo(x, y);
-        startedEma = true;
-      } else {
-        ctx.lineTo(x, y);
+    if (pivotEngulfingEvaluation) {
+      const drawSeriesCurve = (series: number[], color: string, widthPx: number) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = widthPx;
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        let started = false;
+        series.forEach((val, idx) => {
+          if (!Number.isFinite(val) || val <= 0 || idx >= candles.length) return;
+          const x = padLeft + idx * stepX + stepX / 2;
+          const y = priceToY(val);
+          if (y < padTop - 20 || y > padTop + plotH + 20) return;
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        });
+        if (started) ctx.stroke();
+      };
+
+      // Fast EMA (cyan), Slow EMA (orange), SMA Trend (purple)
+      drawSeriesCurve(pivotEngulfingEvaluation.series.smaTrendSeries, '#c084fc', 1.6);
+      drawSeriesCurve(pivotEngulfingEvaluation.series.slowEmaSeries, '#fb923c', 1.6);
+      drawSeriesCurve(pivotEngulfingEvaluation.series.fastEmaSeries, '#38bdf8', 1.8);
+
+      // Latest causal Pivot Levels (P, R1, S1)
+      const latestPivot = [...pivotEngulfingEvaluation.series.pivotSeries]
+        .reverse()
+        .find((p) => p !== null);
+      if (latestPivot) {
+        const pivotLines: Array<{ label: string; val: number; color: string }> = [
+          { label: `${pivotEngulfingEvaluation.config.pivotTimeframe} P`, val: latestPivot.p, color: 'rgba(250, 204, 21, 0.55)' },
+          { label: 'R1', val: latestPivot.r1, color: 'rgba(45, 212, 191, 0.45)' },
+          { label: 'S1', val: latestPivot.s1, color: 'rgba(251, 113, 133, 0.45)' },
+        ];
+        for (const pl of pivotLines) {
+          const py = priceToY(pl.val);
+          if (py >= padTop && py <= padTop + plotH) {
+            ctx.save();
+            ctx.setLineDash([4, 4]);
+            ctx.strokeStyle = pl.color;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(padLeft, py);
+            ctx.lineTo(padLeft + plotW, py);
+            ctx.stroke();
+            ctx.restore();
+            ctx.fillStyle = pl.color;
+            ctx.font = '600 9px "IBM Plex Mono", monospace';
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(pl.label, padLeft + plotW - 4, py - 2);
+          }
+        }
       }
-    });
-    if (startedEma) {
-      ctx.stroke();
+    } else {
+      // EMA 200 yellow curve (existing strategies untouched)
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2.4;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      let startedEma = false;
+      candles.forEach((c, idx) => {
+        if (!Number.isFinite(c.ema200) || c.ema200 <= 0) return;
+        const x = padLeft + idx * stepX + stepX / 2;
+        const y = priceToY(c.ema200);
+        if (!startedEma) {
+          ctx.moveTo(x, y);
+          startedEma = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      });
+      if (startedEma) {
+        ctx.stroke();
+      }
     }
 
     // Candlesticks
@@ -228,6 +303,41 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       const bodyH = Math.max(2, Math.abs(yClose - yOpen));
       ctx.fillStyle = color;
       ctx.fillRect(xCenter - bodyWidth / 2, bodyTop, bodyWidth, bodyH);
+
+      // Pivot Engulfing Triangle Markers (Filled BUY/SELL, Hollow Trend-Rejected, Grey Volume-Rejected)
+      const sig = signalsByBar.get(idx);
+      if (sig && sig.markerShape !== 'NONE' && sig.direction) {
+        const isUp = sig.direction === 'BUY';
+        const triSize = 5.5;
+        const cy = isUp ? Math.min(padTop + plotH - 6, yLow + 10) : Math.max(padTop + 6, yHigh - 10);
+        const triColor =
+          sig.markerColor === 'GREEN'
+            ? '#22c55e'
+            : sig.markerColor === 'RED'
+            ? '#ef4444'
+            : '#94a3b8';
+
+        ctx.beginPath();
+        if (isUp) {
+          ctx.moveTo(xCenter, cy - triSize);
+          ctx.lineTo(xCenter - triSize, cy + triSize);
+          ctx.lineTo(xCenter + triSize, cy + triSize);
+        } else {
+          ctx.moveTo(xCenter, cy + triSize);
+          ctx.lineTo(xCenter - triSize, cy - triSize);
+          ctx.lineTo(xCenter + triSize, cy - triSize);
+        }
+        ctx.closePath();
+
+        if (sig.markerShape === 'HOLLOW_TRIANGLE') {
+          ctx.strokeStyle = triColor;
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = triColor;
+          ctx.fill();
+        }
+      }
     });
 
     // Current Price Horizontal Dashed Line + Green Badge
@@ -284,7 +394,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
       ctx.restore();
     }
-  }, [candles, market, size, hoverIdx, mousePos, lastCandle, symbolTrades]);
+  }, [candles, market, size, hoverIdx, mousePos, lastCandle, symbolTrades, pivotEngulfingEvaluation]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -375,14 +485,43 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           </div>
         )}
 
-        {/* EMA 200 Legend Pill (matching screenshot bottom-left overlay) */}
-        <div className="pointer-events-none absolute left-3 bottom-8 flex items-center gap-2 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-xs font-medium text-slate-200 shadow-sm">
-          <span className="w-5 h-1.5 rounded-full bg-yellow-400 inline-block" />
-          <span>EMA 200</span>
-          <span className="font-mono-num text-[11px] text-yellow-300/90">
-            {inspectedCandle ? fmt(inspectedCandle.ema200) : '—'}
-          </span>
-        </div>
+        {inspectedSignal && (
+          <div className="pointer-events-none absolute left-3 top-2 max-w-md px-2.5 py-1 rounded bg-[#141c28]/95 border border-[#32425c] text-[11px] text-slate-200 shadow-lg">
+            {inspectedSignal.reason}
+          </div>
+        )}
+
+        {/* Strategy Overlay Legend Pill */}
+        {pivotEngulfingEvaluation ? (
+          <div className="pointer-events-none absolute left-3 bottom-8 flex flex-wrap items-center gap-2.5 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[11px] font-medium text-slate-200 shadow-sm">
+            <span className="inline-flex items-center gap-1">
+              <span className="w-3 h-1 rounded-full bg-sky-400 inline-block" />
+              <span>EMA {pivotEngulfingEvaluation.config.fastEmaPeriod}</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-3 h-1 rounded-full bg-orange-400 inline-block" />
+              <span>EMA {pivotEngulfingEvaluation.config.slowEmaPeriod}</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-3 h-1 rounded-full bg-purple-400 inline-block" />
+              <span>
+                {pivotEngulfingEvaluation.config.trendTimeframe} SMA{' '}
+                {pivotEngulfingEvaluation.config.smaTrendPeriod}
+              </span>
+            </span>
+            <span className="text-slate-400">
+              Pivots: {pivotEngulfingEvaluation.config.pivotTimeframe}
+            </span>
+          </div>
+        ) : (
+          <div className="pointer-events-none absolute left-3 bottom-8 flex items-center gap-2 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-xs font-medium text-slate-200 shadow-sm">
+            <span className="w-5 h-1.5 rounded-full bg-yellow-400 inline-block" />
+            <span>EMA 200</span>
+            <span className="font-mono-num text-[11px] text-yellow-300/90">
+              {inspectedCandle ? fmt(inspectedCandle.ema200) : '—'}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );

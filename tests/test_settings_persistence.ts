@@ -11,6 +11,7 @@ import {
   loadPersistedSettings,
   savePersistedSettings,
 } from '../src/server/settingsStore';
+import { DEFAULT_PIVOT_ENGULFING_CONFIG } from '../src/services/pivotEngulfingStrategy';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -341,6 +342,7 @@ test('server.cjs survives full app restart & version upgrade while preserving se
             takeProfitPips: number;
             stopLossPips: number;
           };
+          pivotEngulfing: unknown;
         };
       };
       assert.equal(upgradedJson.ok, true);
@@ -355,8 +357,136 @@ test('server.cjs survives full app restart & version upgrade while preserving se
       assert.equal(upgradedJson.data.settings.strategy, 'Breakout');
       assert.equal(upgradedJson.data.settings.takeProfitPips, 45);
       assert.equal(upgradedJson.data.settings.stopLossPips, 20);
+      assert.deepEqual(upgradedJson.data.pivotEngulfing, DEFAULT_PIVOT_ENGULFING_CONFIG);
     } finally {
       child2.kill();
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('persists custom Pivot Engulfing strategy parameters and rejects invalid config cleanly', async () => {
+  const workDir = makeTempDir('exness-pivot-settings-');
+  const localAppData = path.join(workDir, 'LocalAppData');
+  const appDir = path.join(workDir, 'app');
+  fs.mkdirSync(localAppData, { recursive: true });
+  fs.mkdirSync(path.join(appDir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'dist', 'index.html'), '<html><body>ok</body></html>', 'utf8');
+
+  const esbuildBin = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild'
+  );
+  const serverPath = path.join(appDir, 'server.cjs');
+  const bundleResult = spawnSync(
+    esbuildBin,
+    [
+      path.resolve(process.cwd(), 'server.ts'),
+      '--bundle',
+      '--platform=node',
+      '--format=cjs',
+      `--outfile=${serverPath}`,
+    ],
+    { encoding: 'utf8', shell: process.platform === 'win32' }
+  );
+  assert.equal(bundleResult.status, 0, `esbuild failed: ${bundleResult.stderr}`);
+
+  const customPivot = {
+    ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+    entryTimeframe: 'M5' as const,
+    trendTimeframe: 'H1' as const,
+    pivotTimeframe: 'D1' as const,
+    fastEmaPeriod: 8,
+    slowEmaPeriod: 24,
+    smaTrendPeriod: 100,
+    enableVolumeConfirmation: false,
+    minVolumeRatio: 1.5,
+    requireEngulfingConfirmation: true,
+    stopLossMethod: 'FIXED_PIPS' as const,
+    fixedStopLossPips: 180,
+    takeProfitMethod: 'FIXED_RR' as const,
+    rewardRiskRatio: 2.5,
+    riskPerTradePct: 1.75,
+    tradingSymbols: ['XAUUSDm', 'GBPUSDm'],
+    allowBuy: true,
+    allowSell: false,
+  };
+
+  try {
+    const port = await getFreePort();
+    const child = spawn(process.execPath, [serverPath], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        DESKTOP_HOST: '127.0.0.1',
+        APP_DIR: appDir,
+        LOCALAPPDATA: localAppData,
+        EXNESS_DATA_DIR: path.join(localAppData, 'ExnessMT5Trader'),
+      },
+      stdio: 'pipe',
+    });
+
+    try {
+      await waitForServer(`http://127.0.0.1:${port}/health`);
+
+      // Invalid Pivot Engulfing (fast >= slow EMA) returns HTTP 400
+      const invalidRes = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          settings: DEFAULT_TRADING_SETTINGS,
+          manualLots: 0.1,
+          selectedSymbol: 'XAUUSDm',
+          scannerEnabled: true,
+          disabledSymbols: [],
+          preferredAccountMode: 'DEMO',
+          pivotEngulfing: {
+            ...customPivot,
+            fastEmaPeriod: 30,
+            slowEmaPeriod: 20,
+          },
+        }),
+      });
+      assert.equal(invalidRes.status, 400);
+
+      // Valid custom Pivot Engulfing persists cleanly across requests & file reload
+      const validRes = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          settings: {
+            ...DEFAULT_TRADING_SETTINGS,
+            strategy: 'Pivot Engulfing',
+          },
+          manualLots: 0.25,
+          selectedSymbol: 'XAUUSDm',
+          scannerEnabled: true,
+          disabledSymbols: [],
+          preferredAccountMode: 'DEMO',
+          pivotEngulfing: customPivot,
+        }),
+      });
+      assert.equal(validRes.status, 200);
+
+      const getRes = await fetch(`http://127.0.0.1:${port}/api/settings`);
+      assert.equal(getRes.status, 200);
+      const loadedJson = (await getRes.json()) as {
+        ok: boolean;
+        exists: boolean;
+        data: {
+          settings: { strategy: string };
+          pivotEngulfing: typeof customPivot;
+        };
+      };
+      assert.equal(loadedJson.ok, true);
+      assert.equal(loadedJson.exists, true);
+      assert.equal(loadedJson.data.settings.strategy, 'Pivot Engulfing');
+      assert.deepEqual(loadedJson.data.pivotEngulfing, customPivot);
+    } finally {
+      child.kill();
     }
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });

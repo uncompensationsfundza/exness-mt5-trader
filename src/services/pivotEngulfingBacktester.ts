@@ -6,7 +6,9 @@ import {
   SignalDirection,
   SignalSummary,
   StrategyBar,
+  StrategyTimeframe,
   TradingCostSpec,
+  VALID_STRATEGY_TIMEFRAMES,
   evaluatePivotEngulfingStrategy,
 } from './pivotEngulfingStrategy';
 
@@ -19,6 +21,7 @@ export interface BacktestOptions {
   lotStep: number;
   config?: Partial<PivotEngulfingConfig>;
   costSpec?: Partial<TradingCostSpec>;
+  trendBars?: StrategyBar[];
 }
 
 export interface BacktestTradeRecord {
@@ -123,12 +126,24 @@ export function runPivotEngulfingBacktest(
   bars: StrategyBar[],
   optionsOverrides: Partial<BacktestOptions> = {}
 ): BacktestReport {
+  const inferredEntryTf: StrategyTimeframe = (VALID_STRATEGY_TIMEFRAMES as readonly string[]).includes(
+    timeframe.toUpperCase()
+  )
+    ? (timeframe.toUpperCase() as StrategyTimeframe)
+    : DEFAULT_PIVOT_ENGULFING_CONFIG.entryTimeframe;
+
   const options: BacktestOptions = {
     ...DEFAULT_BACKTEST_OPTIONS,
     ...optionsOverrides,
+    riskPerTradePct:
+      optionsOverrides.riskPerTradePct ??
+      optionsOverrides.config?.riskPerTradePct ??
+      DEFAULT_BACKTEST_OPTIONS.riskPerTradePct,
   };
   const strategyConfig: PivotEngulfingConfig = {
     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+    entryTimeframe: inferredEntryTf,
+    trendTimeframe: optionsOverrides.config?.trendTimeframe ?? inferredEntryTf,
     ...options.config,
     // In historical simulation, evaluate all closed bars up to n-2 so bar[i+1] always exists for next-bar entry
     assumeLatestCandleForming: options.config?.assumeLatestCandleForming ?? true,
@@ -138,7 +153,10 @@ export function runPivotEngulfingBacktest(
     ...options.costSpec,
   };
 
-  const evalResult = evaluatePivotEngulfingStrategy(bars, strategyConfig, costSpec);
+  const evalResult = evaluatePivotEngulfingStrategy(bars, strategyConfig, costSpec, {
+    symbol,
+    trendBars: options.trendBars,
+  });
   const signalByBar = new Map<number, PivotEngulfingSignal>();
   for (const sig of evalResult.signals) {
     if (sig.executable) {

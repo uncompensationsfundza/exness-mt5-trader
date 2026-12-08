@@ -2,11 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_EURUSD_COST_SPEC,
+  DEFAULT_PIVOT_ENGULFING_CONFIG,
   DEFAULT_XAUUSD_COST_SPEC,
   StrategyBar,
   calculateCausalHourlyPivots,
+  calculateCausalPivots,
+  evaluatePivotEngulfingForMarket,
   evaluatePivotEngulfingStrategy,
+  validatePivotEngulfingConfig,
 } from '../src/services/pivotEngulfingStrategy';
+import { MarketSymbol } from '../src/types/trading';
 import { runPivotEngulfingBacktest } from '../src/services/pivotEngulfingBacktester';
 
 const M15_SEC = 900;
@@ -191,20 +196,20 @@ test('classifies filled green/red BUY/SELL, hollow trend-rejected, grey volume-r
     bars.push(makeBar(i, base, base + 0.65, base - 0.35, base + 0.35, 110, true));
   }
 
-  // Bar 72: pullback bearish candle; Bar 73: strong bullish engulfing WITH high volume -> FILLED GREEN BUY
+  // Bar 72: pullback bearish candle; Bar 73: strong bullish engulfing WITH high volume -> FILLED GREEN BUY (kept cleanly under H1 R2)
   const b71 = bars[71];
-  bars.push(makeBar(72, b71.close, b71.close + 0.15, b71.close - 1.1, b71.close - 0.9, 105, true));
-  bars.push(makeBar(73, b71.close - 0.95, b71.close + 1.45, b71.close - 1.15, b71.close + 1.25, 210, true));
+  bars.push(makeBar(72, b71.close, b71.close + 0.1, b71.close - 1.15, b71.close - 0.95, 105, true));
+  bars.push(makeBar(73, b71.close - 1.0, b71.close + 0.45, b71.close - 1.15, b71.close + 0.35, 210, true));
 
   // Bar 74: pullback bearish candle; Bar 75: bullish engulfing WITH LOW volume -> GREY TRIANGLE (Volume Rejected)
   const b73 = bars[73];
-  bars.push(makeBar(74, b73.close, b73.close + 0.15, b73.close - 1.1, b73.close - 0.9, 100, true));
-  bars.push(makeBar(75, b73.close - 0.95, b73.close + 1.4, b73.close - 1.1, b73.close + 1.2, 55, true));
+  bars.push(makeBar(74, b73.close, b73.close + 0.1, b73.close - 1.05, b73.close - 0.85, 100, true));
+  bars.push(makeBar(75, b73.close - 0.9, b73.close + 0.4, b73.close - 1.0, b73.close + 0.3, 55, true));
 
   // Bar 76: bullish candle; Bar 77: strong BEARISH engulfing counter-trend in uptrend -> HOLLOW RED TRIANGLE (Trend Rejected)
   const b75 = bars[75];
-  bars.push(makeBar(76, b75.close, b75.close + 1.0, b75.close - 0.1, b75.close + 0.85, 110, true));
-  bars.push(makeBar(77, b75.close + 0.9, b75.close + 1.05, b75.close - 1.45, b75.close - 1.2, 220, true));
+  bars.push(makeBar(76, b75.close, b75.close + 0.95, b75.close - 0.1, b75.close + 0.8, 110, true));
+  bars.push(makeBar(77, b75.close + 0.85, b75.close + 0.95, b75.close - 1.45, b75.close - 1.25, 220, true));
 
   // Bar 78-79: Unfinished forming bullish engulfing candle (isClosed = false) -> UNFINISHED_CANDLE_IGNORED
   const b77 = bars[77];
@@ -213,7 +218,7 @@ test('classifies filled green/red BUY/SELL, hollow trend-rejected, grey volume-r
 
   const res = evaluatePivotEngulfingStrategy(
     bars,
-    { assumeLatestCandleForming: true },
+    { assumeLatestCandleForming: true, trendTimeframe: 'M15' },
     DEFAULT_XAUUSD_COST_SPEC
   );
 
@@ -222,20 +227,20 @@ test('classifies filled green/red BUY/SELL, hollow trend-rejected, grey volume-r
   const sig77 = res.signals.find((s) => s.barIndex === 77);
   const sig79 = res.signals.find((s) => s.barIndex === 79);
 
-  assert.ok(sig73 && sig73.status === 'ACCEPTED_BUY');
+  assert.ok(sig73 && sig73.status === 'ACCEPTED_BUY', `Expected ACCEPTED_BUY on bar 73, got ${sig73?.status}: ${sig73?.reason}`);
   assert.equal(sig73.markerShape, 'FILLED_TRIANGLE');
   assert.equal(sig73.markerColor, 'GREEN');
   assert.equal(sig73.executable, true);
   assert.ok(sig73.stopLoss !== null && sig73.takeProfit !== null);
   assert.ok(sig73.reason.includes('Filled Green Triangle'));
 
-  assert.ok(sig75 && sig75.status === 'REJECTED_VOLUME');
+  assert.ok(sig75 && sig75.status === 'REJECTED_VOLUME', `Expected REJECTED_VOLUME on bar 75, got ${sig75?.status}: ${sig75?.reason}`);
   assert.equal(sig75.markerShape, 'GREY_TRIANGLE');
   assert.equal(sig75.markerColor, 'GREY');
   assert.equal(sig75.executable, false);
   assert.ok(sig75.reason.includes('Grey Triangle - Volume'));
 
-  assert.ok(sig77 && sig77.status === 'REJECTED_TREND');
+  assert.ok(sig77 && sig77.status === 'REJECTED_TREND', `Expected REJECTED_TREND on bar 77, got ${sig77?.status}: ${sig77?.reason}`);
   assert.equal(sig77.markerShape, 'HOLLOW_TRIANGLE');
   assert.equal(sig77.markerColor, 'RED');
   assert.equal(sig77.executable, false);
@@ -251,12 +256,15 @@ test('avoids sideways choppy markets and enforces strict trading cost accounting
   for (let i = 0; i < 120; i++) {
     const center = 2650;
     const isUp = i % 2 === 0;
-    const open = isUp ? center - 0.6 : center + 0.65;
-    const close = isUp ? center + 0.65 : center - 0.65;
-    chopBars.push(makeBar(i, open, center + 0.85, center - 0.85, close, 200, true));
+    // Alternate tighter candle followed by wider sideways engulfing candle around fixed center 2650
+    const amp = i % 4 >= 2 ? 0.72 : 0.48;
+    const open = isUp ? center - amp : center + amp;
+    const close = isUp ? center + amp : center - amp;
+    chopBars.push(makeBar(i, open, center + amp + 0.18, center - amp - 0.18, close, 200, true));
   }
 
   const chopReport = runPivotEngulfingBacktest('XAUUSDm', 'M15', chopBars, {
+    config: { trendTimeframe: 'M15' },
     costSpec: DEFAULT_XAUUSD_COST_SPEC,
   });
   assert.equal(chopReport.metrics.totalTrades, 0);
@@ -315,4 +323,236 @@ test('historical multi-regime backtest reports actual profit factor, win rate, d
         `Expectancy: $${m.expectancyUsd.toFixed(2)} / trade (${m.expectancyR.toFixed(3)}R)`
     );
   }
+});
+
+test('supports arbitrary timeframes, causal higher-TF resampling, volume/engulfing toggles, SL/TP methods, permissions, and config validation', () => {
+  // 1. Config validation rejects slowEmaPeriod <= fastEmaPeriod and out-of-range inputs
+  const invalid = validatePivotEngulfingConfig({
+    ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+    fastEmaPeriod: 25,
+    slowEmaPeriod: 20,
+    riskPerTradePct: 50,
+    tradingSymbols: [],
+  });
+  assert.equal(invalid.valid, false);
+  assert.ok(invalid.errors.slowEmaPeriod);
+  assert.ok(invalid.errors.riskPerTradePct);
+  assert.ok(invalid.errors.tradingSymbols);
+
+  // 2. Causal H4 pivots differ cleanly from H1 pivots without future leak
+  const m15Bars = generateMultiRegimeM15Dataset(600, 2650, 1.4, 2, 77711);
+  const h1Pivots = calculateCausalPivots(m15Bars, 'H1', 2);
+  const h4Pivots = calculateCausalPivots(m15Bars, 'H4', 2);
+  assert.equal(h4Pivots[15], null);
+  assert.ok(h4Pivots[16] !== null);
+  assert.notDeepEqual(h4Pivots[20], h1Pivots[20]);
+
+  // 3. Multi-timeframe causal alignment (M15 entry with H1 trend confirmation via resampling)
+  const h1AlignedEval = evaluatePivotEngulfingStrategy(
+    m15Bars,
+    {
+      entryTimeframe: 'M15',
+      trendTimeframe: 'H1',
+      pivotTimeframe: 'H4',
+      smaTrendPeriod: 12,
+      smaSlopeLookback: 2,
+    },
+    DEFAULT_XAUUSD_COST_SPEC
+  );
+  assert.ok(h1AlignedEval.series.fastEmaSeries.some((v) => Number.isFinite(v)));
+
+  // 4. Volume toggle OFF unlocks grey low-volume signals; BUY/SELL & symbol permissions gate execution
+  const m5Bars: StrategyBar[] = [];
+  for (let i = 0; i < 80; i++) {
+    const t = BASE_TS + i * 300;
+    const base = 2640 + i * 0.08;
+    const inPriorHour = i >= 60 && i <= 71;
+    m5Bars.push({
+      time: t,
+      open: base,
+      high: base + (inPriorHour ? 1.8 : 0.45),
+      low: base - (inPriorHour ? 1.5 : 0.3),
+      close: base + 0.08,
+      volume: 110,
+      isClosed: true,
+    });
+  }
+  const prev = m5Bars[79];
+  m5Bars.push({
+    time: BASE_TS + 80 * 300,
+    open: prev.close,
+    high: prev.close + 0.1,
+    low: prev.close - 0.7,
+    close: prev.close - 0.6,
+    volume: 100,
+    isClosed: true,
+  });
+  m5Bars.push({
+    time: BASE_TS + 81 * 300,
+    open: prev.close - 0.65,
+    high: prev.close + 0.45,
+    low: prev.close - 0.75,
+    close: prev.close + 0.35,
+    volume: 30, // Low volume trap
+    isClosed: true,
+  });
+
+  const withVolOn = evaluatePivotEngulfingStrategy(
+    m5Bars,
+    { entryTimeframe: 'M5', trendTimeframe: 'M5', pivotTimeframe: 'H1', enableVolumeConfirmation: true },
+    DEFAULT_XAUUSD_COST_SPEC
+  );
+  assert.equal(withVolOn.signals.find((s) => s.barIndex === 81)?.status, 'REJECTED_VOLUME');
+
+  const withVolOff = evaluatePivotEngulfingStrategy(
+    m5Bars,
+    { entryTimeframe: 'M5', trendTimeframe: 'M5', pivotTimeframe: 'H1', enableVolumeConfirmation: false },
+    DEFAULT_XAUUSD_COST_SPEC
+  );
+  assert.equal(withVolOff.signals.find((s) => s.barIndex === 81)?.status, 'ACCEPTED_BUY');
+
+  // Permission blocking tests (allowBuy=false and excluded symbol)
+  const buyBlocked = evaluatePivotEngulfingStrategy(
+    m5Bars,
+    {
+      entryTimeframe: 'M5',
+      trendTimeframe: 'M5',
+      pivotTimeframe: 'H1',
+      enableVolumeConfirmation: false,
+      allowBuy: false,
+    },
+    DEFAULT_XAUUSD_COST_SPEC,
+    { symbol: 'XAUUSDm' }
+  );
+  assert.equal(buyBlocked.signals.find((s) => s.barIndex === 81)?.status, 'REJECTED_PERMISSION');
+
+  const symBlocked = evaluatePivotEngulfingStrategy(
+    m5Bars,
+    {
+      entryTimeframe: 'M5',
+      trendTimeframe: 'M5',
+      pivotTimeframe: 'H1',
+      enableVolumeConfirmation: false,
+      tradingSymbols: ['EURUSDm'],
+    },
+    DEFAULT_XAUUSD_COST_SPEC,
+    { symbol: 'XAUUSDm' }
+  );
+  assert.equal(symBlocked.signals.find((s) => s.barIndex === 81)?.status, 'REJECTED_PERMISSION');
+
+  // 5. Fixed Pips SL / Fixed Pips TP calculation accuracy
+  const fixedRisk = evaluatePivotEngulfingStrategy(
+    m5Bars,
+    {
+      entryTimeframe: 'M5',
+      trendTimeframe: 'M5',
+      pivotTimeframe: 'H1',
+      enableVolumeConfirmation: false,
+      stopLossMethod: 'FIXED_PIPS',
+      fixedStopLossPips: 10,
+      takeProfitMethod: 'FIXED_PIPS',
+      fixedTakeProfitPips: 25,
+    },
+    DEFAULT_XAUUSD_COST_SPEC
+  );
+  const fixedSig = fixedRisk.signals.find((s) => s.barIndex === 81);
+  assert.ok(fixedSig && fixedSig.executable, `Expected executable fixed-pip signal, got ${fixedSig?.status}: ${fixedSig?.reason}`);
+  assert.equal(fixedSig.riskDistance, 1.0); // 10 pips * 0.1 pipSize
+  assert.equal(fixedSig.rewardDistance, 2.5); // 25 pips * 0.1 pipSize
+
+  // 6. Non-engulfing expansion mode works when requireEngulfingConfirmation = false
+  m5Bars[81] = {
+    time: BASE_TS + 81 * 300,
+    open: m5Bars[80].close + 0.05, // Small gap up so classic engulfing open <= prev.close fails
+    high: m5Bars[80].high + 0.55,
+    low: m5Bars[80].close,
+    close: m5Bars[80].high + 0.4,
+    volume: 220,
+    isClosed: true,
+  };
+  const engulfStrict = evaluatePivotEngulfingStrategy(
+    m5Bars,
+    { entryTimeframe: 'M5', trendTimeframe: 'M5', pivotTimeframe: 'H1', requireEngulfingConfirmation: true },
+    DEFAULT_XAUUSD_COST_SPEC
+  );
+  assert.equal(engulfStrict.signals.find((s) => s.barIndex === 81), undefined);
+
+  const expansionAllowed = evaluatePivotEngulfingStrategy(
+    m5Bars,
+    {
+      entryTimeframe: 'M5',
+      trendTimeframe: 'M5',
+      pivotTimeframe: 'H1',
+      requireEngulfingConfirmation: false,
+      takeProfitMethod: 'FIXED_RR',
+    },
+    DEFAULT_XAUUSD_COST_SPEC
+  );
+  assert.equal(expansionAllowed.signals.find((s) => s.barIndex === 81)?.status, 'ACCEPTED_BUY');
+
+  // 7. Dashboard adapter produces compliant lots, SL/TP pips, and forming latest bar ignore
+  const formingMarket: MarketSymbol = {
+    symbol: 'XAUUSDm',
+    displayName: 'Gold vs US Dollar',
+    category: 'Metals',
+    bid: m5Bars[81].close,
+    ask: m5Bars[81].close + 0.25,
+    pipSize: 0.01,
+    decimals: 2,
+    contractSize: 100,
+    spreadPips: 25,
+    dayChange: 2.1,
+    dayChangePct: 0.08,
+    confluenceScore: 0,
+    bias: 'Waiting',
+    enabled: true,
+    tradable: true,
+    candles: [
+      ...m5Bars.slice(0, 82).map((b, idx) => ({
+        time: b.time,
+        timeLabel: `Bar ${idx}`,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        ema200: 2640,
+        volume: b.volume,
+      })),
+      // Bar 82 forming candle -> ignored, signal comes from closed bar 81!
+      {
+        time: BASE_TS + 82 * 300,
+        timeLabel: 'Bar 82',
+        open: m5Bars[81].close,
+        high: m5Bars[81].close + 0.2,
+        low: m5Bars[81].close - 0.1,
+        close: m5Bars[81].close + 0.1,
+        ema200: 2640,
+        volume: 40,
+      },
+    ],
+  };
+  const assessment = evaluatePivotEngulfingForMarket(
+    formingMarket,
+    {
+      ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+      entryTimeframe: 'M5',
+      trendTimeframe: 'M5',
+      pivotTimeframe: 'H1',
+      requireEngulfingConfirmation: false,
+      stopLossMethod: 'FIXED_PIPS',
+      fixedStopLossPips: 120,
+      takeProfitMethod: 'FIXED_PIPS',
+      fixedTakeProfitPips: 320,
+      riskPerTradePct: 1.5,
+      tradingSymbols: ['XAUUSDm'],
+    },
+    undefined,
+    10000,
+    0.1
+  );
+  assert.equal(assessment.signal, 'BUY');
+  assert.equal(assessment.slPips, 120);
+  assert.equal(assessment.tpPips, 320);
+  assert.ok(assessment.lots >= 0.01);
+  assert.ok(assessment.evaluation !== null);
 });

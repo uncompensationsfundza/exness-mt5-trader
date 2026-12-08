@@ -143,7 +143,8 @@ const handleSaveSettingsRequest = (req: express.Request, res: express.Response) 
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unable to save settings';
     writeLog('ERROR', `Save /api/settings failed: ${message}`);
-    res.status(500).json({ ok: false, error: message });
+    const status = message.includes('Invalid ') || message.includes('must be') ? 400 : 500;
+    res.status(status).json({ ok: false, error: message });
   }
 };
 
