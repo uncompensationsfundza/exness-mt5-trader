@@ -15,6 +15,7 @@ export type DataSourceMode = 'LIVE_MT5' | 'SIMULATION';
 export type AccountTradeMode = 'DEMO' | 'REAL' | 'CONTEST' | 'UNKNOWN';
 
 export interface Candle {
+  time?: number;
   timeLabel: string;
   open: number;
   high: number;
@@ -36,6 +37,7 @@ export interface MarketSymbol {
   bias: MarketBias;
   bid: number;
   ask: number;
+  tickTime?: number;
   dayChange: number;
   dayChangePct: number;
   candles: Candle[];

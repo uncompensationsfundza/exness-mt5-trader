@@ -139,8 +139,26 @@ export function App() {
   const pendingUnsavedRef = useRef<boolean>(false);
   const selectedSymbolRef = useRef<string>(selectedSymbol);
   const settingsRef = useRef<TradingSettings>(settings);
+  const marketsRef = useRef<MarketSymbol[]>(markets);
+  const openTradesRef = useRef<OpenTrade[]>(openTrades);
+  const autoTradeRef = useRef<boolean>(autoTrade);
+  const emergencyStoppedRef = useRef<boolean>(emergencyStopped);
+  const scannerEnabledRef = useRef<boolean>(scannerEnabled);
+  const manualLotsRef = useRef<number>(manualLots);
+  const liveAccountRef = useRef<AccountInfo | null>(liveAccount);
+  const lastLoadedTimeframeRef = useRef<Timeframe>(settings.timeframe);
+  const scannerCandleIdxRef = useRef<number>(0);
+  const lastCandleErrorKeyRef = useRef<string>('');
+
   selectedSymbolRef.current = selectedSymbol;
   settingsRef.current = settings;
+  marketsRef.current = markets;
+  openTradesRef.current = openTrades;
+  autoTradeRef.current = autoTrade;
+  emergencyStoppedRef.current = emergencyStopped;
+  scannerEnabledRef.current = scannerEnabled;
+  manualLotsRef.current = manualLots;
+  liveAccountRef.current = liveAccount;
 
   const appendLog = useCallback(
     (
@@ -200,9 +218,26 @@ export function App() {
           return;
         }
 
+        const prioritySymbols = Array.from(
+          new Set([
+            activeSelectedSymbol,
+            'XAUUSDm',
+            'EURUSDm',
+            'GBPUSDm',
+            'USDJPYm',
+            'BTCUSDm',
+            'USOILm',
+            'XAUUSD',
+            'EURUSD',
+            'GBPUSD',
+            'USDJPY',
+            'BTCUSD',
+          ])
+        );
+
         const [acct, symResp, positions, history] = await Promise.all([
           client.getAccount(),
-          client.getSymbols(60),
+          client.getSymbols(80, '', prioritySymbols),
           client.getPositions(),
           client.getHistory(7),
         ]);
@@ -213,20 +248,52 @@ export function App() {
         setTotalAvailableSymbols(symResp.totalAvailable);
         setBridgeError(null);
 
-        const targetSymbol =
-          symResp.symbols.find((s) => s.symbol === activeSelectedSymbol)?.symbol ||
-          symResp.symbols[0]?.symbol ||
-          activeSelectedSymbol;
+        const symStrip = (name: string) => name.replace(/(m|c|r|z)$/i, '').toUpperCase();
+        const matchedSym =
+          symResp.symbols.find((s) => s.symbol === activeSelectedSymbol) ||
+          symResp.symbols.find((s) => symStrip(s.symbol) === symStrip(activeSelectedSymbol)) ||
+          symResp.symbols[0];
+        const targetSymbol = matchedSym?.symbol || activeSelectedSymbol;
 
         if (targetSymbol !== activeSelectedSymbol) {
+          selectedSymbolRef.current = targetSymbol;
           setSelectedSymbol(targetSymbol);
         }
 
-        let activeCandles = [] as MarketSymbol['candles'];
+        let activeCandles: MarketSymbol['candles'] = [];
         try {
           activeCandles = await client.getCandles(targetSymbol, activeSettings.timeframe, 80);
-        } catch {
+          lastCandleErrorKeyRef.current = '';
+        } catch (err) {
+          const errKey = `${targetSymbol}:${activeSettings.timeframe}`;
+          if (lastCandleErrorKeyRef.current !== errKey) {
+            lastCandleErrorKeyRef.current = errKey;
+            const msg = err instanceof Error ? err.message : 'No historical candles returned';
+            appendLog(`Chart data warning (${targetSymbol} ${activeSettings.timeframe}): ${msg}`, 'warning', 'chart');
+          }
           activeCandles = [];
+        }
+
+        // Refresh one secondary Market Scanner symbol's candles per poll so scanner scores stay live
+        const secondaryCandidates = symResp.symbols.filter(
+          (s) => s.symbol !== targetSymbol && s.tradable !== false
+        );
+        let secondarySymbol: string | null = null;
+        let secondaryCandles: MarketSymbol['candles'] = [];
+        if (secondaryCandidates.length > 0) {
+          const idx = scannerCandleIdxRef.current % secondaryCandidates.length;
+          scannerCandleIdxRef.current = (idx + 1) % secondaryCandidates.length;
+          secondarySymbol = secondaryCandidates[idx].symbol;
+          try {
+            secondaryCandles = await client.getCandles(secondarySymbol, activeSettings.timeframe, 40);
+          } catch {
+            secondaryCandles = [];
+          }
+        }
+
+        const timeframeChanged = lastLoadedTimeframeRef.current !== activeSettings.timeframe;
+        if (activeCandles.length > 0) {
+          lastLoadedTimeframeRef.current = activeSettings.timeframe;
         }
 
         setMarkets((prevMarkets) => {
@@ -236,12 +303,46 @@ export function App() {
           ]);
           return symResp.symbols.map((sym) => {
             const prevSym = prevMarkets.find((p) => p.symbol === sym.symbol);
-            const candles =
-              sym.symbol === targetSymbol && activeCandles.length > 0
-                ? activeCandles
-                : prevSym?.candles || [];
+            let candles: MarketSymbol['candles'];
+            if (sym.symbol === targetSymbol && activeCandles.length > 0) {
+              candles = activeCandles;
+            } else if (sym.symbol === secondarySymbol && secondaryCandles.length > 0) {
+              candles = secondaryCandles;
+            } else if (!timeframeChanged && prevSym?.candles?.length) {
+              candles = [...prevSym.candles];
+              if (sym.bid > 0) {
+                const lastBar = candles[candles.length - 1];
+                if (!lastBar.time || !sym.tickTime || sym.tickTime >= lastBar.time) {
+                  candles[candles.length - 1] = {
+                    ...lastBar,
+                    close: sym.bid,
+                    high: Number(Math.max(lastBar.high, sym.bid).toFixed(sym.decimals)),
+                    low: Number(
+                      (lastBar.low > 0 ? Math.min(lastBar.low, sym.bid) : sym.bid).toFixed(
+                        sym.decimals
+                      )
+                    ),
+                  };
+                }
+              }
+            } else {
+              candles = [];
+            }
+
+            let dayChange = sym.dayChange;
+            let dayChangePct = sym.dayChangePct;
+            if (dayChange === 0 && candles.length > 1 && sym.bid > 0) {
+              const firstOpen = candles[0].open;
+              if (firstOpen > 0) {
+                dayChange = Number((sym.bid - firstOpen).toFixed(sym.decimals));
+                dayChangePct = Number((((sym.bid - firstOpen) / firstOpen) * 100).toFixed(2));
+              }
+            }
+
             const enriched: MarketSymbol = {
               ...sym,
+              dayChange,
+              dayChangePct,
               candles,
               enabled: !disabledSet.has(sym.symbol),
             };
@@ -256,7 +357,7 @@ export function App() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Lost connection to local MT5 bridge';
         setBridgeError(msg);
-        if (autoTrade) {
+        if (autoTradeRef.current) {
           setAutoTrade(false);
           appendLog(`Bridge disconnect halted Auto Trade: ${msg}`, 'error', 'stop');
         }
@@ -264,7 +365,7 @@ export function App() {
         isPollingBridgeRef.current = false;
       }
     },
-    [autoTrade, appendLog]
+    [appendLog]
   );
 
   // Hydrate persisted settings before probing local MT5 bridge on startup
@@ -823,39 +924,138 @@ export function App() {
     };
   }, []);
 
-  // Unified Polling / Simulation Loop
+  // Immediate chart candle reload whenever user switches currency pair or timeframe in LIVE_MT5
   useEffect(() => {
-    if (dataSourceMode === 'LIVE_MT5') {
-      const interval = setInterval(async () => {
-        await syncFromLiveBridge();
+    if (dataSourceMode !== 'LIVE_MT5' || !bridgeStatus?.mt5Connected) {
+      return;
+    }
 
-        if (autoTrade && !emergencyStopped && scannerEnabled && bridgeStatus?.mt5Connected) {
-          autoTickCounterRef.current += 1;
-          if (autoTickCounterRef.current % 3 === 0 && openTrades.length < settings.maxOpenTrades) {
-            for (const m of markets) {
-              const evalRes = evaluateMarketStrategy(m, settings);
-              const alreadyOpen = openTrades.some((t) => t.symbol === m.symbol);
-              if (evalRes.signal && !alreadyOpen) {
-                const lots = calculateCompliantLotSize(
-                  liveAccount?.balance ?? simBalance,
-                  settings.riskPerTrade,
-                  settings.stopLossPips,
-                  m,
-                  manualLots
-                );
-                appendLog(`Signal Detected: ${evalRes.signal} ${m.symbol} (${evalRes.reason})`, 'info', 'search');
-                await executeOrder(m.symbol, evalRes.signal, lots, 'AUTO');
-                break;
-              }
+    let cancelled = false;
+    const reqSymbol = selectedSymbol;
+    const reqTimeframe = settings.timeframe;
+
+    (async () => {
+      try {
+        const freshCandles = await bridgeClientRef.current.getCandles(reqSymbol, reqTimeframe, 80);
+        if (cancelled || freshCandles.length === 0) return;
+
+        lastLoadedTimeframeRef.current = reqTimeframe;
+        lastCandleErrorKeyRef.current = '';
+
+        setMarkets((prevMarkets) =>
+          prevMarkets.map((mkt) => {
+            if (mkt.symbol !== reqSymbol) return mkt;
+            const firstOpen = freshCandles[0]?.open || 0;
+            const latestClose = freshCandles[freshCandles.length - 1]?.close || mkt.bid;
+            const computedChange =
+              mkt.dayChange !== 0
+                ? mkt.dayChange
+                : firstOpen > 0
+                ? Number((latestClose - firstOpen).toFixed(mkt.decimals))
+                : 0;
+            const computedPct =
+              mkt.dayChangePct !== 0
+                ? mkt.dayChangePct
+                : firstOpen > 0
+                ? Number((((latestClose - firstOpen) / firstOpen) * 100).toFixed(2))
+                : 0;
+            const enriched: MarketSymbol = {
+              ...mkt,
+              candles: freshCandles,
+              dayChange: computedChange,
+              dayChangePct: computedPct,
+            };
+            const evalRes = evaluateMarketStrategy(enriched, settingsRef.current);
+            return {
+              ...enriched,
+              confluenceScore: evalRes.score,
+              bias: evalRes.bias,
+            };
+          })
+        );
+      } catch (err) {
+        if (cancelled) return;
+        const errKey = `${reqSymbol}:${reqTimeframe}`;
+        if (lastCandleErrorKeyRef.current !== errKey) {
+          lastCandleErrorKeyRef.current = errKey;
+          const msg = err instanceof Error ? err.message : 'Unable to load candles';
+          appendLog(`Failed loading ${reqSymbol} (${reqTimeframe}) candles: ${msg}`, 'warning', 'chart');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [dataSourceMode, bridgeStatus?.mt5Connected, selectedSymbol, settings.timeframe, appendLog]);
+
+  // Live MT5 Polling Loop (sequential and isolated from markets/openTrades state churn)
+  useEffect(() => {
+    if (dataSourceMode !== 'LIVE_MT5') {
+      return;
+    }
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const pollLoop = async () => {
+      if (cancelled) return;
+      await syncFromLiveBridge();
+      if (cancelled) return;
+
+      if (
+        autoTradeRef.current &&
+        !emergencyStoppedRef.current &&
+        scannerEnabledRef.current
+      ) {
+        autoTickCounterRef.current += 1;
+        const activeSettings = settingsRef.current;
+        const currentOpenTrades = openTradesRef.current;
+        if (
+          autoTickCounterRef.current % 3 === 0 &&
+          currentOpenTrades.length < activeSettings.maxOpenTrades
+        ) {
+          for (const m of marketsRef.current) {
+            const evalRes = evaluateMarketStrategy(m, activeSettings);
+            const alreadyOpen = currentOpenTrades.some((t) => t.symbol === m.symbol);
+            if (evalRes.signal && !alreadyOpen) {
+              const lots = calculateCompliantLotSize(
+                liveAccountRef.current?.balance ?? simBalance,
+                activeSettings.riskPerTrade,
+                activeSettings.stopLossPips,
+                m,
+                manualLotsRef.current
+              );
+              appendLog(
+                `Signal Detected: ${evalRes.signal} ${m.symbol} (${evalRes.reason})`,
+                'info',
+                'search'
+              );
+              await executeOrder(m.symbol, evalRes.signal, lots, 'AUTO');
+              break;
             }
           }
         }
-      }, 2500);
+      }
 
-      return () => clearInterval(interval);
+      if (!cancelled) {
+        timer = setTimeout(() => void pollLoop(), 1500);
+      }
+    };
+
+    timer = setTimeout(() => void pollLoop(), 1500);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [dataSourceMode, simBalance, syncFromLiveBridge, executeOrder, appendLog]);
+
+  // Preview Simulation Loop (runs only when LIVE_MT5 bridge is not active)
+  useEffect(() => {
+    if (dataSourceMode === 'LIVE_MT5') {
+      return;
     }
 
-    // Preview Simulation Loop (runs only when LIVE_MT5 bridge is not active)
     const simInterval = setInterval(() => {
       setMarkets((prevMarkets) => {
         const updated = prevMarkets.map((mkt) => {
@@ -940,14 +1140,11 @@ export function App() {
     autoTrade,
     emergencyStopped,
     scannerEnabled,
-    bridgeStatus?.mt5Connected,
     markets,
     openTrades,
     settings,
-    liveAccount?.balance,
     simBalance,
     manualLots,
-    syncFromLiveBridge,
     executeOrder,
     appendLog,
   ]);
@@ -1413,20 +1610,26 @@ export function App() {
                             <button
                               type="button"
                               onClick={() => setSelectedSymbol(m.symbol)}
-                              className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                              title={`Bid: ${formatSymbolPrice(m.symbol, m.bid)} | Ask: ${formatSymbolPrice(m.symbol, m.ask)}`}
+                              className="flex items-center justify-between gap-2 min-w-0 flex-1 text-left cursor-pointer pr-2"
                             >
-                              <span
-                                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                                  isDisabled
-                                    ? 'bg-slate-500'
-                                    : isBull
-                                    ? 'bg-[#19d25a] shadow-[0_0_6px_rgba(25,210,90,0.6)]'
-                                    : isBear
-                                    ? 'bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.6)]'
-                                    : 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.6)]'
-                                }`}
-                              />
-                              <span className="font-semibold truncate">{m.symbol}</span>
+                              <span className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                    isDisabled
+                                      ? 'bg-slate-500'
+                                      : isBull
+                                      ? 'bg-[#19d25a] shadow-[0_0_6px_rgba(25,210,90,0.6)]'
+                                      : isBear
+                                      ? 'bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.6)]'
+                                      : 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.6)]'
+                                  }`}
+                                />
+                                <span className="font-semibold truncate">{m.symbol}</span>
+                              </span>
+                              <span className="text-[11px] font-mono-num text-slate-300 shrink-0">
+                                {m.bid > 0 ? formatSymbolPrice(m.symbol, m.bid) : '—'}
+                              </span>
                             </button>
 
                             <div className="flex items-center gap-2 shrink-0 font-mono-num">

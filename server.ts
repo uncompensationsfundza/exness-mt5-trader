@@ -73,6 +73,9 @@ function readLocalBridgeToken(): string {
     return process.env.MT5_BRIDGE_TOKEN.trim();
   }
   const candidates = [
+    process.env.EXNESS_DATA_DIR?.trim()
+      ? path.join(path.resolve(process.env.EXNESS_DATA_DIR.trim()), 'bridge.token')
+      : '',
     process.env.LOCALAPPDATA
       ? path.join(process.env.LOCALAPPDATA, 'ExnessMT5Trader', 'bridge.token')
       : '',
@@ -172,6 +175,7 @@ app.use('/api/bridge', async (req, res) => {
     const text = await upstream.text();
     res.status(upstream.status);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.send(text);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Local MT5 bridge unreachable';

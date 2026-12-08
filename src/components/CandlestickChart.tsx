@@ -20,8 +20,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
 
   const candles = market.candles;
-  const lastCandle = candles[candles.length - 1];
-  const inspectedCandle: Candle = hoverIdx !== null && candles[hoverIdx] ? candles[hoverIdx] : lastCandle;
+  const lastCandle = candles.length > 0 ? candles[candles.length - 1] : undefined;
+  const inspectedCandle: Candle | undefined =
+    hoverIdx !== null && candles[hoverIdx] ? candles[hoverIdx] : lastCandle;
   const symbolTrades = openTrades.filter((t) => t.symbol === market.symbol);
 
   useEffect(() => {
@@ -43,7 +44,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || candles.length === 0) return;
+    if (!canvas) return;
 
     const dpr = window.devicePixelRatio || 1;
     const { width, height } = size;
@@ -56,6 +57,17 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, width, height);
 
+    // Background subtle gradient
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
+    bgGrad.addColorStop(0, '#090e16');
+    bgGrad.addColorStop(1, '#070b12');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    if (candles.length === 0 || !lastCandle) {
+      return;
+    }
+
     // Chart layout margins
     const padLeft = 10;
     const padRight = 72;
@@ -64,29 +76,27 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     const plotW = Math.max(100, width - padLeft - padRight);
     const plotH = Math.max(80, height - padTop - padBottom);
 
-    // Compute min/max price across candles & EMA
+    // Compute min/max price across valid OHLC candles & EMA
     let minPrice = Infinity;
     let maxPrice = -Infinity;
     for (const c of candles) {
-      if (c.low < minPrice) minPrice = c.low;
-      if (c.high > maxPrice) maxPrice = c.high;
-      if (c.ema200 < minPrice) minPrice = c.ema200;
-      if (c.ema200 > maxPrice) maxPrice = c.ema200;
+      if (Number.isFinite(c.low) && c.low > 0 && c.low < minPrice) minPrice = c.low;
+      if (Number.isFinite(c.high) && c.high > 0 && c.high > maxPrice) maxPrice = c.high;
+      if (Number.isFinite(c.ema200) && c.ema200 > 0) {
+        if (c.ema200 < minPrice) minPrice = c.ema200;
+        if (c.ema200 > maxPrice) maxPrice = c.ema200;
+      }
+    }
+    if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice)) {
+      return;
     }
 
-    const rawRange = Math.max(maxPrice - minPrice, market.pipSize * 10);
+    const rawRange = Math.max(maxPrice - minPrice, Math.max(market.pipSize, 0.00001) * 10);
     const yMin = minPrice - rawRange * 0.10;
     const yMax = maxPrice + rawRange * 0.14;
     const ySpan = yMax - yMin;
 
     const priceToY = (p: number) => padTop + ((yMax - p) / ySpan) * plotH;
-
-    // Background subtle gradient
-    const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
-    bgGrad.addColorStop(0, '#090e16');
-    bgGrad.addColorStop(1, '#070b12');
-    ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, width, height);
 
     // Horizontal grid lines + price axis labels
     const gridSteps = 5;
@@ -126,12 +136,18 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     ctx.lineTo(padLeft, padTop + plotH);
     ctx.stroke();
 
-    // Vertical grid & time labels
+    // Vertical grid & evenly spaced time labels
     const stepX = plotW / candles.length;
+    const labeledCount = candles.filter((c) => Boolean(c.timeLabel)).length;
+    const labelStep = labeledCount > 12 ? Math.max(1, Math.floor(candles.length / 8)) : 1;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     candles.forEach((c, idx) => {
-      if (c.timeLabel) {
+      const shouldShow =
+        labeledCount > 12
+          ? Boolean(c.timeLabel) && (idx % labelStep === 0 || idx === candles.length - 1)
+          : Boolean(c.timeLabel);
+      if (shouldShow && c.timeLabel) {
         const x = padLeft + idx * stepX + stepX / 2;
         ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
         ctx.beginPath();
@@ -171,13 +187,21 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     ctx.lineWidth = 2.4;
     ctx.lineJoin = 'round';
     ctx.beginPath();
+    let startedEma = false;
     candles.forEach((c, idx) => {
+      if (!Number.isFinite(c.ema200) || c.ema200 <= 0) return;
       const x = padLeft + idx * stepX + stepX / 2;
       const y = priceToY(c.ema200);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!startedEma) {
+        ctx.moveTo(x, y);
+        startedEma = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     });
-    ctx.stroke();
+    if (startedEma) {
+      ctx.stroke();
+    }
 
     // Candlesticks
     const bodyWidth = Math.max(2.5, Math.min(7, stepX * 0.62));
@@ -309,16 +333,16 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
           <div className="hidden sm:flex items-center gap-2.5 ml-2 text-[12px] font-mono-num whitespace-nowrap">
             <span className="text-emerald-400">
-              O: <span className="text-emerald-300">{fmt(inspectedCandle.open)}</span>
+              O: <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.open) : '—'}</span>
             </span>
             <span className="text-emerald-400">
-              H: <span className="text-emerald-300">{fmt(inspectedCandle.high)}</span>
+              H: <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.high) : '—'}</span>
             </span>
             <span className="text-emerald-400">
-              L: <span className="text-emerald-300">{fmt(inspectedCandle.low)}</span>
+              L: <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.low) : '—'}</span>
             </span>
             <span className="text-emerald-400">
-              C: <span className="text-emerald-300">{fmt(inspectedCandle.close)}</span>
+              C: <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.close) : '—'}</span>
             </span>
             <span className={isPositive ? 'text-emerald-400' : 'text-rose-400'}>
               {isPositive ? '+' : ''}
@@ -345,12 +369,18 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           className="block w-full h-full cursor-crosshair"
         />
 
+        {!inspectedCandle && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-slate-400">
+            Waiting for live MT5 candles for {market.symbol} ({timeframe})...
+          </div>
+        )}
+
         {/* EMA 200 Legend Pill (matching screenshot bottom-left overlay) */}
         <div className="pointer-events-none absolute left-3 bottom-8 flex items-center gap-2 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-xs font-medium text-slate-200 shadow-sm">
           <span className="w-5 h-1.5 rounded-full bg-yellow-400 inline-block" />
           <span>EMA 200</span>
           <span className="font-mono-num text-[11px] text-yellow-300/90">
-            {fmt(inspectedCandle.ema200)}
+            {inspectedCandle ? fmt(inspectedCandle.ema200) : '—'}
           </span>
         </div>
       </div>

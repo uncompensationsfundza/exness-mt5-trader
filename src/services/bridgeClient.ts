@@ -49,6 +49,7 @@ export class MT5BridgeClient {
 
     const res = await fetch(`${this.baseUrl}${path}`, {
       ...init,
+      cache: 'no-store',
       headers,
     });
 
@@ -96,13 +97,20 @@ export class MT5BridgeClient {
     };
   }
 
-  async getSymbols(limit = 60, search = ''): Promise<{ totalAvailable: number; symbols: MarketSymbol[] }> {
+  async getSymbols(
+    limit = 60,
+    search = '',
+    prioritySymbols: string[] = []
+  ): Promise<{ totalAvailable: number; symbols: MarketSymbol[] }> {
     const qs = new URLSearchParams({ limit: String(limit), search });
+    if (prioritySymbols.length > 0) {
+      qs.set('symbols', prioritySymbols.join(','));
+    }
     const raw = await this.request<{ total_available: number; symbols: Array<Record<string, unknown>> }>(
       `/api/mt5/symbols?${qs.toString()}`
     );
 
-    const symbols: MarketSymbol[] = raw.symbols.map((s) => {
+    const symbols: MarketSymbol[] = (Array.isArray(raw.symbols) ? raw.symbols : []).map((s) => {
       const sym = String(s.symbol || '');
       const digits = Number(s.digits ?? 5);
       const point = Number(s.point ?? 0.00001);
@@ -126,8 +134,9 @@ export class MT5BridgeClient {
         bias: 'Waiting',
         bid: Number(s.bid ?? 0),
         ask: Number(s.ask ?? 0),
-        dayChange: 0,
-        dayChangePct: 0,
+        tickTime: Number(s.tick_time ?? 0),
+        dayChange: Number(s.day_change ?? 0),
+        dayChangePct: Number(s.day_change_pct ?? 0),
         candles: [],
         tradable: Boolean(s.tradable),
         untradableReason: s.untradable_reason ? String(s.untradable_reason) : null,
@@ -143,8 +152,8 @@ export class MT5BridgeClient {
 
   async getCandles(symbol: string, timeframe: Timeframe, count = 80): Promise<Candle[]> {
     const qs = new URLSearchParams({ symbol, timeframe, count: String(count) });
-    const raw = await this.request<{ candles: Candle[] }>(`/api/mt5/candles?${qs.toString()}`);
-    return raw.candles;
+    const raw = await this.request<{ candles?: Candle[] }>(`/api/mt5/candles?${qs.toString()}`);
+    return Array.isArray(raw.candles) ? raw.candles : [];
   }
 
   async getPositions(): Promise<OpenTrade[]> {

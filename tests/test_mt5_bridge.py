@@ -675,6 +675,99 @@ class TestMT5Bridge(unittest.TestCase):
             else:
                 os.environ["MT5_TERMINAL_PATH"] = old_env
 
+    def test_15_structured_rates_marketwatch_selection_and_live_tick_candle_updates(self) -> None:
+        class ScalarBox:
+            def __init__(self, v: Any) -> None:
+                self._v = v
+
+            def item(self) -> Any:
+                return self._v
+
+        class NumpyVoidRecord:
+            """Emulates numpy.void returned by MetaTrader5.copy_rates_from_pos (no attribute access)."""
+
+            dtype = SimpleNamespace(
+                names=("time", "open", "high", "low", "close", "tick_volume", "spread", "real_volume")
+            )
+
+            def __init__(self, data: Dict[str, Any]) -> None:
+                self._data = {k: ScalarBox(v) for k, v in data.items()}
+
+            def __getitem__(self, key: str) -> Any:
+                return self._data[key]
+
+        # Hidden symbol outside initial visible MarketWatch
+        self.mock_mt5.symbols["USDJPYm"] = SimpleNamespace(
+            name="USDJPYm",
+            description="US Dollar vs Japanese Yen",
+            path="Forex\\USDJPYm",
+            digits=3,
+            point=0.001,
+            trade_tick_size=0.001,
+            volume_min=0.01,
+            volume_max=100.0,
+            volume_step=0.01,
+            trade_contract_size=100000.0,
+            trade_stops_level=5,
+            filling_mode=br.SYMBOL_FILLING_IOC,
+            trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+            visible=False,
+            bid=149.500,
+            ask=149.515,
+            session_open=149.100,
+        )
+
+        orig_copy = self.mock_mt5.copy_rates_from_pos
+        now = int(time.time())
+        try:
+            self.mock_mt5.copy_rates_from_pos = lambda symbol, tf, start, count: [
+                NumpyVoidRecord(
+                    {
+                        "time": now - (count - i) * 900,
+                        "open": 149.30 + i * 0.01,
+                        "high": 149.35 + i * 0.01,
+                        "low": 149.25 + i * 0.01,
+                        "close": 149.32 + i * 0.01,
+                        "tick_volume": 200 + i,
+                        "spread": 10,
+                        "real_volume": 0,
+                    }
+                )
+                for i in range(count)
+            ]
+
+            # Request USDJPYm via priority symbols parameter even though it started hidden
+            code, sym_data = self._req("/api/mt5/symbols?limit=2&symbols=USDJPYm,XAUUSDm")
+            self.assertEqual(code, 200)
+            returned_names = [s["symbol"] for s in sym_data["symbols"]]
+            self.assertEqual(returned_names, ["USDJPYm", "XAUUSDm"])
+            usdjpy = sym_data["symbols"][0]
+            self.assertGreater(usdjpy["bid"], 149.0)
+            self.assertGreater(usdjpy["ask"], usdjpy["bid"])
+            self.assertGreater(usdjpy["tick_time"], 0)
+            self.assertAlmostEqual(usdjpy["day_change"], 0.4, places=3)
+            self.assertTrue(self.mock_mt5.symbols["USDJPYm"].visible)
+
+            # Verify structured numpy.void records produce real OHLC + live tick update
+            c_code, c_data = self._req("/api/mt5/candles?symbol=USDJPYm&timeframe=H1&count=20")
+            self.assertEqual(c_code, 200)
+            self.assertEqual(len(c_data["candles"]), 20)
+            last_bar = c_data["candles"][-1]
+            self.assertGreater(last_bar["open"], 149.0)
+            self.assertGreater(last_bar["ema200"], 149.0)
+            self.assertAlmostEqual(last_bar["close"], 149.500, places=3)
+            self.assertNotEqual(last_bar["timeLabel"], "")
+
+            # Simulate a live tick movement and confirm bridge candles reflect the updated tick
+            self.mock_mt5.symbols["USDJPYm"].bid = 149.820
+            self.mock_mt5.symbols["USDJPYm"].ask = 149.835
+            c_code2, c_data2 = self._req("/api/mt5/candles?symbol=USDJPYm&timeframe=H1&count=20")
+            self.assertEqual(c_code2, 200)
+            self.assertAlmostEqual(c_data2["candles"][-1]["close"], 149.820, places=3)
+            self.assertGreaterEqual(c_data2["candles"][-1]["high"], 149.820)
+        finally:
+            self.mock_mt5.copy_rates_from_pos = orig_copy
+
 
 if __name__ == "__main__":
     unittest.main()

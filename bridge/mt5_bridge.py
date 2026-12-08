@@ -235,8 +235,25 @@ def _attr(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
     if isinstance(obj, dict):
-        return obj.get(key, default)
-    return getattr(obj, key, default)
+        val = obj.get(key, default)
+    else:
+        dtype = getattr(obj, "dtype", None)
+        names = getattr(dtype, "names", None)
+        if names and key in names:
+            val = obj[key]
+        elif hasattr(obj, key):
+            val = getattr(obj, key, default)
+        else:
+            try:
+                val = obj[key]
+            except (KeyError, IndexError, TypeError):
+                val = default
+    if hasattr(val, "item") and callable(getattr(val, "item", None)):
+        try:
+            return val.item()
+        except Exception:
+            return val
+    return val
 
 
 def _account_mode_label(trade_mode: Any) -> str:
@@ -531,26 +548,84 @@ class MT5BridgeService:
                 "trade_allowed": bool(_attr(acct, "trade_allowed", False)),
             }
 
-    def get_symbols(self, limit: int = 80, search: str = "") -> Tuple[int, Dict[str, Any]]:
+    def _resolve_symbol_name(self, symbol: str, all_syms: Optional[List[Any]] = None) -> Optional[str]:
+        sym_info = self._mt5.symbol_info(symbol)
+        if sym_info is not None:
+            return str(_attr(sym_info, "name", symbol) or symbol)
+        syms = all_syms if all_syms is not None else (self._mt5.symbols_get() or [])
+        by_lower = {str(_attr(s, "name", "")).lower(): str(_attr(s, "name", "")) for s in syms if _attr(s, "name", "")}
+        if symbol.lower() in by_lower:
+            return by_lower[symbol.lower()]
+        base = symbol[:-1] if len(symbol) > 3 and symbol[-1] in ("m", "c", "r", "z") else symbol
+        for cand in (base, f"{base}m", f"{base}c", f"{base}r", f"{base}z"):
+            matched = by_lower.get(cand.lower())
+            if matched:
+                return matched
+        return None
+
+    def get_symbols(
+        self,
+        limit: int = 80,
+        search: str = "",
+        priority_symbols: Optional[List[str]] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
         if not self.ensure_connected():
             return 503, {"error": self._last_error or "MT5 not connected"}
         with self._lock:
             all_syms = self._mt5.symbols_get() or []
-            results: List[Dict[str, Any]] = []
+            sym_by_name: Dict[str, Any] = {
+                str(_attr(s, "name", "")): s for s in all_syms if _attr(s, "name", "")
+            }
             q = search.strip().lower()
+
+            ordered_syms: List[Any] = []
+            seen_names: set[str] = set()
+
+            if priority_symbols and not q:
+                for req_sym in priority_symbols:
+                    req_clean = req_sym.strip()
+                    if not req_clean:
+                        continue
+                    resolved = self._resolve_symbol_name(req_clean, all_syms)
+                    if not resolved or resolved in seen_names:
+                        continue
+                    sym_obj = sym_by_name.get(resolved) or self._mt5.symbol_info(resolved)
+                    if sym_obj is None:
+                        continue
+                    if not bool(_attr(sym_obj, "visible", True)):
+                        self._mt5.symbol_select(resolved, True)
+                        refreshed = self._mt5.symbol_info(resolved)
+                        if refreshed is not None:
+                            sym_obj = refreshed
+                    seen_names.add(resolved)
+                    ordered_syms.append(sym_obj)
 
             for s in all_syms:
                 name = str(_attr(s, "name", ""))
+                if not name or name in seen_names:
+                    continue
                 if q and q not in name.lower():
                     continue
                 visible = bool(_attr(s, "visible", True))
-                if not visible:
-                    # Only include visible MarketWatch symbols unless explicitly searched
-                    if not q:
-                        continue
+                if not visible and not q:
+                    continue
+                seen_names.add(name)
+                ordered_syms.append(s)
+
+            results: List[Dict[str, Any]] = []
+            for s in ordered_syms:
+                name = str(_attr(s, "name", ""))
+                if not bool(_attr(s, "visible", True)):
+                    self._mt5.symbol_select(name, True)
                 tick = self._mt5.symbol_info_tick(name)
-                bid = float(_attr(tick, "bid", _attr(s, "bid", 0.0)) or 0.0)
-                ask = float(_attr(tick, "ask", _attr(s, "ask", 0.0)) or 0.0)
+                tick_bid = float(_attr(tick, "bid", 0.0) or 0.0)
+                tick_ask = float(_attr(tick, "ask", 0.0) or 0.0)
+                sym_bid = float(_attr(s, "bid", 0.0) or 0.0)
+                sym_ask = float(_attr(s, "ask", 0.0) or 0.0)
+                bid = tick_bid if tick_bid > 0.0 else sym_bid
+                ask = tick_ask if tick_ask > 0.0 else sym_ask
+                tick_time = int(_attr(tick, "time", 0) or 0)
+                tick_time_msc = int(_attr(tick, "time_msc", 0) or 0)
                 digits = int(_attr(s, "digits", 5) or 5)
                 point = float(_attr(s, "point", 0.00001) or 0.00001)
                 tick_size = float(_attr(s, "trade_tick_size", point) or point)
@@ -562,6 +637,19 @@ class MT5BridgeService:
                     }
                 )
                 spread_pips = round((ask - bid) / (point * 10.0), 1) if (point > 0 and ask >= bid) else 0.0
+
+                session_open = float(_attr(s, "session_open", 0.0) or 0.0)
+                raw_pct = _attr(s, "price_change", None)
+                if session_open > 0.0 and bid > 0.0:
+                    day_change = round(bid - session_open, digits)
+                    day_change_pct = round(((bid - session_open) / session_open) * 100.0, 2)
+                elif raw_pct is not None and float(raw_pct) != 0.0 and bid > 0.0:
+                    day_change_pct = round(float(raw_pct), 2)
+                    day_change = round(bid * (day_change_pct / 100.0), digits)
+                else:
+                    day_change = 0.0
+                    day_change_pct = 0.0
+
                 results.append(
                     {
                         "symbol": name,
@@ -577,6 +665,10 @@ class MT5BridgeService:
                         "spread_pips": spread_pips,
                         "bid": round(bid, digits),
                         "ask": round(ask, digits),
+                        "tick_time": tick_time,
+                        "tick_time_msc": tick_time_msc,
+                        "day_change": day_change,
+                        "day_change_pct": day_change_pct,
                         "tradable": reason is None,
                         "untradable_reason": reason,
                     }
@@ -600,41 +692,86 @@ class MT5BridgeService:
             if tf_const is None:
                 return 400, {"error": f"Unsupported timeframe: {timeframe}"}
 
-            sym_info = self._mt5.symbol_info(symbol)
+            resolved_symbol = self._resolve_symbol_name(symbol)
+            if not resolved_symbol:
+                return 404, {"error": f"Symbol not found in MT5: {symbol}"}
+            sym_info = self._mt5.symbol_info(resolved_symbol)
             if sym_info is None:
                 return 404, {"error": f"Symbol not found in MT5: {symbol}"}
+
+            just_selected = False
             if not bool(_attr(sym_info, "visible", True)):
-                self._mt5.symbol_select(symbol, True)
+                self._mt5.symbol_select(resolved_symbol, True)
+                just_selected = True
+                sym_info = self._mt5.symbol_info(resolved_symbol) or sym_info
 
             digits = int(_attr(sym_info, "digits", 5) or 5)
             safe_count = max(10, min(500, int(count)))
-            rates = self._mt5.copy_rates_from_pos(symbol, tf_const, 0, safe_count)
+            rates = self._mt5.copy_rates_from_pos(resolved_symbol, tf_const, 0, safe_count)
+            if (rates is None or len(rates) == 0) and just_selected:
+                for _ in range(3):
+                    time.sleep(0.08)
+                    rates = self._mt5.copy_rates_from_pos(resolved_symbol, tf_const, 0, safe_count)
+                    if rates is not None and len(rates) > 0:
+                        break
             if rates is None or len(rates) == 0:
-                return 502, {"error": f"No historical candles returned for {symbol} {tf_key}"}
+                return 502, {"error": f"No historical candles returned for {resolved_symbol} {tf_key}"}
 
-            closes: List[float] = [float(_attr(r, "close", 0.0)) for r in rates]
+            parsed_bars: List[Dict[str, Any]] = []
+            for r in rates:
+                ts = int(_attr(r, "time", 0) or 0)
+                o_val = float(_attr(r, "open", 0.0) or 0.0)
+                h_val = float(_attr(r, "high", 0.0) or 0.0)
+                l_val = float(_attr(r, "low", 0.0) or 0.0)
+                c_val = float(_attr(r, "close", 0.0) or 0.0)
+                v_val = int(_attr(r, "tick_volume", 0) or 0)
+                parsed_bars.append(
+                    {
+                        "time": ts,
+                        "open": o_val,
+                        "high": h_val,
+                        "low": l_val,
+                        "close": c_val,
+                        "volume": v_val,
+                    }
+                )
+
+            tick = self._mt5.symbol_info_tick(resolved_symbol)
+            tick_bid = float(_attr(tick, "bid", 0.0) or 0.0)
+            tick_time = int(_attr(tick, "time", 0) or 0)
+            if parsed_bars and tick_bid > 0.0:
+                last_bar = parsed_bars[-1]
+                if tick_time == 0 or tick_time >= last_bar["time"]:
+                    last_bar["close"] = tick_bid
+                    if tick_bid > last_bar["high"]:
+                        last_bar["high"] = tick_bid
+                    if last_bar["low"] <= 0.0 or tick_bid < last_bar["low"]:
+                        last_bar["low"] = tick_bid
+
+            closes: List[float] = [b["close"] for b in parsed_bars]
             ema200_series = _calculate_ema(closes, 200)
             candles: List[Dict[str, Any]] = []
-            for idx, r in enumerate(rates):
-                ts = int(_attr(r, "time", 0))
+            for idx, b in enumerate(parsed_bars):
+                ts = b["time"]
                 time_label = time.strftime("%H:%M", time.gmtime(ts)) if ts else ""
                 candles.append(
                     {
                         "time": ts,
                         "timeLabel": time_label,
-                        "open": round(float(_attr(r, "open", 0.0)), digits),
-                        "high": round(float(_attr(r, "high", 0.0)), digits),
-                        "low": round(float(_attr(r, "low", 0.0)), digits),
-                        "close": round(float(_attr(r, "close", 0.0)), digits),
-                        "volume": int(_attr(r, "tick_volume", 0) or 0),
+                        "open": round(b["open"], digits),
+                        "high": round(b["high"], digits),
+                        "low": round(b["low"], digits),
+                        "close": round(b["close"], digits),
+                        "volume": b["volume"],
                         "ema200": round(ema200_series[idx], digits),
                     }
                 )
 
             return 200, {
-                "symbol": symbol,
+                "symbol": resolved_symbol,
                 "timeframe": tf_key,
                 "digits": digits,
+                "tick_time": tick_time,
                 "candles": candles,
             }
 
@@ -1094,6 +1231,11 @@ def create_http_server(
                 "/api/mt5/symbols": lambda: service.get_symbols(
                     limit=int(qs.get("limit", ["80"])[0]),
                     search=qs.get("search", [""])[0],
+                    priority_symbols=[
+                        s.strip()
+                        for s in qs.get("symbols", [""])[0].split(",")
+                        if s.strip()
+                    ],
                 ),
                 "/api/mt5/candles": lambda: service.get_candles(
                     symbol=qs.get("symbol", ["XAUUSDm"])[0],
