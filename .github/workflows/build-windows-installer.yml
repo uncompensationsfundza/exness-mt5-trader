@@ -145,12 +145,42 @@ jobs:
             if (-not $status -or -not $status.bridge_running) {
               throw "Packaged ExnessMT5Bridge.exe /api/mt5/status check failed on 127.0.0.1:18765"
             }
-            if (-not $status.mt5_installed) {
-              throw "Packaged ExnessMT5Bridge.exe failed to import MetaTrader5/NumPy: $($status.last_error)"
+            if (-not $status.numpy_loaded) {
+              throw "Packaged ExnessMT5Bridge.exe failed to import NumPy: $($status.last_error)"
+            }
+            if (-not $status.mt5_package_loaded) {
+              throw "Packaged ExnessMT5Bridge.exe failed to import MetaTrader5 package: $($status.last_error)"
             }
             if ($status.last_error -and ($status.last_error -match "numpy|multiarray|ImportError|ModuleNotFoundError")) {
               throw "Unexpected import error inside packaged ExnessMT5Bridge.exe: $($status.last_error)"
             }
+
+            $mt5ExeFound = @(
+              "$env:ProgramFiles\MetaTrader 5 EXNESS\terminal64.exe",
+              "$env:ProgramFiles\Exness\MetaTrader 5\terminal64.exe",
+              "$env:ProgramFiles\Exness MetaTrader 5\terminal64.exe",
+              "$env:ProgramFiles\MetaTrader 5\terminal64.exe",
+              "${env:ProgramFiles(x86)}\MetaTrader 5 EXNESS\terminal64.exe",
+              "${env:ProgramFiles(x86)}\Exness\MetaTrader 5\terminal64.exe",
+              "${env:ProgramFiles(x86)}\Exness MetaTrader 5\terminal64.exe",
+              "${env:ProgramFiles(x86)}\MetaTrader 5\terminal64.exe",
+              "$env:LOCALAPPDATA\Programs\MetaTrader 5 EXNESS\terminal64.exe",
+              "$env:LOCALAPPDATA\Programs\Exness\MetaTrader 5\terminal64.exe",
+              "$env:LOCALAPPDATA\Programs\Exness MetaTrader 5\terminal64.exe",
+              "$env:LOCALAPPDATA\Programs\MetaTrader 5\terminal64.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) }
+
+            if (-not $mt5ExeFound) {
+              if ($status.mt5_installed -ne $false) {
+                throw "Expected mt5_installed=false when no MT5 terminal is installed, got $($status.mt5_installed)"
+              }
+              if ($status.mt5_connected -ne $false) {
+                throw "Expected mt5_connected=false when no MT5 terminal is installed, got $($status.mt5_connected)"
+              }
+            } elseif ($status.mt5_connected -and ($status.mt5_installed -ne $true)) {
+              throw "Expected mt5_installed=true when MT5 terminal is installed and connected"
+            }
+
             if ($proc.HasExited) {
               throw "ExnessMT5Bridge.exe crashed when MT5 terminal was unavailable"
             }

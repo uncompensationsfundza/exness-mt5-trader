@@ -85,6 +85,36 @@ def _default_data_dir() -> Path:
     return Path.home() / ".exness_mt5_trader"
 
 
+def _is_mt5_terminal_installed() -> bool:
+    custom_path = os.environ.get("MT5_TERMINAL_PATH", "").strip().strip('"')
+    if custom_path:
+        p = Path(custom_path)
+        if p.is_file() or (p.is_dir() and (p / "terminal64.exe").is_file()):
+            return True
+    if sys.platform != "win32":
+        return False
+    roots = [
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramFiles(x86)", ""),
+        str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs")
+        if os.environ.get("LOCALAPPDATA")
+        else "",
+    ]
+    sub_folders = (
+        "MetaTrader 5 EXNESS",
+        r"Exness\MetaTrader 5",
+        "Exness MetaTrader 5",
+        "MetaTrader 5",
+    )
+    for root in roots:
+        if not root:
+            continue
+        for sub in sub_folders:
+            if (Path(root) / sub / "terminal64.exe").is_file():
+                return True
+    return False
+
+
 def setup_logging(log_dir: Optional[Path] = None) -> logging.Logger:
     logger = logging.getLogger("exness_mt5_bridge")
     if logger.handlers:
@@ -225,11 +255,15 @@ class MT5BridgeService:
     ) -> None:
         self.logger = logger or setup_logging()
         self._mt5 = mt5_module
+        self._mt5_injected = mt5_module is not None
+        self._numpy_loaded = self._mt5_injected
         self._mt5_import_error: Optional[str] = None
         if self._mt5 is None:
             try:
                 import numpy as _np  # noqa: F401
                 import numpy._core.multiarray  # noqa: F401
+
+                self._numpy_loaded = True
                 import MetaTrader5 as mt5_pkg  # type: ignore
 
                 self._mt5 = mt5_pkg
@@ -343,13 +377,24 @@ class MT5BridgeService:
     def check_connection(self) -> bool:
         return self.ensure_connected()
 
+    def _terminal_installed_flag(self, connected: bool) -> bool:
+        if connected:
+            return True
+        if self._mt5 is None:
+            return False
+        if self._mt5_injected:
+            return not bool(getattr(self._mt5, "fail_init", False))
+        return _is_mt5_terminal_installed()
+
     def get_status(self, nonblocking: bool = False) -> Dict[str, Any]:
         if nonblocking:
             acquired = self._lock.acquire(blocking=False)
             if not acquired:
                 return {
                     "bridge_running": True,
-                    "mt5_installed": self._mt5 is not None,
+                    "numpy_loaded": self._numpy_loaded,
+                    "mt5_package_loaded": self._mt5 is not None,
+                    "mt5_installed": self._terminal_installed_flag(self._connected),
                     "mt5_connected": self._connected,
                     "trade_allowed": False,
                     "account_mode": "UNKNOWN",
@@ -363,7 +408,9 @@ class MT5BridgeService:
                 acct = self._mt5.account_info() if (self._mt5 and self._connected) else None
                 return {
                     "bridge_running": True,
-                    "mt5_installed": self._mt5 is not None,
+                    "numpy_loaded": self._numpy_loaded,
+                    "mt5_package_loaded": self._mt5 is not None,
+                    "mt5_installed": self._terminal_installed_flag(self._connected),
                     "mt5_connected": self._connected,
                     "trade_allowed": bool(_attr(term, "trade_allowed", False)) and bool(
                         _attr(acct, "trade_allowed", False)
@@ -383,7 +430,9 @@ class MT5BridgeService:
             acct = self._mt5.account_info() if (self._mt5 and connected) else None
             return {
                 "bridge_running": True,
-                "mt5_installed": self._mt5 is not None,
+                "numpy_loaded": self._numpy_loaded,
+                "mt5_package_loaded": self._mt5 is not None,
+                "mt5_installed": self._terminal_installed_flag(connected),
                 "mt5_connected": connected,
                 "trade_allowed": bool(_attr(term, "trade_allowed", False)) and bool(
                     _attr(acct, "trade_allowed", False)

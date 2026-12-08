@@ -512,6 +512,8 @@ class TestMT5Bridge(unittest.TestCase):
 
         self.assertIn("Verify Packaged ExnessMT5Bridge.exe on Windows", wf)
         self.assertIn("Remove-Item -Recurse -Force build, dist", wf)
+        self.assertIn("numpy_loaded", wf)
+        self.assertIn("mt5_installed -ne $false", wf)
 
     def test_11_port_consistency_token_creation_and_authenticated_status(self) -> None:
         import re
@@ -583,6 +585,28 @@ class TestMT5Bridge(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             slow_service.stop()
+
+    def test_13_mt5_installed_flag_reflects_terminal_presence(self) -> None:
+        # When MT5 terminal is absent / unavailable, mt5_installed must be False
+        self.mock_mt5.connected = False
+        self.mock_mt5.fail_init = True
+        self.service.ensure_connected()
+        code_absent, st_absent = self._req("/api/mt5/status")
+        self.assertEqual(code_absent, 200)
+        self.assertTrue(st_absent["bridge_running"])
+        self.assertTrue(st_absent["numpy_loaded"])
+        self.assertTrue(st_absent["mt5_package_loaded"])
+        self.assertFalse(st_absent["mt5_installed"])
+        self.assertFalse(st_absent["mt5_connected"])
+
+        # When MT5 terminal is installed and connected, mt5_installed must be True
+        self.mock_mt5.connected = True
+        self.mock_mt5.fail_init = False
+        self.service.ensure_connected()
+        code_conn, st_conn = self._req("/api/mt5/status")
+        self.assertEqual(code_conn, 200)
+        self.assertTrue(st_conn["mt5_installed"])
+        self.assertTrue(st_conn["mt5_connected"])
 
 
 if __name__ == "__main__":
