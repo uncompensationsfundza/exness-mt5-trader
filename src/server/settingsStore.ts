@@ -1,0 +1,486 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import {
+  Timeframe,
+  TradingMode,
+  TradingSettings,
+  TradingStrategy,
+} from '../types/trading';
+
+export interface PersistedAppSettings {
+  version: 1;
+  updatedAt: string;
+  settings: TradingSettings;
+  manualLots: number;
+  selectedSymbol: string;
+  scannerEnabled: boolean;
+  disabledSymbols: string[];
+  preferredAccountMode: 'DEMO' | 'REAL';
+}
+
+export interface LoadSettingsResult {
+  exists: boolean;
+  restoredFromBackup: boolean;
+  usedDefaults: boolean;
+  warnings: string[];
+  settingsPath: string;
+  data: PersistedAppSettings;
+}
+
+export interface SaveSettingsResult {
+  savedAt: string;
+  settingsPath: string;
+  backupPath: string;
+  data: PersistedAppSettings;
+}
+
+const VALID_TRADING_MODES: readonly TradingMode[] = [
+  'Live Trading',
+  'Demo Simulation',
+  'Conservative',
+];
+const VALID_STRATEGIES: readonly TradingStrategy[] = [
+  'Confluence',
+  'EMA Cross',
+  'Breakout',
+  'Scalping',
+];
+const VALID_TIMEFRAMES: readonly Timeframe[] = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4'];
+const VALID_RISK_VALUES = ['0.5%', '1%', '2%', '3%', '5%'] as const;
+const VALID_DAILY_LOSS = ['-2%', '-5%', '-10%', '-15%'] as const;
+const VALID_SYMBOL_SCOPES = [
+  'All Exness Markets',
+  'Forex & Gold Only',
+  'Crypto Pairs Only',
+] as const;
+
+export const DEFAULT_TRADING_SETTINGS: TradingSettings = {
+  riskPerTrade: '1%',
+  timeframe: 'M15',
+  strategy: 'Confluence',
+  tradingMode: 'Live Trading',
+  symbolScope: 'All Exness Markets',
+  maxOpenTrades: 5,
+  maxDailyLoss: '-5%',
+  takeProfitPips: 25,
+  stopLossPips: 25,
+  useTrendFilter: true,
+  useVolumeFilter: true,
+  enableNewsFilter: true,
+};
+
+export function createDefaultPersistedSettings(): PersistedAppSettings {
+  return {
+    version: 1,
+    updatedAt: '',
+    settings: { ...DEFAULT_TRADING_SETTINGS },
+    manualLots: 0.1,
+    selectedSymbol: 'XAUUSDm',
+    scannerEnabled: true,
+    disabledSymbols: [],
+    preferredAccountMode: 'DEMO',
+  };
+}
+
+export function getDataDir(): string {
+  const overrideDir = process.env.EXNESS_DATA_DIR?.trim();
+  if (overrideDir) {
+    return path.resolve(overrideDir);
+  }
+  if (process.env.LOCALAPPDATA?.trim()) {
+    return path.join(process.env.LOCALAPPDATA.trim(), 'ExnessMT5Trader');
+  }
+  return path.join(os.homedir(), '.exness_mt5_trader');
+}
+
+export function getSettingsFilePath(customPath?: string): string {
+  if (customPath?.trim()) {
+    return path.resolve(customPath.trim());
+  }
+  return path.join(getDataDir(), 'settings.json');
+}
+
+export function getSettingsBackupPath(settingsFilePath: string): string {
+  return `${settingsFilePath}.bak`;
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+export function validatePersistedSettings(raw: unknown): {
+  valid: boolean;
+  warnings: string[];
+  data: PersistedAppSettings;
+} {
+  const defaults = createDefaultPersistedSettings();
+  const warnings: string[] = [];
+
+  if (!isPlainObject(raw)) {
+    return {
+      valid: false,
+      warnings: ['Settings root payload must be a JSON object'],
+      data: defaults,
+    };
+  }
+
+  // Allow either { settings: { ... }, manualLots, ... } or direct TradingSettings keys
+  const rawSettings = isPlainObject(raw.settings) ? raw.settings : raw;
+  const normalizedSettings: TradingSettings = { ...defaults.settings };
+
+  if (
+    typeof rawSettings.tradingMode === 'string' &&
+    (VALID_TRADING_MODES as readonly string[]).includes(rawSettings.tradingMode)
+  ) {
+    normalizedSettings.tradingMode = rawSettings.tradingMode as TradingMode;
+  } else if (rawSettings.tradingMode !== undefined) {
+    warnings.push('Invalid tradingMode; using default');
+  }
+
+  if (
+    typeof rawSettings.strategy === 'string' &&
+    (VALID_STRATEGIES as readonly string[]).includes(rawSettings.strategy)
+  ) {
+    normalizedSettings.strategy = rawSettings.strategy as TradingStrategy;
+  } else if (rawSettings.strategy !== undefined) {
+    warnings.push('Invalid strategy; using default');
+  }
+
+  if (
+    typeof rawSettings.timeframe === 'string' &&
+    (VALID_TIMEFRAMES as readonly string[]).includes(rawSettings.timeframe)
+  ) {
+    normalizedSettings.timeframe = rawSettings.timeframe as Timeframe;
+  } else if (rawSettings.timeframe !== undefined) {
+    warnings.push('Invalid timeframe; using default');
+  }
+
+  if (
+    typeof rawSettings.riskPerTrade === 'string' &&
+    (VALID_RISK_VALUES as readonly string[]).includes(rawSettings.riskPerTrade)
+  ) {
+    normalizedSettings.riskPerTrade = rawSettings.riskPerTrade;
+  } else if (rawSettings.riskPerTrade !== undefined) {
+    warnings.push('Invalid riskPerTrade; using default');
+  }
+
+  if (
+    typeof rawSettings.symbolScope === 'string' &&
+    (VALID_SYMBOL_SCOPES as readonly string[]).includes(rawSettings.symbolScope)
+  ) {
+    normalizedSettings.symbolScope = rawSettings.symbolScope;
+  } else if (rawSettings.symbolScope !== undefined) {
+    warnings.push('Invalid symbolScope; using default');
+  }
+
+  if (
+    typeof rawSettings.maxOpenTrades === 'number' &&
+    Number.isInteger(rawSettings.maxOpenTrades) &&
+    rawSettings.maxOpenTrades >= 1 &&
+    rawSettings.maxOpenTrades <= 100
+  ) {
+    normalizedSettings.maxOpenTrades = rawSettings.maxOpenTrades;
+  } else if (rawSettings.maxOpenTrades !== undefined) {
+    warnings.push('Invalid maxOpenTrades; using default');
+  }
+
+  if (
+    typeof rawSettings.maxDailyLoss === 'string' &&
+    (VALID_DAILY_LOSS as readonly string[]).includes(rawSettings.maxDailyLoss)
+  ) {
+    normalizedSettings.maxDailyLoss = rawSettings.maxDailyLoss;
+  } else if (rawSettings.maxDailyLoss !== undefined) {
+    warnings.push('Invalid maxDailyLoss; using default');
+  }
+
+  if (
+    typeof rawSettings.takeProfitPips === 'number' &&
+    Number.isFinite(rawSettings.takeProfitPips) &&
+    rawSettings.takeProfitPips >= 1 &&
+    rawSettings.takeProfitPips <= 5000
+  ) {
+    normalizedSettings.takeProfitPips = Math.round(rawSettings.takeProfitPips);
+  } else if (rawSettings.takeProfitPips !== undefined) {
+    warnings.push('Invalid takeProfitPips; using default');
+  }
+
+  if (
+    typeof rawSettings.stopLossPips === 'number' &&
+    Number.isFinite(rawSettings.stopLossPips) &&
+    rawSettings.stopLossPips >= 1 &&
+    rawSettings.stopLossPips <= 5000
+  ) {
+    normalizedSettings.stopLossPips = Math.round(rawSettings.stopLossPips);
+  } else if (rawSettings.stopLossPips !== undefined) {
+    warnings.push('Invalid stopLossPips; using default');
+  }
+
+  if (typeof rawSettings.useTrendFilter === 'boolean') {
+    normalizedSettings.useTrendFilter = rawSettings.useTrendFilter;
+  } else if (rawSettings.useTrendFilter !== undefined) {
+    warnings.push('Invalid useTrendFilter; using default');
+  }
+
+  if (typeof rawSettings.useVolumeFilter === 'boolean') {
+    normalizedSettings.useVolumeFilter = rawSettings.useVolumeFilter;
+  } else if (rawSettings.useVolumeFilter !== undefined) {
+    warnings.push('Invalid useVolumeFilter; using default');
+  }
+
+  if (typeof rawSettings.enableNewsFilter === 'boolean') {
+    normalizedSettings.enableNewsFilter = rawSettings.enableNewsFilter;
+  } else if (rawSettings.enableNewsFilter !== undefined) {
+    warnings.push('Invalid enableNewsFilter; using default');
+  }
+
+  let manualLots = defaults.manualLots;
+  if (
+    typeof raw.manualLots === 'number' &&
+    Number.isFinite(raw.manualLots) &&
+    raw.manualLots >= 0.01 &&
+    raw.manualLots <= 100
+  ) {
+    manualLots = Number(raw.manualLots.toFixed(2));
+  } else if (raw.manualLots !== undefined) {
+    warnings.push('Invalid manualLots; using default');
+  }
+
+  let selectedSymbol = defaults.selectedSymbol;
+  if (
+    typeof raw.selectedSymbol === 'string' &&
+    raw.selectedSymbol.trim().length > 0 &&
+    raw.selectedSymbol.trim().length <= 32
+  ) {
+    selectedSymbol = raw.selectedSymbol.trim();
+  } else if (raw.selectedSymbol !== undefined) {
+    warnings.push('Invalid selectedSymbol; using default');
+  }
+
+  let scannerEnabled = defaults.scannerEnabled;
+  if (typeof raw.scannerEnabled === 'boolean') {
+    scannerEnabled = raw.scannerEnabled;
+  } else if (raw.scannerEnabled !== undefined) {
+    warnings.push('Invalid scannerEnabled; using default');
+  }
+
+  let disabledSymbols: string[] = [];
+  if (Array.isArray(raw.disabledSymbols)) {
+    const cleaned = raw.disabledSymbols
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0 && s.trim().length <= 32)
+      .map((s) => s.trim());
+    disabledSymbols = Array.from(new Set(cleaned));
+  } else if (raw.disabledSymbols !== undefined) {
+    warnings.push('Invalid disabledSymbols; using default');
+  }
+
+  let preferredAccountMode: 'DEMO' | 'REAL' = defaults.preferredAccountMode;
+  if (raw.preferredAccountMode === 'DEMO' || raw.preferredAccountMode === 'REAL') {
+    preferredAccountMode = raw.preferredAccountMode;
+  } else if (raw.preferredAccountMode !== undefined) {
+    warnings.push('Invalid preferredAccountMode; using DEMO');
+  }
+
+  const updatedAt =
+    typeof raw.updatedAt === 'string' && raw.updatedAt.trim().length > 0
+      ? raw.updatedAt.trim()
+      : '';
+
+  // Recognize whether the object actually held recognizable settings data
+  const hasAnyRecognizedField =
+    isPlainObject(raw.settings) ||
+    raw.manualLots !== undefined ||
+    raw.selectedSymbol !== undefined ||
+    raw.scannerEnabled !== undefined ||
+    raw.disabledSymbols !== undefined ||
+    raw.preferredAccountMode !== undefined ||
+    raw.timeframe !== undefined ||
+    raw.strategy !== undefined ||
+    raw.riskPerTrade !== undefined;
+
+  return {
+    valid: hasAnyRecognizedField,
+    warnings,
+    data: {
+      version: 1,
+      updatedAt,
+      settings: normalizedSettings,
+      manualLots,
+      selectedSymbol,
+      scannerEnabled,
+      disabledSymbols,
+      preferredAccountMode,
+    },
+  };
+}
+
+function tryReadAndValidate(filePath: string): {
+  ok: boolean;
+  warnings: string[];
+  data: PersistedAppSettings;
+} {
+  const rawText = fs.readFileSync(filePath, 'utf8');
+  const parsed: unknown = JSON.parse(rawText);
+  const validated = validatePersistedSettings(parsed);
+  return {
+    ok: validated.valid,
+    warnings: validated.warnings,
+    data: validated.data,
+  };
+}
+
+export function loadPersistedSettings(customPath?: string): LoadSettingsResult {
+  const settingsPath = getSettingsFilePath(customPath);
+  const backupPath = getSettingsBackupPath(settingsPath);
+  const defaults = createDefaultPersistedSettings();
+
+  if (!fs.existsSync(settingsPath)) {
+    if (fs.existsSync(backupPath)) {
+      try {
+        const bak = tryReadAndValidate(backupPath);
+        if (bak.ok) {
+          return {
+            exists: true,
+            restoredFromBackup: true,
+            usedDefaults: false,
+            warnings: ['Primary settings.json missing; restored from backup', ...bak.warnings],
+            settingsPath,
+            data: bak.data,
+          };
+        }
+      } catch {
+        // Backup unreadable, fall back cleanly to defaults
+      }
+    }
+    return {
+      exists: false,
+      restoredFromBackup: false,
+      usedDefaults: true,
+      warnings: [],
+      settingsPath,
+      data: defaults,
+    };
+  }
+
+  try {
+    const primary = tryReadAndValidate(settingsPath);
+    if (primary.ok) {
+      return {
+        exists: true,
+        restoredFromBackup: false,
+        usedDefaults: false,
+        warnings: primary.warnings,
+        settingsPath,
+        data: primary.data,
+      };
+    }
+  } catch {
+    // Primary corrupted; try backup below
+  }
+
+  if (fs.existsSync(backupPath)) {
+    try {
+      const bak = tryReadAndValidate(backupPath);
+      if (bak.ok) {
+        return {
+          exists: true,
+          restoredFromBackup: true,
+          usedDefaults: false,
+          warnings: [
+            'Primary settings.json was invalid or corrupted; restored from settings.json.bak',
+            ...bak.warnings,
+          ],
+          settingsPath,
+          data: bak.data,
+        };
+      }
+    } catch {
+      // Backup also corrupted
+    }
+  }
+
+  return {
+    exists: false,
+    restoredFromBackup: false,
+    usedDefaults: true,
+    warnings: ['Stored settings file was invalid; loaded default application settings'],
+    settingsPath,
+    data: defaults,
+  };
+}
+
+export function savePersistedSettings(
+  input: unknown,
+  customPath?: string
+): SaveSettingsResult {
+  if (!isPlainObject(input)) {
+    throw new Error('Settings payload must be a JSON object');
+  }
+
+  const settingsPath = getSettingsFilePath(customPath);
+  const backupPath = getSettingsBackupPath(settingsPath);
+  const dir = path.dirname(settingsPath);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const validated = validatePersistedSettings(input);
+  const savedAt = new Date().toISOString();
+  const payloadToPersist: PersistedAppSettings = {
+    ...validated.data,
+    version: 1,
+    updatedAt: savedAt,
+  };
+
+  // Back up existing valid settings.json before replacing
+  if (fs.existsSync(settingsPath)) {
+    try {
+      const existing = tryReadAndValidate(settingsPath);
+      if (existing.ok) {
+        fs.copyFileSync(settingsPath, backupPath);
+      }
+    } catch {
+      // Do not overwrite a potentially good .bak with a corrupted primary file
+    }
+  }
+
+  const serialized = `${JSON.stringify(payloadToPersist, null, 2)}\n`;
+  const tmpPath = `${settingsPath}.tmp-${process.pid}-${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpPath, 'w', 0o600);
+    fs.writeFileSync(fd, serialized, 'utf8');
+    try {
+      fs.fsyncSync(fd);
+    } catch {
+      // fsync may be unsupported on some virtual filesystems
+    }
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, settingsPath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close cleanup failure
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // ignore temp cleanup failure
+    }
+    throw err;
+  }
+
+  return {
+    savedAt,
+    settingsPath,
+    backupPath,
+    data: payloadToPersist,
+  };
+}

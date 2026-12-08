@@ -2,6 +2,11 @@ import express from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import {
+  getSettingsFilePath,
+  loadPersistedSettings,
+  savePersistedSettings,
+} from './src/server/settingsStore';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -104,8 +109,43 @@ app.get('/health', (_req, res) => {
     bridgeOrigin: BRIDGE_ORIGIN,
     appRoot,
     distReady,
+    settingsPath: getSettingsFilePath(),
   });
 });
+
+// Persistent user settings stored in %LOCALAPPDATA%\ExnessMT5Trader\settings.json
+app.get('/api/settings', (_req, res) => {
+  try {
+    const loaded = loadPersistedSettings();
+    if (loaded.warnings.length > 0) {
+      writeLog('WARN', `Settings load warnings: ${loaded.warnings.join('; ')}`);
+    }
+    res.status(200).json({ ok: true, ...loaded });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to load settings';
+    writeLog('ERROR', `GET /api/settings failed: ${message}`);
+    res.status(500).json({ ok: false, error: message });
+  }
+});
+
+const handleSaveSettingsRequest = (req: express.Request, res: express.Response) => {
+  try {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ ok: false, error: 'Settings payload must be a JSON object' });
+      return;
+    }
+    const saved = savePersistedSettings(req.body);
+    writeLog('INFO', `Saved settings to ${saved.settingsPath}`);
+    res.status(200).json({ ok: true, ...saved });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to save settings';
+    writeLog('ERROR', `Save /api/settings failed: ${message}`);
+    res.status(500).json({ ok: false, error: message });
+  }
+};
+
+app.put('/api/settings', handleSaveSettingsRequest);
+app.post('/api/settings', handleSaveSettingsRequest);
 
 // Authenticated local proxy strictly pinned to 127.0.0.1:<BRIDGE_PORT> and allowlisted endpoints
 app.use('/api/bridge', async (req, res) => {

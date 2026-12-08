@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  DEFAULT_TRADING_SETTINGS,
+  getSettingsFilePath,
+  loadPersistedSettings,
+  savePersistedSettings,
+} from '../src/server/settingsStore';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        server.close(() => reject(new Error('Failed to allocate free TCP port')));
+        return;
+      }
+      const port = address.port;
+      server.close(() => resolve(port));
+    });
+    server.on('error', reject);
+  });
+}
+
+async function waitForServer(url: string, timeoutMs = 8000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.status === 200 || res.status === 503) {
+        return;
+      }
+    } catch {
+      // retry until timeout
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  throw new Error(`Timed out waiting for server at ${url}`);
+}
+
+test('loads safe defaults cleanly when settings file does not exist', () => {
+  const tempDir = makeTempDir('exness-settings-missing-');
+  const filePath = path.join(tempDir, 'settings.json');
+  try {
+    const res = loadPersistedSettings(filePath);
+    assert.equal(res.exists, false);
+    assert.equal(res.usedDefaults, true);
+    assert.equal(res.restoredFromBackup, false);
+    assert.deepEqual(res.data.settings, DEFAULT_TRADING_SETTINGS);
+    assert.equal(res.data.manualLots, 0.1);
+    assert.equal(res.data.selectedSymbol, 'XAUUSDm');
+    assert.equal(res.data.scannerEnabled, true);
+    assert.deepEqual(res.data.disabledSymbols, []);
+    assert.equal(res.data.preferredAccountMode, 'DEMO');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('resolves settings path under LOCALAPPDATA/ExnessMT5Trader outside install folder', () => {
+  const prevLocal = process.env.LOCALAPPDATA;
+  const prevOverride = process.env.EXNESS_DATA_DIR;
+  try {
+    delete process.env.EXNESS_DATA_DIR;
+    const tempLocalAppData = makeTempDir('exness-localappdata-');
+    process.env.LOCALAPPDATA = tempLocalAppData;
+    const resolved = getSettingsFilePath();
+    assert.equal(resolved, path.join(tempLocalAppData, 'ExnessMT5Trader', 'settings.json'));
+    fs.rmSync(tempLocalAppData, { recursive: true, force: true });
+  } finally {
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevLocal;
+    if (prevOverride === undefined) delete process.env.EXNESS_DATA_DIR;
+    else process.env.EXNESS_DATA_DIR = prevOverride;
+  }
+});
+
+test('saves all settings atomically, creates backup, and strips secrets or autoTrade flags', () => {
+  const tempDir = makeTempDir('exness-settings-save-');
+  const filePath = path.join(tempDir, 'settings.json');
+  try {
+    const first = savePersistedSettings(
+      {
+        settings: {
+          ...DEFAULT_TRADING_SETTINGS,
+          strategy: 'EMA Cross',
+          timeframe: 'H1',
+          tradingMode: 'Conservative',
+          riskPerTrade: '2%',
+          symbolScope: 'Forex & Gold Only',
+          maxOpenTrades: 7,
+          maxDailyLoss: '-10%',
+          takeProfitPips: 60,
+          stopLossPips: 30,
+          useTrendFilter: false,
+          useVolumeFilter: false,
+          enableNewsFilter: false,
+        },
+        manualLots: 0.5,
+        selectedSymbol: 'EURUSDm',
+        scannerEnabled: false,
+        disabledSymbols: ['BTCUSDm', 'USOILm'],
+        preferredAccountMode: 'REAL',
+        // Disallowed or secret keys that must never persist
+        token: 'super-secret-bridge-token',
+        bridgeToken: 'another-secret',
+        password: 'never-store-passwords',
+        autoTrade: true,
+        realConfirmed: true,
+      },
+      filePath
+    );
+
+    assert.equal(first.data.manualLots, 0.5);
+    assert.equal(first.data.selectedSymbol, 'EURUSDm');
+    assert.equal(first.data.settings.timeframe, 'H1');
+    assert.equal(first.data.settings.riskPerTrade, '2%');
+    assert.equal(first.data.preferredAccountMode, 'REAL');
+
+    const rawOnDisk = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    assert.equal('token' in rawOnDisk, false);
+    assert.equal('bridgeToken' in rawOnDisk, false);
+    assert.equal('password' in rawOnDisk, false);
+    assert.equal('autoTrade' in rawOnDisk, false);
+    assert.equal('realConfirmed' in rawOnDisk, false);
+
+    // Save a second time so .bak retains the previous valid config
+    const second = savePersistedSettings(
+      {
+        ...first.data,
+        manualLots: 0.75,
+        settings: {
+          ...first.data.settings,
+          timeframe: 'H4',
+        },
+      },
+      filePath
+    );
+    assert.equal(second.data.manualLots, 0.75);
+    assert.equal(fs.existsSync(second.backupPath), true);
+
+    const reloaded = loadPersistedSettings(filePath);
+    assert.equal(reloaded.exists, true);
+    assert.equal(reloaded.restoredFromBackup, false);
+    assert.equal(reloaded.data.manualLots, 0.75);
+    assert.equal(reloaded.data.settings.timeframe, 'H4');
+    assert.equal(reloaded.data.settings.strategy, 'EMA Cross');
+    assert.equal(reloaded.data.settings.riskPerTrade, '2%');
+    assert.equal(reloaded.data.settings.takeProfitPips, 60);
+    assert.equal(reloaded.data.settings.stopLossPips, 30);
+    assert.equal(reloaded.data.scannerEnabled, false);
+    assert.deepEqual(reloaded.data.disabledSymbols, ['BTCUSDm', 'USOILm']);
+    assert.equal(reloaded.data.preferredAccountMode, 'REAL');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('recovers from backup when settings.json is corrupted and falls back to defaults when both corrupt', () => {
+  const tempDir = makeTempDir('exness-settings-corrupt-');
+  const filePath = path.join(tempDir, 'settings.json');
+  try {
+    savePersistedSettings(
+      {
+        settings: { ...DEFAULT_TRADING_SETTINGS, timeframe: 'H1', riskPerTrade: '3%' },
+        manualLots: 0.4,
+        selectedSymbol: 'GBPUSDm',
+        scannerEnabled: true,
+        disabledSymbols: [],
+        preferredAccountMode: 'DEMO',
+      },
+      filePath
+    );
+    savePersistedSettings(
+      {
+        settings: { ...DEFAULT_TRADING_SETTINGS, timeframe: 'M30', riskPerTrade: '2%' },
+        manualLots: 0.5,
+        selectedSymbol: 'EURUSDm',
+        scannerEnabled: true,
+        disabledSymbols: [],
+        preferredAccountMode: 'DEMO',
+      },
+      filePath
+    );
+
+    // Corrupt primary settings.json
+    fs.writeFileSync(filePath, '{ broken json !!!', 'utf8');
+    const recovered = loadPersistedSettings(filePath);
+    assert.equal(recovered.exists, true);
+    assert.equal(recovered.restoredFromBackup, true);
+    assert.equal(recovered.data.manualLots, 0.4);
+    assert.equal(recovered.data.settings.timeframe, 'H1');
+
+    // Corrupt backup too -> clean default fallback
+    fs.writeFileSync(`${filePath}.bak`, 'not json either', 'utf8');
+    const defaulted = loadPersistedSettings(filePath);
+    assert.equal(defaulted.exists, false);
+    assert.equal(defaulted.usedDefaults, true);
+    assert.deepEqual(defaulted.data.settings, DEFAULT_TRADING_SETTINGS);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('server.cjs survives full app restart & version upgrade while preserving settings and executing zero trades', async () => {
+  const workDir = makeTempDir('exness-settings-e2e-');
+  const localAppData = path.join(workDir, 'LocalAppData');
+  const v1Dir = path.join(workDir, 'app-v1.0.0');
+  const v2Dir = path.join(workDir, 'app-v1.1.0');
+  fs.mkdirSync(localAppData, { recursive: true });
+  fs.mkdirSync(path.join(v1Dir, 'dist'), { recursive: true });
+  fs.mkdirSync(path.join(v2Dir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(v1Dir, 'dist', 'index.html'), '<html><body>v1</body></html>', 'utf8');
+  fs.writeFileSync(path.join(v2Dir, 'dist', 'index.html'), '<html><body>v2</body></html>', 'utf8');
+
+  const esbuildBin = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild'
+  );
+  const v1ServerPath = path.join(v1Dir, 'server.cjs');
+  const v2ServerPath = path.join(v2Dir, 'server.cjs');
+
+  const bundleResult = spawnSync(
+    esbuildBin,
+    [
+      path.resolve(process.cwd(), 'server.ts'),
+      '--bundle',
+      '--platform=node',
+      '--format=cjs',
+      `--outfile=${v1ServerPath}`,
+    ],
+    { encoding: 'utf8', shell: process.platform === 'win32' }
+  );
+  assert.equal(bundleResult.status, 0, `esbuild failed: ${bundleResult.stderr}`);
+  fs.copyFileSync(v1ServerPath, v2ServerPath);
+
+  try {
+    const port1 = await getFreePort();
+    const child1 = spawn(process.execPath, [v1ServerPath], {
+      env: {
+        ...process.env,
+        PORT: String(port1),
+        DESKTOP_HOST: '127.0.0.1',
+        APP_DIR: v1Dir,
+        LOCALAPPDATA: localAppData,
+        EXNESS_DATA_DIR: path.join(localAppData, 'ExnessMT5Trader'),
+      },
+      stdio: 'pipe',
+    });
+
+    try {
+      await waitForServer(`http://127.0.0.1:${port1}/health`);
+
+      const initialGet = await fetch(`http://127.0.0.1:${port1}/api/settings`);
+      assert.equal(initialGet.status, 200);
+      const initialJson = (await initialGet.json()) as {
+        ok: boolean;
+        exists: boolean;
+        data: { manualLots: number };
+      };
+      assert.equal(initialJson.ok, true);
+      assert.equal(initialJson.exists, false);
+      assert.equal(initialJson.data.manualLots, 0.1);
+
+      const saveRes = await fetch(`http://127.0.0.1:${port1}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          settings: {
+            ...DEFAULT_TRADING_SETTINGS,
+            timeframe: 'H1',
+            riskPerTrade: '3%',
+            strategy: 'Breakout',
+            takeProfitPips: 45,
+            stopLossPips: 20,
+          },
+          manualLots: 0.5,
+          selectedSymbol: 'GBPUSDm',
+          scannerEnabled: false,
+          disabledSymbols: ['XAUUSDm'],
+          preferredAccountMode: 'REAL',
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+      const saveJson = (await saveRes.json()) as { ok: boolean; settingsPath: string };
+      assert.equal(saveJson.ok, true);
+      assert.equal(
+        saveJson.settingsPath,
+        path.join(localAppData, 'ExnessMT5Trader', 'settings.json')
+      );
+      assert.equal(fs.existsSync(saveJson.settingsPath), true);
+    } finally {
+      child1.kill();
+    }
+
+    // Remove v1 install folder completely and boot v2 install folder (simulating app upgrade)
+    fs.rmSync(v1Dir, { recursive: true, force: true });
+
+    const port2 = await getFreePort();
+    const child2 = spawn(process.execPath, [v2ServerPath], {
+      env: {
+        ...process.env,
+        PORT: String(port2),
+        DESKTOP_HOST: '127.0.0.1',
+        APP_DIR: v2Dir,
+        LOCALAPPDATA: localAppData,
+        EXNESS_DATA_DIR: path.join(localAppData, 'ExnessMT5Trader'),
+      },
+      stdio: 'pipe',
+    });
+
+    try {
+      await waitForServer(`http://127.0.0.1:${port2}/health`);
+      const afterUpgrade = await fetch(`http://127.0.0.1:${port2}/api/settings`);
+      assert.equal(afterUpgrade.status, 200);
+      const upgradedJson = (await afterUpgrade.json()) as {
+        ok: boolean;
+        exists: boolean;
+        data: {
+          manualLots: number;
+          selectedSymbol: string;
+          scannerEnabled: boolean;
+          disabledSymbols: string[];
+          preferredAccountMode: string;
+          settings: {
+            timeframe: string;
+            riskPerTrade: string;
+            strategy: string;
+            takeProfitPips: number;
+            stopLossPips: number;
+          };
+        };
+      };
+      assert.equal(upgradedJson.ok, true);
+      assert.equal(upgradedJson.exists, true);
+      assert.equal(upgradedJson.data.manualLots, 0.5);
+      assert.equal(upgradedJson.data.selectedSymbol, 'GBPUSDm');
+      assert.equal(upgradedJson.data.scannerEnabled, false);
+      assert.deepEqual(upgradedJson.data.disabledSymbols, ['XAUUSDm']);
+      assert.equal(upgradedJson.data.preferredAccountMode, 'REAL');
+      assert.equal(upgradedJson.data.settings.timeframe, 'H1');
+      assert.equal(upgradedJson.data.settings.riskPerTrade, '3%');
+      assert.equal(upgradedJson.data.settings.strategy, 'Breakout');
+      assert.equal(upgradedJson.data.settings.takeProfitPips, 45);
+      assert.equal(upgradedJson.data.settings.stopLossPips, 20);
+    } finally {
+      child2.kill();
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

@@ -53,12 +53,14 @@ jobs:
           python -c "import sys, numpy, numpy._core.multiarray, MetaTrader5, PyInstaller; print('Python:', sys.version); print('numpy:', numpy.__version__); print('MetaTrader5:', MetaTrader5.__version__); print('PyInstaller:', PyInstaller.__version__)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run TypeScript Lint & Automated Bridge Tests
+      - name: Run TypeScript Lint & Automated Bridge + Settings Tests
         shell: pwsh
         run: |
           npm run lint
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --no-install tsx --test tests/test_settings_persistence.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Frontend & Bundle Desktop Server

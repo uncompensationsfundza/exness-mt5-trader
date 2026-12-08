@@ -40,6 +40,13 @@ import {
   INITIAL_SETTINGS,
 } from './data/initialMarketData';
 import { MT5BridgeClient } from './services/bridgeClient';
+import {
+  buildSettingsSnapshotKey,
+  flushPersistedSettingsOnUnload,
+  loadPersistedSettings,
+  PersistedSettingsPayload,
+  savePersistedSettings,
+} from './services/settingsClient';
 import { calculateCompliantLotSize, evaluateMarketStrategy } from './services/strategyEngine';
 import {
   AccountInfo,
@@ -114,11 +121,26 @@ export function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [clockText, setClockText] = useState<string>('09:29:12 (GMT+2)');
 
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [saveSettingsError, setSaveSettingsError] = useState<string | null>(null);
+
   const bridgeClientRef = useRef<MT5BridgeClient>(new MT5BridgeClient());
   const nextSimTradeIdRef = useRef<number>(3);
   const autoTickCounterRef = useRef<number>(0);
   const isPollingBridgeRef = useRef<boolean>(false);
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
+
+  const hasHydratedSettingsRef = useRef<boolean>(false);
+  const lastSavedSnapshotRef = useRef<string>('');
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestPayloadRef = useRef<PersistedSettingsPayload | null>(null);
+  const pendingUnsavedRef = useRef<boolean>(false);
+  const selectedSymbolRef = useRef<string>(selectedSymbol);
+  const settingsRef = useRef<TradingSettings>(settings);
+  selectedSymbolRef.current = selectedSymbol;
+  settingsRef.current = settings;
 
   const appendLog = useCallback(
     (
@@ -155,94 +177,186 @@ export function App() {
   );
 
   // Sync full live snapshot from local MT5 Bridge
-  const syncFromLiveBridge = useCallback(async () => {
-    if (isPollingBridgeRef.current) return;
-    isPollingBridgeRef.current = true;
-    const client = bridgeClientRef.current;
+  const syncFromLiveBridge = useCallback(
+    async (overrides?: {
+      selectedSymbol?: string;
+      settings?: TradingSettings;
+      disabledSymbols?: string[];
+    }) => {
+      if (isPollingBridgeRef.current) return;
+      isPollingBridgeRef.current = true;
+      const client = bridgeClientRef.current;
+      const activeSelectedSymbol = overrides?.selectedSymbol ?? selectedSymbolRef.current;
+      const activeSettings = overrides?.settings ?? settingsRef.current;
+      const initialDisabledSet = new Set(overrides?.disabledSymbols ?? []);
 
-    try {
-      const status = await client.getStatus();
-      setBridgeStatus(status);
-
-      if (!status.mt5Connected) {
-        setAutoTrade(false);
-        setBridgeError(status.lastError || 'MetaTrader 5 terminal is disconnected');
-        return;
-      }
-
-      const [acct, symResp, positions, history] = await Promise.all([
-        client.getAccount(),
-        client.getSymbols(60),
-        client.getPositions(),
-        client.getHistory(7),
-      ]);
-
-      setLiveAccount(acct);
-      setOpenTrades(positions);
-      setClosedTrades(history);
-      setTotalAvailableSymbols(symResp.totalAvailable);
-      setBridgeError(null);
-
-      const targetSymbol =
-        symResp.symbols.find((s) => s.symbol === selectedSymbol)?.symbol ||
-        symResp.symbols[0]?.symbol ||
-        selectedSymbol;
-
-      if (targetSymbol !== selectedSymbol) {
-        setSelectedSymbol(targetSymbol);
-      }
-
-      let activeCandles = [] as MarketSymbol['candles'];
       try {
-        activeCandles = await client.getCandles(targetSymbol, settings.timeframe, 80);
-      } catch {
-        activeCandles = [];
-      }
+        const status = await client.getStatus();
+        setBridgeStatus(status);
 
-      setMarkets((prevMarkets) => {
-        const disabledSet = new Set(prevMarkets.filter((m) => m.enabled === false).map((m) => m.symbol));
-        return symResp.symbols.map((sym) => {
-          const prevSym = prevMarkets.find((p) => p.symbol === sym.symbol);
-          const candles =
-            sym.symbol === targetSymbol && activeCandles.length > 0
-              ? activeCandles
-              : prevSym?.candles || [];
-          const enriched: MarketSymbol = {
-            ...sym,
-            candles,
-            enabled: !disabledSet.has(sym.symbol),
-          };
-          const evalRes = evaluateMarketStrategy(enriched, settings);
-          return {
-            ...enriched,
-            confluenceScore: evalRes.score,
-            bias: evalRes.bias,
-          };
+        if (!status.mt5Connected) {
+          setAutoTrade(false);
+          setBridgeError(status.lastError || 'MetaTrader 5 terminal is disconnected');
+          return;
+        }
+
+        const [acct, symResp, positions, history] = await Promise.all([
+          client.getAccount(),
+          client.getSymbols(60),
+          client.getPositions(),
+          client.getHistory(7),
+        ]);
+
+        setLiveAccount(acct);
+        setOpenTrades(positions);
+        setClosedTrades(history);
+        setTotalAvailableSymbols(symResp.totalAvailable);
+        setBridgeError(null);
+
+        const targetSymbol =
+          symResp.symbols.find((s) => s.symbol === activeSelectedSymbol)?.symbol ||
+          symResp.symbols[0]?.symbol ||
+          activeSelectedSymbol;
+
+        if (targetSymbol !== activeSelectedSymbol) {
+          setSelectedSymbol(targetSymbol);
+        }
+
+        let activeCandles = [] as MarketSymbol['candles'];
+        try {
+          activeCandles = await client.getCandles(targetSymbol, activeSettings.timeframe, 80);
+        } catch {
+          activeCandles = [];
+        }
+
+        setMarkets((prevMarkets) => {
+          const disabledSet = new Set([
+            ...prevMarkets.filter((m) => m.enabled === false).map((m) => m.symbol),
+            ...initialDisabledSet,
+          ]);
+          return symResp.symbols.map((sym) => {
+            const prevSym = prevMarkets.find((p) => p.symbol === sym.symbol);
+            const candles =
+              sym.symbol === targetSymbol && activeCandles.length > 0
+                ? activeCandles
+                : prevSym?.candles || [];
+            const enriched: MarketSymbol = {
+              ...sym,
+              candles,
+              enabled: !disabledSet.has(sym.symbol),
+            };
+            const evalRes = evaluateMarketStrategy(enriched, activeSettings);
+            return {
+              ...enriched,
+              confluenceScore: evalRes.score,
+              bias: evalRes.bias,
+            };
+          });
         });
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Lost connection to local MT5 bridge';
-      setBridgeError(msg);
-      if (autoTrade) {
-        setAutoTrade(false);
-        appendLog(`Bridge disconnect halted Auto Trade: ${msg}`, 'error', 'stop');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Lost connection to local MT5 bridge';
+        setBridgeError(msg);
+        if (autoTrade) {
+          setAutoTrade(false);
+          appendLog(`Bridge disconnect halted Auto Trade: ${msg}`, 'error', 'stop');
+        }
+      } finally {
+        isPollingBridgeRef.current = false;
       }
-    } finally {
-      isPollingBridgeRef.current = false;
-    }
-  }, [selectedSymbol, settings, autoTrade, appendLog]);
+    },
+    [autoTrade, appendLog]
+  );
 
-  // Attempt automatic local bridge detection once on mount (silent if running in cloud preview)
+  // Hydrate persisted settings before probing local MT5 bridge on startup
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      let hydratedOverrides:
+        | { selectedSymbol: string; settings: TradingSettings; disabledSymbols: string[] }
+        | undefined;
+
+      try {
+        const loaded = await loadPersistedSettings();
+        if (cancelled) return;
+
+        if (loaded?.exists && loaded.data) {
+          const restored = loaded.data;
+          const disabledSet = new Set(restored.disabledSymbols);
+
+          selectedSymbolRef.current = restored.selectedSymbol;
+          settingsRef.current = restored.settings;
+          hydratedOverrides = {
+            selectedSymbol: restored.selectedSymbol,
+            settings: restored.settings,
+            disabledSymbols: restored.disabledSymbols,
+          };
+
+          const restoredSnapshotKey = buildSettingsSnapshotKey({
+            settings: restored.settings,
+            manualLots: restored.manualLots,
+            selectedSymbol: restored.selectedSymbol,
+            scannerEnabled: restored.scannerEnabled,
+            disabledSymbols: restored.disabledSymbols,
+            preferredAccountMode: restored.preferredAccountMode,
+          });
+          lastSavedSnapshotRef.current = restoredSnapshotKey;
+          latestPayloadRef.current = restored;
+          pendingUnsavedRef.current = false;
+
+          setSettings(restored.settings);
+          setManualLots(restored.manualLots);
+          setSelectedSymbol(restored.selectedSymbol);
+          setScannerEnabled(restored.scannerEnabled);
+          setAccountMode(restored.preferredAccountMode);
+          // Safety invariant: always start with Auto Trade OFF and require explicit REAL confirmation
+          setAutoTrade(false);
+          setRealConfirmed(false);
+          setMarkets((prev) =>
+            prev.map((m) => {
+              const updatedMkt = { ...m, enabled: !disabledSet.has(m.symbol) };
+              const evalRes = evaluateMarketStrategy(updatedMkt, restored.settings);
+              return { ...updatedMkt, confluenceScore: evalRes.score, bias: evalRes.bias };
+            })
+          );
+          setLastSavedAt(restored.updatedAt || null);
+          setHasUnsavedChanges(false);
+
+          if (loaded.restoredFromBackup) {
+            appendLog('Recovered saved settings from backup profile', 'warning', 'info');
+          } else {
+            appendLog(
+              `Restored saved settings (${restored.selectedSymbol} · ${restored.settings.timeframe} · ${restored.settings.strategy} · ${restored.manualLots.toFixed(2)} lots)`,
+              'info',
+              'check'
+            );
+          }
+        } else {
+          lastSavedSnapshotRef.current = buildSettingsSnapshotKey({
+            settings: INITIAL_SETTINGS,
+            manualLots: 0.1,
+            selectedSymbol: 'XAUUSDm',
+            scannerEnabled: true,
+            disabledSymbols: [],
+            preferredAccountMode: 'DEMO',
+          });
+        }
+      } catch {
+        // Keep safe defaults if local storage read fails
+      } finally {
+        if (!cancelled) {
+          hasHydratedSettingsRef.current = true;
+        }
+      }
+
+      if (cancelled) return;
+
       try {
         const health = await bridgeClientRef.current.checkHealth();
         if (cancelled || !health.ok) return;
         if (health.mt5_connected) {
           setDataSourceMode('LIVE_MT5');
           appendLog('Connected to local Windows MT5 Bridge', 'success', 'check');
-          await syncFromLiveBridge();
+          await syncFromLiveBridge(hydratedOverrides);
         } else {
           try {
             const status = await bridgeClientRef.current.getStatus();
@@ -287,7 +401,6 @@ export function App() {
         setDataSourceMode('LIVE_MT5');
         setAutoTrade(false);
         setRealConfirmed(false);
-        setAccountMode(status.accountMode === 'REAL' ? 'DEMO' : 'DEMO');
         await syncFromLiveBridge();
         setBridgeModalOpen(false);
         appendLog(`Live MT5 Bridge Active (${status.server})`, 'success', 'check');
@@ -593,6 +706,122 @@ export function App() {
     }
     setShowRealConfirmModal(true);
   };
+
+  const disabledSymbols = useMemo(
+    () =>
+      markets
+        .filter((m) => m.enabled === false)
+        .map((m) => m.symbol)
+        .sort(),
+    [markets]
+  );
+
+  const currentSettingsPayload = useMemo<PersistedSettingsPayload>(
+    () => ({
+      settings,
+      manualLots: Number(manualLots.toFixed(2)),
+      selectedSymbol,
+      scannerEnabled,
+      disabledSymbols,
+      preferredAccountMode: accountMode,
+    }),
+    [settings, manualLots, selectedSymbol, scannerEnabled, disabledSymbols, accountMode]
+  );
+
+  const currentSnapshotKey = useMemo(
+    () => buildSettingsSnapshotKey(currentSettingsPayload),
+    [currentSettingsPayload]
+  );
+
+  const performSaveSettings = useCallback(
+    async (payload: PersistedSettingsPayload, source: 'manual' | 'auto') => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+
+      setIsSavingSettings(true);
+      setSaveSettingsError(null);
+      try {
+        const res = await savePersistedSettings(payload);
+        const persistedKey = buildSettingsSnapshotKey(res.data ?? payload);
+        lastSavedSnapshotRef.current = persistedKey;
+        setLastSavedAt(res.savedAt);
+
+        const latestKey = latestPayloadRef.current
+          ? buildSettingsSnapshotKey(latestPayloadRef.current)
+          : persistedKey;
+        const stillDirty = latestKey !== persistedKey;
+        pendingUnsavedRef.current = stillDirty;
+        setHasUnsavedChanges(stillDirty);
+
+        if (source === 'manual') {
+          appendLog('Settings saved cleanly (remembered across restarts)', 'success', 'check');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to persist settings';
+        setSaveSettingsError(msg);
+        if (source === 'manual') {
+          appendLog(`Settings save failed: ${msg}`, 'error', 'stop');
+        }
+      } finally {
+        setIsSavingSettings(false);
+      }
+    },
+    [appendLog]
+  );
+
+  const handleSaveSettings = useCallback(() => {
+    void performSaveSettings(currentSettingsPayload, 'manual');
+  }, [performSaveSettings, currentSettingsPayload]);
+
+  // Track changes cleanly & trigger debounced automatic settings memory without executing any trades
+  useEffect(() => {
+    latestPayloadRef.current = currentSettingsPayload;
+    if (!hasHydratedSettingsRef.current) {
+      return;
+    }
+
+    const dirty = currentSnapshotKey !== lastSavedSnapshotRef.current;
+    pendingUnsavedRef.current = dirty;
+    setHasUnsavedChanges(dirty);
+
+    if (!dirty) {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      return;
+    }
+
+    setSaveSettingsError(null);
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = setTimeout(() => {
+      void performSaveSettings(currentSettingsPayload, 'auto');
+    }, 800);
+
+    return () => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [currentSettingsPayload, currentSnapshotKey, performSaveSettings]);
+
+  // Flush any pending unsaved changes cleanly if window/browser is closed before debounce completes
+  useEffect(() => {
+    const handleUnload = () => {
+      if (hasHydratedSettingsRef.current && pendingUnsavedRef.current && latestPayloadRef.current) {
+        flushPersistedSettingsOnUnload(latestPayloadRef.current);
+      }
+    };
+    window.addEventListener('beforeunload', handleUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleUnload);
+    };
+  }, []);
 
   // Unified Polling / Simulation Loop
   useEffect(() => {
@@ -1553,9 +1782,33 @@ export function App() {
             {activeTab === 'settings' && (
               <SettingsView
                 settings={settings}
+                manualLots={manualLots}
+                selectedSymbol={selectedSymbol}
+                scannerEnabled={scannerEnabled}
+                markets={markets}
+                accountMode={accountMode}
+                hasUnsavedChanges={hasUnsavedChanges}
+                isSaving={isSavingSettings}
+                lastSavedAt={lastSavedAt}
+                saveError={saveSettingsError}
                 onUpdateSettings={updateSetting}
+                onChangeManualLots={(nextLots) => {
+                  const clamped = Math.max(0.01, Math.min(100, Number(nextLots.toFixed(2))));
+                  setManualLots(clamped);
+                }}
+                onSelectSymbol={setSelectedSymbol}
+                onToggleScanner={setScannerEnabled}
+                onToggleMarketEnabled={toggleMarketEnabled}
+                onRequestAccountMode={requestSwitchAccountMode}
+                onSaveSettings={handleSaveSettings}
                 onResetDefaults={() => {
                   setSettings(INITIAL_SETTINGS);
+                  setManualLots(0.1);
+                  setSelectedSymbol('XAUUSDm');
+                  setScannerEnabled(true);
+                  setAccountMode('DEMO');
+                  setRealConfirmed(false);
+                  setMarkets((prev) => prev.map((m) => ({ ...m, enabled: true })));
                   appendLog('Settings reset to defaults', 'info', 'info');
                 }}
               />
