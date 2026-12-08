@@ -177,8 +177,10 @@ jobs:
               if ($status.mt5_connected -ne $false) {
                 throw "Expected mt5_connected=false when no MT5 terminal is installed, got $($status.mt5_connected)"
               }
-            } elseif ($status.mt5_connected -and ($status.mt5_installed -ne $true)) {
-              throw "Expected mt5_installed=true when MT5 terminal is installed and connected"
+            } else {
+              if ($status.mt5_installed -ne $true) {
+                throw "Expected mt5_installed=true when MT5 terminal is installed, got $($status.mt5_installed)"
+              }
             }
 
             if ($proc.HasExited) {

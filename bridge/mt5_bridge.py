@@ -112,6 +112,70 @@ def _is_mt5_terminal_installed() -> bool:
         for sub in sub_folders:
             if (Path(root) / sub / "terminal64.exe").is_file():
                 return True
+
+    # Check MetaQuotes / Windows Uninstall registry keys for installed terminal64.exe
+    try:
+        import winreg  # type: ignore
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\MetaQuotes\Terminal") as key:
+                sub_count = winreg.QueryInfoKey(key)[0]
+                for idx in range(sub_count):
+                    sub_name = winreg.EnumKey(key, idx)
+                    with winreg.OpenKey(key, sub_name) as sub_key:
+                        for val_name in ("InstallPath", "Path", "ExePath", ""):
+                            try:
+                                val, _ = winreg.QueryValueEx(sub_key, val_name)
+                                if isinstance(val, str) and val.strip():
+                                    cand = Path(val.strip().strip('"'))
+                                    if cand.is_file() or (
+                                        cand.is_dir() and (cand / "terminal64.exe").is_file()
+                                    ):
+                                        return True
+                            except OSError:
+                                pass
+        except OSError:
+            pass
+
+        for hive, reg_path in (
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        ):
+            try:
+                with winreg.OpenKey(hive, reg_path) as key:
+                    sub_count = winreg.QueryInfoKey(key)[0]
+                    for idx in range(sub_count):
+                        sub_name = winreg.EnumKey(key, idx)
+                        try:
+                            with winreg.OpenKey(key, sub_name) as sub_key:
+                                try:
+                                    disp, _ = winreg.QueryValueEx(sub_key, "DisplayName")
+                                except OSError:
+                                    disp = ""
+                                if isinstance(disp, str) and (
+                                    "exness" in disp.lower() or "metatrader 5" in disp.lower()
+                                ):
+                                    for val_name in ("InstallLocation", "DisplayIcon"):
+                                        try:
+                                            val, _ = winreg.QueryValueEx(sub_key, val_name)
+                                            if isinstance(val, str) and val.strip():
+                                                raw = val.split(",")[0].strip().strip('"')
+                                                cand = Path(raw)
+                                                if cand.is_file() or (
+                                                    cand.is_dir()
+                                                    and (cand / "terminal64.exe").is_file()
+                                                ):
+                                                    return True
+                                        except OSError:
+                                            pass
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+    except Exception:
+        pass
+
     return False
 
 
@@ -252,10 +316,12 @@ class MT5BridgeService:
         logger: Optional[logging.Logger] = None,
         reconnect_interval_sec: float = 3.0,
         idempotency_ttl_sec: float = 15.0,
+        terminal_installed_detector: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.logger = logger or setup_logging()
         self._mt5 = mt5_module
         self._mt5_injected = mt5_module is not None
+        self._terminal_installed_detector = terminal_installed_detector
         self._numpy_loaded = self._mt5_injected
         self._mt5_import_error: Optional[str] = None
         if self._mt5 is None:
@@ -377,16 +443,15 @@ class MT5BridgeService:
     def check_connection(self) -> bool:
         return self.ensure_connected()
 
-    def _terminal_installed_flag(self, connected: bool) -> bool:
-        if connected:
-            return True
-        if self._mt5 is None:
-            return False
+    def _terminal_installed_flag(self) -> bool:
+        if self._terminal_installed_detector is not None:
+            return bool(self._terminal_installed_detector())
         if self._mt5_injected:
-            return not bool(getattr(self._mt5, "fail_init", False))
+            return bool(getattr(self._mt5, "terminal_installed", True))
         return _is_mt5_terminal_installed()
 
     def get_status(self, nonblocking: bool = False) -> Dict[str, Any]:
+        installed = self._terminal_installed_flag()
         if nonblocking:
             acquired = self._lock.acquire(blocking=False)
             if not acquired:
@@ -394,7 +459,7 @@ class MT5BridgeService:
                     "bridge_running": True,
                     "numpy_loaded": self._numpy_loaded,
                     "mt5_package_loaded": self._mt5 is not None,
-                    "mt5_installed": self._terminal_installed_flag(self._connected),
+                    "mt5_installed": installed,
                     "mt5_connected": self._connected,
                     "trade_allowed": False,
                     "account_mode": "UNKNOWN",
@@ -410,7 +475,7 @@ class MT5BridgeService:
                     "bridge_running": True,
                     "numpy_loaded": self._numpy_loaded,
                     "mt5_package_loaded": self._mt5 is not None,
-                    "mt5_installed": self._terminal_installed_flag(self._connected),
+                    "mt5_installed": installed,
                     "mt5_connected": self._connected,
                     "trade_allowed": bool(_attr(term, "trade_allowed", False)) and bool(
                         _attr(acct, "trade_allowed", False)
@@ -432,7 +497,7 @@ class MT5BridgeService:
                 "bridge_running": True,
                 "numpy_loaded": self._numpy_loaded,
                 "mt5_package_loaded": self._mt5 is not None,
-                "mt5_installed": self._terminal_installed_flag(connected),
+                "mt5_installed": self._terminal_installed_flag(),
                 "mt5_connected": connected,
                 "trade_allowed": bool(_attr(term, "trade_allowed", False)) and bool(
                     _attr(acct, "trade_allowed", False)

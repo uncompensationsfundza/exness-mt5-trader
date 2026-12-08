@@ -33,6 +33,7 @@ class MockMT5:
     TIMEFRAME_H4 = 16388
 
     def __init__(self) -> None:
+        self.terminal_installed = True
         self.initialized = False
         self.connected = True
         self.trade_allowed = True
@@ -586,27 +587,93 @@ class TestMT5Bridge(unittest.TestCase):
             srv.server_close()
             slow_service.stop()
 
-    def test_13_mt5_installed_flag_reflects_terminal_presence(self) -> None:
-        # When MT5 terminal is absent / unavailable, mt5_installed must be False
+    def test_13_mt5_installed_flag_independent_of_connection(self) -> None:
+        # 1. terminal64.exe does not exist -> mt5_installed=False, mt5_connected=False
+        self.mock_mt5.terminal_installed = False
         self.mock_mt5.connected = False
         self.mock_mt5.fail_init = True
         self.service.ensure_connected()
-        code_absent, st_absent = self._req("/api/mt5/status")
-        self.assertEqual(code_absent, 200)
-        self.assertTrue(st_absent["bridge_running"])
-        self.assertTrue(st_absent["numpy_loaded"])
-        self.assertTrue(st_absent["mt5_package_loaded"])
-        self.assertFalse(st_absent["mt5_installed"])
-        self.assertFalse(st_absent["mt5_connected"])
+        code1, st1 = self._req("/api/mt5/status")
+        self.assertEqual(code1, 200)
+        self.assertTrue(st1["bridge_running"])
+        self.assertTrue(st1["numpy_loaded"])
+        self.assertTrue(st1["mt5_package_loaded"])
+        self.assertFalse(st1["mt5_installed"])
+        self.assertFalse(st1["mt5_connected"])
 
-        # When MT5 terminal is installed and connected, mt5_installed must be True
-        self.mock_mt5.connected = True
+        # 4. MT5 running & logged into DEMO -> mt5_installed=True, mt5_connected=True
+        self.mock_mt5.terminal_installed = True
         self.mock_mt5.fail_init = False
+        self.mock_mt5.connected = True
+        self.mock_mt5.account.trade_mode = br.ACCOUNT_TRADE_MODE_DEMO
         self.service.ensure_connected()
-        code_conn, st_conn = self._req("/api/mt5/status")
-        self.assertEqual(code_conn, 200)
-        self.assertTrue(st_conn["mt5_installed"])
-        self.assertTrue(st_conn["mt5_connected"])
+        code4, st4 = self._req("/api/mt5/status")
+        self.assertEqual(code4, 200)
+        self.assertTrue(st4["mt5_installed"])
+        self.assertTrue(st4["mt5_connected"])
+        self.assertEqual(st4["account_mode"], "DEMO")
+
+        # 5. MT5 running & logged into REAL -> mt5_installed=True, mt5_connected=True
+        self.mock_mt5.account.trade_mode = br.ACCOUNT_TRADE_MODE_REAL
+        self.service.ensure_connected()
+        code5, st5 = self._req("/api/mt5/status")
+        self.assertEqual(code5, 200)
+        self.assertTrue(st5["mt5_installed"])
+        self.assertTrue(st5["mt5_connected"])
+        self.assertEqual(st5["account_mode"], "REAL")
+
+    def test_14_installed_but_not_connected_and_terminal_path_detection(self) -> None:
+        import os
+        import tempfile
+
+        # 2. terminal64.exe exists but MT5 is closed -> mt5_installed=True, mt5_connected=False
+        self.mock_mt5.terminal_installed = True
+        self.mock_mt5.fail_init = True
+        self.mock_mt5.connected = False
+        self.service.ensure_connected()
+        code2, st2 = self._req("/api/mt5/status")
+        self.assertEqual(code2, 200)
+        self.assertTrue(st2["mt5_installed"])
+        self.assertFalse(st2["mt5_connected"])
+
+        # 3. MT5 running but not logged in -> mt5_installed=True, mt5_connected=False
+        orig_acct = self.mock_mt5.account
+        try:
+            self.mock_mt5.fail_init = False
+            self.mock_mt5.connected = True
+            self.mock_mt5.account = None
+            self.service.ensure_connected()
+            code3, st3 = self._req("/api/mt5/status")
+            self.assertEqual(code3, 200)
+            self.assertTrue(st3["mt5_installed"])
+            self.assertFalse(st3["mt5_connected"])
+        finally:
+            self.mock_mt5.account = orig_acct
+
+        # Direct filesystem detection via MT5_TERMINAL_PATH (independent of connection)
+        old_env = os.environ.get("MT5_TERMINAL_PATH")
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                exe_path = Path(tmpdir) / "terminal64.exe"
+                os.environ["MT5_TERMINAL_PATH"] = str(exe_path)
+                self.assertFalse(br._is_mt5_terminal_installed())
+
+                exe_path.write_bytes(b"MZ")
+                self.assertTrue(br._is_mt5_terminal_installed())
+
+                svc_closed = br.MT5BridgeService(
+                    mt5_module=self.mock_mt5,
+                    terminal_installed_detector=br._is_mt5_terminal_installed,
+                )
+                self.mock_mt5.fail_init = True
+                st_direct = svc_closed.get_status(nonblocking=False)
+                self.assertTrue(st_direct["mt5_installed"])
+                self.assertFalse(st_direct["mt5_connected"])
+        finally:
+            if old_env is None:
+                os.environ.pop("MT5_TERMINAL_PATH", None)
+            else:
+                os.environ["MT5_TERMINAL_PATH"] = old_env
 
 
 if __name__ == "__main__":
