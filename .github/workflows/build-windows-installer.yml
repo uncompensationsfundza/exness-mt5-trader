@@ -48,7 +48,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install -r bridge/requirements.txt
+          python -m pip install --no-cache-dir -r bridge/requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import sys, numpy, numpy._core.multiarray, MetaTrader5, PyInstaller; print('Python:', sys.version); print('numpy:', numpy.__version__); print('MetaTrader5:', MetaTrader5.__version__); print('PyInstaller:', PyInstaller.__version__)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run TypeScript Lint & Automated Bridge Tests
@@ -82,14 +84,89 @@ jobs:
           $nodeExe = (Get-Command node).Source
           Copy-Item -Path $nodeExe -Destination "runtime\node.exe" -Force
 
-      - name: Package Python MT5 Bridge with PyInstaller
+      - name: Clean & Package Python MT5 Bridge with PyInstaller
         working-directory: bridge
         shell: pwsh
         run: |
+          Remove-Item -Recurse -Force build, dist -ErrorAction SilentlyContinue
           pyinstaller --noconfirm --clean mt5_bridge.spec
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "dist\ExnessMT5Bridge.exe")) {
             throw "ExnessMT5Bridge.exe was not generated"
+          }
+
+      - name: Verify Packaged ExnessMT5Bridge.exe on Windows
+        shell: pwsh
+        run: |
+          $exePath = (Resolve-Path "bridge\dist\ExnessMT5Bridge.exe").Path
+          $dataDir = Join-Path $env:LOCALAPPDATA "ExnessMT5Trader"
+          $tokenFile = Join-Path $dataDir "bridge.token"
+          $logFile = Join-Path (Join-Path $dataDir "logs") "mt5_bridge.log"
+          Remove-Item -Recurse -Force $dataDir -ErrorAction SilentlyContinue
+
+          # Verify PyInstaller archive contains numpy._core, DLLs, metadata, and MetaTrader5
+          $archiveList = pyi-archive_viewer -r -b $exePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archiveText = ($archiveList | Out-String)
+          if (
+            $archiveText -notmatch "numpy\._core\.multiarray" -or
+            $archiveText -notmatch "_multiarray_umath" -or
+            $archiveText -notmatch "numpy\.libs" -or
+            $archiveText -notmatch "numpy-2\.2\.6\.dist-info" -or
+            $archiveText -notmatch "MetaTrader5"
+          ) {
+            throw "PyInstaller executable archive is missing required numpy/MetaTrader5 binaries, modules, or metadata"
+          }
+
+          $proc = Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath) -PassThru
+          try {
+            $health = $null
+            $status = $null
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($proc.HasExited) {
+                throw "ExnessMT5Bridge.exe exited unexpectedly with code $($proc.ExitCode)"
+              }
+              try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:18765/health" -TimeoutSec 2
+                if ($health.ok -eq $true -and (Test-Path $tokenFile)) {
+                  $tok = (Get-Content -Raw $tokenFile).Trim()
+                  if ($tok) {
+                    $status = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/mt5/status" -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 2
+                    if ($status.bridge_running -eq $true) { break }
+                  }
+                }
+              } catch {}
+              Start-Sleep -Milliseconds 500
+            }
+
+            if (-not $health -or -not $health.ok) {
+              throw "Packaged ExnessMT5Bridge.exe /health check failed on 127.0.0.1:18765"
+            }
+            if (-not $status -or -not $status.bridge_running) {
+              throw "Packaged ExnessMT5Bridge.exe /api/mt5/status check failed on 127.0.0.1:18765"
+            }
+            if (-not $status.mt5_installed) {
+              throw "Packaged ExnessMT5Bridge.exe failed to import MetaTrader5/NumPy: $($status.last_error)"
+            }
+            if ($status.last_error -and ($status.last_error -match "numpy|multiarray|ImportError|ModuleNotFoundError")) {
+              throw "Unexpected import error inside packaged ExnessMT5Bridge.exe: $($status.last_error)"
+            }
+            if ($proc.HasExited) {
+              throw "ExnessMT5Bridge.exe crashed when MT5 terminal was unavailable"
+            }
+
+            Write-Host "Packaged ExnessMT5Bridge.exe verified:"
+            Write-Host "  /health => $($health | ConvertTo-Json -Compress)"
+            Write-Host "  /api/mt5/status => $($status | ConvertTo-Json -Compress)"
+          } finally {
+            if (-not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path $logFile) {
+              Write-Host "--- mt5_bridge.log ---"
+              Get-Content $logFile
+            }
+            Remove-Item -Recurse -Force $dataDir -ErrorAction SilentlyContinue
           }
 
       - name: Install Inno Setup 6

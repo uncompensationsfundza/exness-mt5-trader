@@ -228,12 +228,15 @@ class MT5BridgeService:
         self._mt5_import_error: Optional[str] = None
         if self._mt5 is None:
             try:
+                import numpy as _np  # noqa: F401
+                import numpy._core.multiarray  # noqa: F401
                 import MetaTrader5 as mt5_pkg  # type: ignore
 
                 self._mt5 = mt5_pkg
             except Exception as exc:
                 self._mt5_import_error = str(exc)
                 self._mt5 = None
+                self.logger.exception("Failed to import NumPy/MetaTrader5 runtime: %s", exc)
 
         self._lock = threading.RLock()
         self._connected = False

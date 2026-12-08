@@ -498,6 +498,21 @@ class TestMT5Bridge(unittest.TestCase):
         self.assertTrue((ROOT_DIR / "scripts" / "stop-trader.bat").exists())
         self.assertTrue((ROOT_DIR / "bridge" / "mt5_bridge.spec").exists())
 
+        reqs = (ROOT_DIR / "bridge" / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("MetaTrader5==", reqs)
+        self.assertIn("numpy==", reqs)
+        self.assertIn("pyinstaller==", reqs)
+
+        spec = (ROOT_DIR / "bridge" / "mt5_bridge.spec").read_text(encoding="utf-8")
+        self.assertIn('collect_all("numpy")', spec)
+        self.assertIn('collect_dynamic_libs("numpy")', spec)
+        self.assertIn('copy_metadata("numpy")', spec)
+        self.assertIn("numpy._core.multiarray", spec)
+        self.assertIn("upx=False", spec)
+
+        self.assertIn("Verify Packaged ExnessMT5Bridge.exe on Windows", wf)
+        self.assertIn("Remove-Item -Recurse -Force build, dist", wf)
+
     def test_11_port_consistency_token_creation_and_authenticated_status(self) -> None:
         import re
         import tempfile
