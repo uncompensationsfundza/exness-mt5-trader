@@ -53,6 +53,22 @@ import {
   StrategyEvaluationResult,
   validatePivotEngulfingConfig,
 } from './services/pivotEngulfingStrategy';
+import {
+  calculateOrderStopsFromPips,
+  captureKillSwitchBaselineIfMissing,
+  DEFAULT_EQUITY_KILL_SWITCH,
+  DEFAULT_FAST_PROFIT_PROTECTION,
+  evaluateEquityKillSwitch,
+  evaluatePositionFastProfitProtection,
+  PROFIT_TARGET_BANNER_TEXT,
+  resetEquityKillSwitchState,
+  SL_TP_MAX_PIPS,
+  SL_TP_MIN_PIPS,
+  triggerEquityKillSwitchState,
+  validateEquityKillSwitchConfig,
+  validateFastProfitProtectionConfig,
+  validateSlTpSettings,
+} from './services/riskProtection';
 import { calculateCompliantLotSize, evaluateMarketStrategy } from './services/strategyEngine';
 import {
   AccountInfo,
@@ -61,6 +77,8 @@ import {
   Candle,
   ClosedTrade,
   DataSourceMode,
+  EquityKillSwitchConfig,
+  FastProfitProtectionConfig,
   MarketSymbol,
   NavTab,
   OpenTrade,
@@ -85,7 +103,7 @@ function evaluateSelectedStrategy(
     return {
       ...evalRes,
       slPips: activeSettings.stopLossPips,
-      tpPips: activeSettings.takeProfitPips,
+      tpPips: activeSettings.enableTakeProfit ? activeSettings.takeProfitPips : 0,
       lots: calculateCompliantLotSize(
         accountBalance,
         activeSettings.riskPerTrade,
@@ -95,13 +113,17 @@ function evaluateSelectedStrategy(
       ),
     };
   }
-  return evaluatePivotEngulfingForMarket(
+  const pivotRes = evaluatePivotEngulfingForMarket(
     mkt,
     activePivotConfig,
     trendCandlesMap[mkt.symbol],
     accountBalance,
     fallbackLots
   );
+  return {
+    ...pivotRes,
+    tpPips: activeSettings.enableTakeProfit ? pivotRes.tpPips : 0,
+  };
 }
 
 function formatTimestamp(d: Date): string {
@@ -160,6 +182,13 @@ export function App() {
     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
     tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
   }));
+  const [equityKillSwitch, setEquityKillSwitch] = useState<EquityKillSwitchConfig>(() => ({
+    ...DEFAULT_EQUITY_KILL_SWITCH,
+  }));
+  const [fastProfitProtection, setFastProfitProtection] = useState<FastProfitProtectionConfig>(() => ({
+    ...DEFAULT_FAST_PROFIT_PROTECTION,
+  }));
+  const [showKillSwitchResetModal, setShowKillSwitchResetModal] = useState(false);
   const [pivotTrendCandles, setPivotTrendCandles] = useState<Record<string, Candle[]>>({});
   const [manualLots, setManualLots] = useState<number>(0.10);
   const [isScanning, setIsScanning] = useState(false);
@@ -176,6 +205,8 @@ export function App() {
   const autoTickCounterRef = useRef<number>(0);
   const isPollingBridgeRef = useRef<boolean>(false);
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
+  const inFlightProtectionTicketsRef = useRef<Set<number>>(new Set());
+  const protectionCooldownRef = useRef<Map<string, number>>(new Map());
 
   const hasHydratedSettingsRef = useRef<boolean>(false);
   const lastSavedSnapshotRef = useRef<string>('');
@@ -185,6 +216,8 @@ export function App() {
   const selectedSymbolRef = useRef<string>(selectedSymbol);
   const settingsRef = useRef<TradingSettings>(settings);
   const pivotEngulfingRef = useRef<PivotEngulfingConfig>(pivotEngulfing);
+  const equityKillSwitchRef = useRef<EquityKillSwitchConfig>(equityKillSwitch);
+  const fastProfitProtectionRef = useRef<FastProfitProtectionConfig>(fastProfitProtection);
   const pivotTrendCandlesRef = useRef<Record<string, Candle[]>>(pivotTrendCandles);
   const marketsRef = useRef<MarketSymbol[]>(markets);
   const openTradesRef = useRef<OpenTrade[]>(openTrades);
@@ -193,6 +226,11 @@ export function App() {
   const scannerEnabledRef = useRef<boolean>(scannerEnabled);
   const manualLotsRef = useRef<number>(manualLots);
   const liveAccountRef = useRef<AccountInfo | null>(liveAccount);
+  const dataSourceModeRef = useRef<DataSourceMode>(dataSourceMode);
+  const accountModeRef = useRef<'DEMO' | 'REAL'>(accountMode);
+  const realConfirmedRef = useRef<boolean>(realConfirmed);
+  const bridgeConnectedRef = useRef<boolean>(Boolean(bridgeStatus?.mt5Connected));
+  const simBalanceRef = useRef<number>(simBalance);
   const lastLoadedTimeframeRef = useRef<Timeframe>(settings.timeframe);
   const scannerCandleIdxRef = useRef<number>(0);
   const lastCandleErrorKeyRef = useRef<string>('');
@@ -200,6 +238,8 @@ export function App() {
   selectedSymbolRef.current = selectedSymbol;
   settingsRef.current = settings;
   pivotEngulfingRef.current = pivotEngulfing;
+  equityKillSwitchRef.current = equityKillSwitch;
+  fastProfitProtectionRef.current = fastProfitProtection;
   pivotTrendCandlesRef.current = pivotTrendCandles;
   marketsRef.current = markets;
   openTradesRef.current = openTrades;
@@ -208,6 +248,11 @@ export function App() {
   scannerEnabledRef.current = scannerEnabled;
   manualLotsRef.current = manualLots;
   liveAccountRef.current = liveAccount;
+  dataSourceModeRef.current = dataSourceMode;
+  accountModeRef.current = accountMode;
+  realConfirmedRef.current = realConfirmed;
+  bridgeConnectedRef.current = Boolean(bridgeStatus?.mt5Connected);
+  simBalanceRef.current = simBalance;
 
   const appendLog = useCallback(
     (
@@ -241,6 +286,108 @@ export function App() {
   const activeMarket = useMemo(
     () => markets.find((m) => m.symbol === selectedSymbol) ?? markets[0],
     [markets, selectedSymbol]
+  );
+
+  // Prompt Fast Profit Protection evaluation on live MT5 positions (BUY & SELL, strategy-independent)
+  const runLiveFastProfitProtection = useCallback(
+    async (positions: OpenTrade[], liveMarkets: MarketSymbol[]) => {
+      if (dataSourceModeRef.current !== 'LIVE_MT5' || !bridgeConnectedRef.current) return;
+      if (emergencyStoppedRef.current) return;
+      if (accountModeRef.current === 'REAL' && !realConfirmedRef.current) return;
+
+      const cfg = fastProfitProtectionRef.current;
+      if (!cfg.enableQuickTakeProfit && !cfg.enableTrailingProfit && !cfg.enableBreakEven) {
+        return;
+      }
+      if (!validateFastProfitProtectionConfig(cfg).valid || positions.length === 0) {
+        return;
+      }
+
+      const now = Date.now();
+      for (const [k, expiresAt] of protectionCooldownRef.current.entries()) {
+        if (expiresAt <= now) protectionCooldownRef.current.delete(k);
+      }
+
+      for (const trade of positions) {
+        if (inFlightProtectionTicketsRef.current.has(trade.id)) continue;
+        const market =
+          liveMarkets.find((m) => m.symbol === trade.symbol) ||
+          liveMarkets.find((m) => m.symbol.toLowerCase() === trade.symbol.toLowerCase());
+        if (!market || market.bid <= 0 || market.ask <= 0) continue;
+
+        const decision = evaluatePositionFastProfitProtection({
+          trade,
+          market,
+          config: cfg,
+        });
+
+        if (decision.action === 'NOOP') continue;
+
+        if (decision.action === 'BLOCKED_STOPS_LEVEL') {
+          const logKey = `stops:${trade.id}:${trade.sl}:${trade.symbol}`;
+          if ((protectionCooldownRef.current.get(logKey) ?? 0) <= now) {
+            protectionCooldownRef.current.set(logKey, now + 15000);
+            appendLog(decision.reason, 'warning', 'stop');
+          }
+          continue;
+        }
+
+        if (decision.action === 'CLOSE_QUICK_TP') {
+          const cdKey = `close:${trade.id}`;
+          if ((protectionCooldownRef.current.get(cdKey) ?? 0) > now) continue;
+          inFlightProtectionTicketsRef.current.add(trade.id);
+          try {
+            const res = await bridgeClientRef.current.closePosition(trade.id, {
+              expectedMode: accountModeRef.current,
+              confirmReal: realConfirmedRef.current,
+              comment: 'ExnessMT5-QuickTP',
+            });
+            appendLog(
+              `Quick Take Profit Closed ${trade.type} #${trade.id} (${trade.symbol}) @ ${res.close_price} — ${decision.reason}`,
+              'success',
+              'check'
+            );
+            setOpenTrades((prev) => prev.filter((p) => p.id !== trade.id));
+          } catch (err) {
+            protectionCooldownRef.current.set(cdKey, Date.now() + 5000);
+            const msg = err instanceof Error ? err.message : 'Quick Take Profit close failed';
+            appendLog(`Quick Take Profit Rejected (#${trade.id} ${trade.symbol}): ${msg}`, 'error', 'stop');
+          } finally {
+            inFlightProtectionTicketsRef.current.delete(trade.id);
+          }
+          continue;
+        }
+
+        if (decision.action === 'MODIFY_SL') {
+          const cdKey = `sl:${trade.id}:${decision.nextSl}`;
+          if ((protectionCooldownRef.current.get(cdKey) ?? 0) > now) continue;
+          inFlightProtectionTicketsRef.current.add(trade.id);
+          try {
+            await bridgeClientRef.current.modifyPosition(
+              trade.id,
+              decision.nextSl,
+              decision.keepTp,
+              {
+                expectedMode: accountModeRef.current,
+                confirmReal: realConfirmedRef.current,
+                neverWorsen: true,
+              }
+            );
+            setOpenTrades((prev) =>
+              prev.map((p) => (p.id === trade.id ? { ...p, sl: decision.nextSl } : p))
+            );
+            appendLog(decision.reason, 'info', 'check');
+          } catch (err) {
+            protectionCooldownRef.current.set(cdKey, Date.now() + 6000);
+            const msg = err instanceof Error ? err.message : 'Stop Loss modify rejected';
+            appendLog(`Profit Protection Modify Rejected (#${trade.id} ${trade.symbol}): ${msg}`, 'warning', 'stop');
+          } finally {
+            inFlightProtectionTicketsRef.current.delete(trade.id);
+          }
+        }
+      }
+    },
+    [appendLog]
   );
 
   // Sync full live snapshot from local MT5 Bridge
@@ -437,6 +584,8 @@ export function App() {
             };
           });
         });
+
+        await runLiveFastProfitProtection(positions, symResp.symbols);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Lost connection to local MT5 bridge';
         setBridgeError(msg);
@@ -448,7 +597,7 @@ export function App() {
         isPollingBridgeRef.current = false;
       }
     },
-    [appendLog]
+    [appendLog, runLiveFastProfitProtection]
   );
 
   // Hydrate persisted settings before probing local MT5 bridge on startup
@@ -477,10 +626,18 @@ export function App() {
                 ...DEFAULT_PIVOT_ENGULFING_CONFIG,
                 tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
               };
+          const restoredKillSwitch = restored.equityKillSwitch
+            ? validateEquityKillSwitchConfig(restored.equityKillSwitch).normalized
+            : { ...DEFAULT_EQUITY_KILL_SWITCH };
+          const restoredFastProfit = restored.fastProfitProtection
+            ? validateFastProfitProtectionConfig(restored.fastProfitProtection).normalized
+            : { ...DEFAULT_FAST_PROFIT_PROTECTION };
 
           selectedSymbolRef.current = restored.selectedSymbol;
           settingsRef.current = restored.settings;
           pivotEngulfingRef.current = restoredPivot;
+          equityKillSwitchRef.current = restoredKillSwitch;
+          fastProfitProtectionRef.current = restoredFastProfit;
           hydratedOverrides = {
             selectedSymbol: restored.selectedSymbol,
             settings: restored.settings,
@@ -496,13 +653,22 @@ export function App() {
             disabledSymbols: restored.disabledSymbols,
             preferredAccountMode: restored.preferredAccountMode,
             pivotEngulfing: restoredPivot,
+            equityKillSwitch: restoredKillSwitch,
+            fastProfitProtection: restoredFastProfit,
           });
           lastSavedSnapshotRef.current = restoredSnapshotKey;
-          latestPayloadRef.current = { ...restored, pivotEngulfing: restoredPivot };
+          latestPayloadRef.current = {
+            ...restored,
+            pivotEngulfing: restoredPivot,
+            equityKillSwitch: restoredKillSwitch,
+            fastProfitProtection: restoredFastProfit,
+          };
           pendingUnsavedRef.current = false;
 
           setSettings(restored.settings);
           setPivotEngulfing(restoredPivot);
+          setEquityKillSwitch(restoredKillSwitch);
+          setFastProfitProtection(restoredFastProfit);
           setManualLots(restored.manualLots);
           setSelectedSymbol(restored.selectedSymbol);
           setScannerEnabled(restored.scannerEnabled);
@@ -527,6 +693,14 @@ export function App() {
           setLastSavedAt(restored.updatedAt || null);
           setHasUnsavedChanges(false);
 
+          if (restoredKillSwitch.triggered) {
+            appendLog(
+              `${PROFIT_TARGET_BANNER_TEXT} (Latched from previous session — manual confirmation required to reset)`,
+              'error',
+              'stop'
+            );
+          }
+
           if (loaded.restoredFromBackup) {
             appendLog('Recovered saved settings from backup profile', 'warning', 'info');
           } else {
@@ -549,6 +723,8 @@ export function App() {
             disabledSymbols: [],
             preferredAccountMode: 'DEMO',
             pivotEngulfing: DEFAULT_PIVOT_ENGULFING_CONFIG,
+            equityKillSwitch: DEFAULT_EQUITY_KILL_SWITCH,
+            fastProfitProtection: DEFAULT_FAST_PROFIT_PROTECTION,
           });
         }
       } catch {
@@ -646,8 +822,43 @@ export function App() {
       source: 'MANUAL' | 'AUTO',
       overrides?: { slPips?: number; tpPips?: number }
     ) => {
-      if (emergencyStopped && source === 'AUTO') {
-        return;
+      if (source === 'AUTO') {
+        if (emergencyStoppedRef.current) {
+          return;
+        }
+        const liveEq =
+          dataSourceModeRef.current === 'LIVE_MT5'
+            ? bridgeConnectedRef.current && liveAccountRef.current
+              ? liveAccountRef.current.equity
+              : null
+            : Number(
+                (
+                  simBalanceRef.current +
+                  openTradesRef.current.reduce((sum, t) => sum + t.profit, 0)
+                ).toFixed(2)
+              );
+        const killCheck = evaluateEquityKillSwitch(equityKillSwitchRef.current, {
+          dataSourceMode: dataSourceModeRef.current,
+          mt5Connected: bridgeConnectedRef.current,
+          equity: liveEq,
+        });
+        if (!killCheck.canExecuteAutoTrade) {
+          if (killCheck.reachedNow && !equityKillSwitchRef.current.triggered && liveEq !== null) {
+            const nextKill = triggerEquityKillSwitchState(equityKillSwitchRef.current, liveEq);
+            equityKillSwitchRef.current = nextKill;
+            setEquityKillSwitch(nextKill);
+            setAutoTrade(false);
+            appendLog(nextKill.triggeredReason || PROFIT_TARGET_BANNER_TEXT, 'error', 'stop');
+          } else if (autoTradeRef.current) {
+            setAutoTrade(false);
+            appendLog(
+              `Auto order blocked: ${killCheck.statusMessage || PROFIT_TARGET_BANNER_TEXT}`,
+              'warning',
+              'stop'
+            );
+          }
+          return;
+        }
       }
 
       if (openTrades.length >= settings.maxOpenTrades) {
@@ -682,8 +893,27 @@ export function App() {
         return;
       }
 
+      const usingDefaultSlTp = !overrides;
       const effectiveSlPips = overrides?.slPips ?? settings.stopLossPips;
-      const effectiveTpPips = overrides?.tpPips ?? settings.takeProfitPips;
+      const effectiveTpPips = !settings.enableTakeProfit
+        ? 0
+        : overrides?.tpPips ?? settings.takeProfitPips;
+
+      if (usingDefaultSlTp) {
+        const slTpCheck = validateSlTpSettings(
+          settings.enableTakeProfit,
+          settings.takeProfitPips,
+          settings.stopLossPips
+        );
+        if (!slTpCheck.valid) {
+          const firstErr =
+            slTpCheck.errors.stopLossPips ||
+            slTpCheck.errors.takeProfitPips ||
+            'Invalid Stop Loss / Take Profit settings';
+          appendLog(`Order Rejected (${symbolName} ${side}): ${firstErr}`, 'error', 'stop');
+          return;
+        }
+      }
 
       if (dataSourceMode === 'LIVE_MT5') {
         if (!bridgeStatus?.mt5Connected) {
@@ -721,16 +951,47 @@ export function App() {
         return;
       }
 
-      // Preview Simulation Mode execution
-      const entryPrice = side === 'BUY' ? market.ask : market.bid;
-      const slDist = effectiveSlPips * market.pipSize;
-      const tpDist = effectiveTpPips * market.pipSize;
-      const sl = Number(
-        (side === 'BUY' ? entryPrice - slDist : entryPrice + slDist).toFixed(market.decimals)
-      );
-      const tp = Number(
-        (side === 'BUY' ? entryPrice + tpDist : entryPrice - tpDist).toFixed(market.decimals)
-      );
+      // Preview Simulation Mode execution using verified pip conversion (no silent SL/TP modification)
+      const simPoint =
+        market.category === 'Forex' ? market.pipSize / 10 : Math.pow(10, -market.decimals);
+      const stopCalc = calculateOrderStopsFromPips({
+        side,
+        bid: market.bid,
+        ask: market.ask,
+        stopLossPips: effectiveSlPips,
+        takeProfitPips: effectiveTpPips,
+        enableTakeProfit: effectiveTpPips > 0,
+        symbolSpec: {
+          symbol: market.symbol,
+          decimals: market.decimals,
+          point: simPoint,
+          pipSize: market.pipSize,
+        },
+      });
+      const entryPrice = stopCalc.ok
+        ? stopCalc.entryPrice
+        : side === 'BUY'
+        ? market.ask
+        : market.bid;
+      const sl = stopCalc.ok
+        ? stopCalc.sl
+        : Number(
+            (side === 'BUY'
+              ? entryPrice - effectiveSlPips * market.pipSize
+              : entryPrice + effectiveSlPips * market.pipSize
+            ).toFixed(market.decimals)
+          );
+      const tp =
+        effectiveTpPips <= 0
+          ? 0
+          : stopCalc.ok
+          ? stopCalc.tp
+          : Number(
+              (side === 'BUY'
+                ? entryPrice + effectiveTpPips * market.pipSize
+                : entryPrice - effectiveTpPips * market.pipSize
+              ).toFixed(market.decimals)
+            );
 
       const newTrade: OpenTrade = {
         id: nextSimTradeIdRef.current++,
@@ -749,15 +1010,17 @@ export function App() {
       appendLog(
         `[SIM] ${source === 'MANUAL' ? 'Manual ' : ''}${side} Executed: ${
           market.symbol
-        } (${lots.toFixed(2)} lots) @ ${entryPrice.toFixed(market.decimals)}`,
+        } (${lots.toFixed(2)} lots) @ ${entryPrice.toFixed(market.decimals)}${
+          tp === 0 ? ' (No TP)' : ''
+        }`,
         'success',
         'check'
       );
     },
     [
-      emergencyStopped,
       openTrades.length,
       settings.maxOpenTrades,
+      settings.enableTakeProfit,
       settings.stopLossPips,
       settings.takeProfitPips,
       markets,
@@ -854,7 +1117,63 @@ export function App() {
     );
   }, [openTrades, dataSourceMode, markets, handleCloseTrade, appendLog]);
 
+  const totalFloatingPnL = useMemo(
+    () => openTrades.reduce((sum, t) => sum + t.profit, 0),
+    [openTrades]
+  );
+
+  const monitoredEquity = useMemo<number | null>(() => {
+    if (dataSourceMode === 'LIVE_MT5') {
+      if (!bridgeStatus?.mt5Connected || !liveAccount || !Number.isFinite(liveAccount.equity)) {
+        return null;
+      }
+      return Number(liveAccount.equity.toFixed(2));
+    }
+    return Number((simBalance + totalFloatingPnL).toFixed(2));
+  }, [dataSourceMode, bridgeStatus?.mt5Connected, liveAccount, simBalance, totalFloatingPnL]);
+
+  const slTpValidation = useMemo(
+    () =>
+      validateSlTpSettings(
+        settings.enableTakeProfit,
+        settings.takeProfitPips,
+        settings.stopLossPips
+      ),
+    [settings.enableTakeProfit, settings.takeProfitPips, settings.stopLossPips]
+  );
+
+  const killSwitchValidation = useMemo(
+    () => validateEquityKillSwitchConfig(equityKillSwitch),
+    [equityKillSwitch]
+  );
+
+  const killSwitchEvaluation = useMemo(
+    () =>
+      evaluateEquityKillSwitch(equityKillSwitch, {
+        dataSourceMode,
+        mt5Connected: Boolean(bridgeStatus?.mt5Connected),
+        equity: monitoredEquity,
+      }),
+    [equityKillSwitch, dataSourceMode, bridgeStatus?.mt5Connected, monitoredEquity]
+  );
+
   const handleAutoTradeOn = () => {
+    if (killSwitchEvaluation.triggered || killSwitchEvaluation.reachedNow) {
+      appendLog(
+        `Cannot start Auto Trade: ${PROFIT_TARGET_BANNER_TEXT} (manual confirmation reset required)`,
+        'error',
+        'stop'
+      );
+      return;
+    }
+    if (killSwitchEvaluation.failSafeBlocked) {
+      appendLog(
+        `Cannot start Auto Trade: ${killSwitchEvaluation.statusMessage || 'Equity protection check failed'}`,
+        'warning',
+        'stop'
+      );
+      return;
+    }
     if (dataSourceMode === 'LIVE_MT5' && !bridgeStatus?.mt5Connected) {
       appendLog('Cannot start Auto Trade: MT5 Bridge disconnected', 'error', 'stop');
       return;
@@ -934,9 +1253,49 @@ export function App() {
     setPivotEngulfing((prev) => ({ ...prev, [key]: value }));
   };
 
+  const updateKillSwitchSetting = <K extends keyof EquityKillSwitchConfig>(
+    key: K,
+    value: EquityKillSwitchConfig[K]
+  ) => {
+    setEquityKillSwitch((prev) => {
+      if (prev.triggered && (key === 'enabled' || key === 'targetType' || key === 'targetAmount')) {
+        return prev;
+      }
+      const next: EquityKillSwitchConfig = { ...prev, [key]: value };
+      if (key === 'enabled') {
+        if (value === true) {
+          next.baselineEquity =
+            monitoredEquity !== null && Number.isFinite(monitoredEquity)
+              ? Number(monitoredEquity.toFixed(2))
+              : null;
+        } else if (!prev.triggered) {
+          next.baselineEquity = null;
+        }
+      } else if (key === 'targetType' && value === 'PROFIT_TARGET') {
+        next.baselineEquity =
+          next.enabled && monitoredEquity !== null && Number.isFinite(monitoredEquity)
+            ? Number(monitoredEquity.toFixed(2))
+            : null;
+      }
+      return next;
+    });
+  };
+
+  const updateFastProfitSetting = <K extends keyof FastProfitProtectionConfig>(
+    key: K,
+    value: FastProfitProtectionConfig[K]
+  ) => {
+    setFastProfitProtection((prev) => ({ ...prev, [key]: value }));
+  };
+
   const pivotValidation = useMemo(
     () => validatePivotEngulfingConfig(pivotEngulfing),
     [pivotEngulfing]
+  );
+
+  const fastProfitValidation = useMemo(
+    () => validateFastProfitProtectionConfig(fastProfitProtection),
+    [fastProfitProtection]
   );
 
   // Immediately re-evaluate scanner scores & biases on settings change (never places any trade)
@@ -985,8 +1344,20 @@ export function App() {
       disabledSymbols,
       preferredAccountMode: accountMode,
       pivotEngulfing,
+      equityKillSwitch,
+      fastProfitProtection,
     }),
-    [settings, manualLots, selectedSymbol, scannerEnabled, disabledSymbols, accountMode, pivotEngulfing]
+    [
+      settings,
+      manualLots,
+      selectedSymbol,
+      scannerEnabled,
+      disabledSymbols,
+      accountMode,
+      pivotEngulfing,
+      equityKillSwitch,
+      fastProfitProtection,
+    ]
   );
 
   const currentSnapshotKey = useMemo(
@@ -999,6 +1370,51 @@ export function App() {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
+      }
+
+      const slTpCheck = validateSlTpSettings(
+        payload.settings.enableTakeProfit,
+        payload.settings.takeProfitPips,
+        payload.settings.stopLossPips
+      );
+      if (!slTpCheck.valid) {
+        const firstErr =
+          slTpCheck.errors.stopLossPips ||
+          slTpCheck.errors.takeProfitPips ||
+          'Fix invalid Take Profit / Stop Loss pips (1-100) before saving';
+        setSaveSettingsError(firstErr);
+        if (source === 'manual') {
+          appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
+        }
+        return;
+      }
+
+      if (payload.equityKillSwitch) {
+        const killCheck = validateEquityKillSwitchConfig(payload.equityKillSwitch);
+        if (!killCheck.valid) {
+          const firstErr =
+            Object.values(killCheck.errors)[0] ||
+            'Fix invalid Equity Kill-Switch target before saving';
+          setSaveSettingsError(firstErr);
+          if (source === 'manual') {
+            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
+          }
+          return;
+        }
+      }
+
+      if (payload.fastProfitProtection) {
+        const fastCheck = validateFastProfitProtectionConfig(payload.fastProfitProtection);
+        if (!fastCheck.valid) {
+          const firstErr =
+            Object.values(fastCheck.errors)[0] ||
+            'Fix invalid Fast Profit Protection pips (1-100) before saving';
+          setSaveSettingsError(firstErr);
+          if (source === 'manual') {
+            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
+          }
+          return;
+        }
       }
 
       if (payload.pivotEngulfing) {
@@ -1049,6 +1465,91 @@ export function App() {
     void performSaveSettings(currentSettingsPayload, 'manual');
   }, [performSaveSettings, currentSettingsPayload]);
 
+  const handleConfirmResetKillSwitch = useCallback(() => {
+    const nextKill = resetEquityKillSwitchState(equityKillSwitchRef.current, monitoredEquity);
+    equityKillSwitchRef.current = nextKill;
+    setEquityKillSwitch(nextKill);
+    setAutoTrade(false);
+    setShowKillSwitchResetModal(false);
+    appendLog(
+      'Equity Kill-Switch manually reset by user (Auto-Trade remains OFF; existing positions preserved)',
+      'info',
+      'check'
+    );
+    const nextPayload: PersistedSettingsPayload = {
+      ...currentSettingsPayload,
+      equityKillSwitch: nextKill,
+    };
+    void performSaveSettings(nextPayload, 'auto');
+  }, [monitoredEquity, currentSettingsPayload, performSaveSettings, appendLog]);
+
+  // Monitor actual account equity, capture missing activation baseline, & disarm Auto-Trade on target hit
+  useEffect(() => {
+    if (!hasHydratedSettingsRef.current) return;
+
+    if (
+      equityKillSwitch.enabled &&
+      !equityKillSwitch.triggered &&
+      equityKillSwitch.baselineEquity === null &&
+      monitoredEquity !== null &&
+      Number.isFinite(monitoredEquity)
+    ) {
+      const nextWithBaseline = captureKillSwitchBaselineIfMissing(equityKillSwitch, monitoredEquity);
+      if (nextWithBaseline.baselineEquity !== null) {
+        equityKillSwitchRef.current = nextWithBaseline;
+        setEquityKillSwitch(nextWithBaseline);
+        appendLog(
+          `Kill-Switch activation baseline recorded (${nextWithBaseline.baselineEquity.toFixed(2)})`,
+          'info',
+          'check'
+        );
+        void performSaveSettings(
+          {
+            ...currentSettingsPayload,
+            equityKillSwitch: nextWithBaseline,
+          },
+          'auto'
+        );
+        return;
+      }
+    }
+
+    if (killSwitchEvaluation.failSafeBlocked && autoTrade) {
+      setAutoTrade(false);
+      appendLog(
+        killSwitchEvaluation.statusMessage ||
+          'Auto-Trade paused: MT5 account equity unavailable for Kill-Switch protection',
+        'warning',
+        'stop'
+      );
+      return;
+    }
+    if (killSwitchEvaluation.reachedNow && !equityKillSwitch.triggered && monitoredEquity !== null) {
+      const nextKill = triggerEquityKillSwitchState(equityKillSwitch, monitoredEquity);
+      equityKillSwitchRef.current = nextKill;
+      setEquityKillSwitch(nextKill);
+      setAutoTrade(false);
+      appendLog(nextKill.triggeredReason || PROFIT_TARGET_BANNER_TEXT, 'error', 'stop');
+      void performSaveSettings(
+        {
+          ...currentSettingsPayload,
+          equityKillSwitch: nextKill,
+        },
+        'auto'
+      );
+    }
+  }, [
+    killSwitchEvaluation.reachedNow,
+    killSwitchEvaluation.failSafeBlocked,
+    killSwitchEvaluation.statusMessage,
+    equityKillSwitch,
+    monitoredEquity,
+    autoTrade,
+    currentSettingsPayload,
+    performSaveSettings,
+    appendLog,
+  ]);
+
   // Track changes cleanly & trigger debounced automatic settings memory without executing any trades
   useEffect(() => {
     latestPayloadRef.current = currentSettingsPayload;
@@ -1068,7 +1569,12 @@ export function App() {
       return;
     }
 
-    if (!pivotValidation.valid) {
+    if (
+      !pivotValidation.valid ||
+      !slTpValidation.valid ||
+      !killSwitchValidation.valid ||
+      !fastProfitValidation.valid
+    ) {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
@@ -1090,7 +1596,29 @@ export function App() {
         autoSaveTimerRef.current = null;
       }
     };
-  }, [currentSettingsPayload, currentSnapshotKey, pivotValidation.valid, performSaveSettings]);
+  }, [
+    currentSettingsPayload,
+    currentSnapshotKey,
+    pivotValidation.valid,
+    slTpValidation.valid,
+    killSwitchValidation.valid,
+    fastProfitValidation.valid,
+    performSaveSettings,
+  ]);
+
+  // Immediately evaluate Fast Profit Protection on existing live MT5 open positions when settings change
+  useEffect(() => {
+    if (dataSourceMode !== 'LIVE_MT5' || !bridgeStatus?.mt5Connected) return;
+    if (!fastProfitValidation.valid) return;
+    if (openTradesRef.current.length === 0) return;
+    void runLiveFastProfitProtection(openTradesRef.current, marketsRef.current);
+  }, [
+    fastProfitProtection,
+    fastProfitValidation.valid,
+    dataSourceMode,
+    bridgeStatus?.mt5Connected,
+    runLiveFastProfitProtection,
+  ]);
 
   // Flush any pending unsaved changes cleanly if window/browser is closed before debounce completes
   useEffect(() => {
@@ -1099,6 +1627,17 @@ export function App() {
         hasHydratedSettingsRef.current &&
         pendingUnsavedRef.current &&
         latestPayloadRef.current &&
+        validateSlTpSettings(
+          latestPayloadRef.current.settings.enableTakeProfit,
+          latestPayloadRef.current.settings.takeProfitPips,
+          latestPayloadRef.current.settings.stopLossPips
+        ).valid &&
+        validateEquityKillSwitchConfig(
+          latestPayloadRef.current.equityKillSwitch ?? DEFAULT_EQUITY_KILL_SWITCH
+        ).valid &&
+        validateFastProfitProtectionConfig(
+          latestPayloadRef.current.fastProfitProtection ?? DEFAULT_FAST_PROFIT_PROTECTION
+        ).valid &&
         validatePivotEngulfingConfig(
           latestPayloadRef.current.pivotEngulfing ?? DEFAULT_PIVOT_ENGULFING_CONFIG
         ).valid
@@ -1231,35 +1770,44 @@ export function App() {
         !emergencyStoppedRef.current &&
         scannerEnabledRef.current
       ) {
-        autoTickCounterRef.current += 1;
-        const activeSettings = settingsRef.current;
-        const activePivot = pivotEngulfingRef.current;
-        const currentOpenTrades = openTradesRef.current;
-        if (
-          autoTickCounterRef.current % 3 === 0 &&
-          currentOpenTrades.length < activeSettings.maxOpenTrades
-        ) {
-          for (const m of marketsRef.current) {
-            const evalRes = evaluateSelectedStrategy(
-              m,
-              activeSettings,
-              activePivot,
-              pivotTrendCandlesRef.current,
-              liveAccountRef.current?.balance ?? simBalance,
-              manualLotsRef.current
-            );
-            const alreadyOpen = currentOpenTrades.some((t) => t.symbol === m.symbol);
-            if (evalRes.signal && !alreadyOpen) {
-              appendLog(
-                `Signal Detected: ${evalRes.signal} ${m.symbol} (${evalRes.reason})`,
-                'info',
-                'search'
+        const pollKillCheck = evaluateEquityKillSwitch(equityKillSwitchRef.current, {
+          dataSourceMode: dataSourceModeRef.current,
+          mt5Connected: bridgeConnectedRef.current,
+          equity: liveAccountRef.current?.equity ?? null,
+        });
+        if (!pollKillCheck.canExecuteAutoTrade) {
+          setAutoTrade(false);
+        } else {
+          autoTickCounterRef.current += 1;
+          const activeSettings = settingsRef.current;
+          const activePivot = pivotEngulfingRef.current;
+          const currentOpenTrades = openTradesRef.current;
+          if (
+            autoTickCounterRef.current % 3 === 0 &&
+            currentOpenTrades.length < activeSettings.maxOpenTrades
+          ) {
+            for (const m of marketsRef.current) {
+              const evalRes = evaluateSelectedStrategy(
+                m,
+                activeSettings,
+                activePivot,
+                pivotTrendCandlesRef.current,
+                liveAccountRef.current?.balance ?? simBalance,
+                manualLotsRef.current
               );
-              await executeOrder(m.symbol, evalRes.signal, evalRes.lots, 'AUTO', {
-                slPips: evalRes.slPips,
-                tpPips: evalRes.tpPips,
-              });
-              break;
+              const alreadyOpen = currentOpenTrades.some((t) => t.symbol === m.symbol);
+              if (evalRes.signal && !alreadyOpen) {
+                appendLog(
+                  `Signal Detected: ${evalRes.signal} ${m.symbol} (${evalRes.reason})`,
+                  'info',
+                  'search'
+                );
+                await executeOrder(m.symbol, evalRes.signal, evalRes.lots, 'AUTO', {
+                  slPips: evalRes.slPips,
+                  tpPips: evalRes.tpPips,
+                });
+                break;
+              }
             }
           }
         }
@@ -1326,22 +1874,74 @@ export function App() {
           };
         });
 
-        setOpenTrades((prevTrades) =>
-          prevTrades.map((t) => {
+        setOpenTrades((prevTrades) => {
+          const canManageSim =
+            !emergencyStoppedRef.current &&
+            !(accountModeRef.current === 'REAL' && !realConfirmedRef.current) &&
+            fastProfitValidation.valid &&
+            (fastProfitProtection.enableQuickTakeProfit ||
+              fastProfitProtection.enableTrailingProfit ||
+              fastProfitProtection.enableBreakEven);
+
+          const nextTrades: OpenTrade[] = [];
+          const quickClosed: ClosedTrade[] = [];
+          let realizedQuickProfit = 0;
+
+          for (const t of prevTrades) {
             const m = updated.find((x) => x.symbol === t.symbol);
-            if (!m) return t;
-            return {
+            if (!m) {
+              nextTrades.push(t);
+              continue;
+            }
+            const nextProfit = calcSimTradeProfit(t, m);
+            const refreshed: OpenTrade = {
               ...t,
               currentPrice: t.type === 'BUY' ? m.bid : m.ask,
-              profit: calcSimTradeProfit(t, m),
+              profit: nextProfit,
+              netProfit: Number((nextProfit + (t.swap ?? 0) + (t.commission ?? 0)).toFixed(2)),
             };
-          })
-        );
+
+            if (canManageSim) {
+              const decision = evaluatePositionFastProfitProtection({
+                trade: refreshed,
+                market: m,
+                config: fastProfitProtection,
+              });
+              if (decision.action === 'CLOSE_QUICK_TP') {
+                const closePrice = refreshed.type === 'BUY' ? m.bid : m.ask;
+                realizedQuickProfit += decision.netFloatingProfit;
+                quickClosed.push({
+                  ...refreshed,
+                  closePrice,
+                  closedAt: formatTimestamp(new Date()),
+                  closeReason: 'Quick Take Profit',
+                });
+                appendLog(`[SIM] ${decision.reason}`, 'success', 'check');
+                continue;
+              }
+              if (decision.action === 'MODIFY_SL') {
+                refreshed.sl = decision.nextSl;
+              }
+            }
+            nextTrades.push(refreshed);
+          }
+
+          if (quickClosed.length > 0) {
+            setSimBalance((b) => Number((b + realizedQuickProfit).toFixed(2)));
+            setClosedTrades((hist) => [...quickClosed, ...hist]);
+          }
+          return nextTrades;
+        });
 
         return updated;
       });
 
-      if (autoTrade && !emergencyStopped && scannerEnabled) {
+      if (
+        autoTrade &&
+        !emergencyStopped &&
+        scannerEnabled &&
+        killSwitchEvaluation.canExecuteAutoTrade
+      ) {
         autoTickCounterRef.current += 1;
         if (autoTickCounterRef.current % 6 === 0 && openTrades.length < settings.maxOpenTrades) {
           const tradable = markets.filter((m) => m.enabled !== false && m.tradable !== false);
@@ -1369,7 +1969,10 @@ export function App() {
                 evaluated.evalRes.signal,
                 evaluated.evalRes.lots,
                 'AUTO',
-                { slPips: evaluated.evalRes.slPips, tpPips: evaluated.evalRes.tpPips }
+                {
+                  slPips: evaluated.evalRes.slPips,
+                  tpPips: settings.enableTakeProfit ? evaluated.evalRes.tpPips : 0,
+                }
               );
             }
           } else {
@@ -1403,6 +2006,7 @@ export function App() {
     autoTrade,
     emergencyStopped,
     scannerEnabled,
+    killSwitchEvaluation.canExecuteAutoTrade,
     markets,
     openTrades,
     settings,
@@ -1413,11 +2017,6 @@ export function App() {
     executeOrder,
     appendLog,
   ]);
-
-  const totalFloatingPnL = useMemo(
-    () => openTrades.reduce((sum, t) => sum + t.profit, 0),
-    [openTrades]
-  );
 
   const displayedAccount = useMemo(() => {
     if (dataSourceMode === 'LIVE_MT5' && liveAccount) {
@@ -1579,6 +2178,38 @@ export function App() {
               className="px-2.5 py-0.5 rounded bg-rose-800/70 hover:bg-rose-700 text-white font-medium cursor-pointer"
             >
               Retry Now
+            </button>
+          </div>
+        )}
+
+        {/* Prominent Equity Kill-Switch Stop Banner */}
+        {equityKillSwitch.triggered && (
+          <div
+            role="alert"
+            className="px-4 py-2 bg-rose-950/95 border-b border-rose-500/70 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-100"
+          >
+            <div className="flex items-center gap-2.5 font-semibold">
+              <OctagonAlert className="w-4 h-4 text-rose-400 shrink-0" />
+              <span className="text-rose-200 font-bold tracking-wide">
+                {PROFIT_TARGET_BANNER_TEXT}
+              </span>
+              <span className="text-rose-200/90 font-mono-num text-[11px]">
+                (Equity:{' '}
+                {equityKillSwitch.triggeredEquity !== null
+                  ? `${equityKillSwitch.triggeredEquity.toFixed(2)} ${displayedAccount.currency}`
+                  : 'Recorded'}
+                {equityKillSwitch.triggeredAt
+                  ? ` · ${new Date(equityKillSwitch.triggeredAt).toLocaleString()}`
+                  : ''}
+                )
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowKillSwitchResetModal(true)}
+              className="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+            >
+              Reset Kill-Switch...
             </button>
           </div>
         )}
@@ -2051,32 +2682,68 @@ export function App() {
 
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-slate-300 whitespace-nowrap">Take Profit:</span>
-                          <select
-                            value={settings.takeProfitPips}
-                            onChange={(e) =>
-                              updateSetting('takeProfitPips', Number(e.target.value))
-                            }
-                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
-                          >
-                            {[15, 25, 40, 50, 75, 100].map((p) => (
-                              <option key={p} value={p}>{p} pips</option>
-                            ))}
-                          </select>
+                          <div className="w-[142px] flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateSetting('enableTakeProfit', !settings.enableTakeProfit)
+                              }
+                              className={`px-1.5 py-1 rounded border text-[10px] font-bold cursor-pointer ${
+                                settings.enableTakeProfit
+                                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                  : 'bg-slate-800 border-slate-600 text-slate-400'
+                              }`}
+                            >
+                              {settings.enableTakeProfit ? 'ON' : 'OFF'}
+                            </button>
+                            <input
+                              type="number"
+                              aria-label="Quick Take Profit Pips"
+                              min={SL_TP_MIN_PIPS}
+                              max={SL_TP_MAX_PIPS}
+                              step={1}
+                              disabled={!settings.enableTakeProfit}
+                              value={settings.takeProfitPips}
+                              onChange={(e) => {
+                                const parsed = Number(e.target.value);
+                                updateSetting(
+                                  'takeProfitPips',
+                                  Number.isFinite(parsed) ? parsed : 0
+                                );
+                              }}
+                              className={`flex-1 min-w-0 bg-[#111824] border rounded px-2 py-1 font-mono-num focus:outline-none ${
+                                !settings.enableTakeProfit
+                                  ? 'border-[#253145] text-slate-500 cursor-not-allowed'
+                                  : slTpValidation.errors.takeProfitPips
+                                  ? 'border-rose-500 text-white'
+                                  : 'border-[#2f3e56] text-white focus:border-amber-400'
+                              }`}
+                            />
+                          </div>
                         </div>
 
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-slate-300 whitespace-nowrap">Stop Loss:</span>
-                          <select
+                          <input
+                            type="number"
+                            aria-label="Quick Stop Loss Pips"
+                            min={SL_TP_MIN_PIPS}
+                            max={SL_TP_MAX_PIPS}
+                            step={1}
                             value={settings.stopLossPips}
-                            onChange={(e) =>
-                              updateSetting('stopLossPips', Number(e.target.value))
-                            }
-                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
-                          >
-                            {[15, 25, 40, 50, 75, 100].map((p) => (
-                              <option key={p} value={p}>{p} pips</option>
-                            ))}
-                          </select>
+                            onChange={(e) => {
+                              const parsed = Number(e.target.value);
+                              updateSetting(
+                                'stopLossPips',
+                                Number.isFinite(parsed) ? parsed : 0
+                              );
+                            }}
+                            className={`w-[142px] bg-[#111824] border rounded px-2 py-1 text-white font-mono-num focus:outline-none ${
+                              slTpValidation.errors.stopLossPips
+                                ? 'border-rose-500'
+                                : 'border-[#2f3e56] focus:border-amber-400'
+                            }`}
+                          />
                         </div>
                       </div>
                     </div>
@@ -2291,6 +2958,13 @@ export function App() {
                 settings={settings}
                 pivotEngulfing={pivotEngulfing}
                 pivotValidationErrors={pivotValidation.errors}
+                slTpValidationErrors={slTpValidation.errors}
+                equityKillSwitch={equityKillSwitch}
+                killSwitchEvaluation={killSwitchEvaluation}
+                killSwitchValidationErrors={killSwitchValidation.errors}
+                fastProfitProtection={fastProfitProtection}
+                fastProfitValidationErrors={fastProfitValidation.errors}
+                accountCurrency={displayedAccount.currency}
                 manualLots={manualLots}
                 selectedSymbol={selectedSymbol}
                 scannerEnabled={scannerEnabled}
@@ -2302,6 +2976,9 @@ export function App() {
                 saveError={saveSettingsError}
                 onUpdateSettings={updateSetting}
                 onUpdatePivotEngulfing={updatePivotSetting}
+                onUpdateKillSwitch={updateKillSwitchSetting}
+                onUpdateFastProfitProtection={updateFastProfitSetting}
+                onConfirmResetKillSwitch={handleConfirmResetKillSwitch}
                 onResetPivotDefaults={() => {
                   setPivotEngulfing({
                     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
@@ -2324,13 +3001,23 @@ export function App() {
                     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
                     tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
                   });
+                  setEquityKillSwitch((prev) =>
+                    prev.triggered ? prev : { ...DEFAULT_EQUITY_KILL_SWITCH }
+                  );
+                  setFastProfitProtection({ ...DEFAULT_FAST_PROFIT_PROTECTION });
                   setManualLots(0.1);
                   setSelectedSymbol('XAUUSDm');
                   setScannerEnabled(true);
                   setAccountMode('DEMO');
                   setRealConfirmed(false);
                   setMarkets((prev) => prev.map((m) => ({ ...m, enabled: true })));
-                  appendLog('Settings reset to defaults', 'info', 'info');
+                  appendLog(
+                    equityKillSwitchRef.current.triggered
+                      ? 'Settings reset to defaults (triggered Kill-Switch latch preserved until explicit manual reset)'
+                      : 'Settings reset to defaults',
+                    'info',
+                    'info'
+                  );
                 }}
               />
             )}
@@ -2472,7 +3159,9 @@ export function App() {
               DEMO is the default safe operating mode. Enabling <strong>REAL</strong> mode authorizes
               manual and automated orders on live funds when your MT5 terminal is logged into a REAL
               Exness account. Verify your risk settings ({settings.riskPerTrade}, SL{' '}
-              {settings.stopLossPips} pips, TP {settings.takeProfitPips} pips) before continuing.
+              {settings.stopLossPips} pips,{' '}
+              {settings.enableTakeProfit ? `TP ${settings.takeProfitPips} pips` : 'TP Disabled (No TP)'})
+              before continuing.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#253145] text-xs">
               <button
@@ -2497,6 +3186,44 @@ export function App() {
                 className="px-4 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
               >
                 I Confirm — Enable REAL Mode
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Explicit Manual Confirmation Modal for Equity Kill-Switch Reset */}
+      {showKillSwitchResetModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#161e2b] border border-rose-500/60 rounded-lg shadow-2xl p-5 flex flex-col gap-4">
+            <div className="flex items-center gap-2 text-rose-400 border-b border-[#253145] pb-2.5">
+              <OctagonAlert className="w-5 h-5" />
+              <h3 className="text-sm font-bold text-white">Confirm Kill-Switch Manual Reset</h3>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              <strong>{PROFIT_TARGET_BANNER_TEXT}</strong>. Confirming this manual reset will clear
+              the stop latch and set your profit baseline to the current equity (
+              <span className="font-mono-num text-white">
+                {monitoredEquity !== null
+                  ? `${monitoredEquity.toFixed(2)} ${displayedAccount.currency}`
+                  : 'current equity'}
+              </span>
+              ). Auto-Trade will remain <strong>OFF</strong> and no orders will be placed automatically.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#253145] text-xs">
+              <button
+                type="button"
+                onClick={() => setShowKillSwitchResetModal(false)}
+                className="px-3.5 py-1.5 rounded bg-[#222d3f] hover:bg-[#2d3b52] text-slate-200 font-medium cursor-pointer"
+              >
+                Keep Trading Stopped
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmResetKillSwitch}
+                className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
+              >
+                I Confirm — Reset Kill-Switch
               </button>
             </div>
           </div>

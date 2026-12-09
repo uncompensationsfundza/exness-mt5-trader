@@ -54,6 +54,11 @@ export interface MarketSymbol {
   dayChange: number;
   dayChangePct: number;
   candles: Candle[];
+  point?: number;
+  tickSize?: number;
+  tickValue?: number;
+  tickValueProfit?: number;
+  tradeStopsLevel?: number;
   tradable?: boolean;
   untradableReason?: string | null;
   volumeMin?: number;
@@ -86,6 +91,9 @@ export interface OpenTrade {
   sl: number;
   tp: number;
   profit: number;
+  swap?: number;
+  commission?: number;
+  netProfit?: number;
   openedAt: string;
   source: 'AUTO' | 'MANUAL';
 }
@@ -93,7 +101,13 @@ export interface OpenTrade {
 export interface ClosedTrade extends OpenTrade {
   closePrice: number;
   closedAt: string;
-  closeReason: 'Manual Close' | 'Take Profit' | 'Stop Loss' | 'Emergency Stop' | 'MT5 History';
+  closeReason:
+    | 'Manual Close'
+    | 'Take Profit'
+    | 'Stop Loss'
+    | 'Quick Take Profit'
+    | 'Emergency Stop'
+    | 'MT5 History';
 }
 
 export type LogLevel = 'success' | 'info' | 'warning' | 'error';
@@ -106,6 +120,29 @@ export interface ActivityLogItem {
   message: string;
 }
 
+export type EquityKillSwitchTargetType = 'ACCOUNT_EQUITY' | 'PROFIT_TARGET';
+
+export interface EquityKillSwitchConfig {
+  enabled: boolean;
+  targetType: EquityKillSwitchTargetType;
+  targetAmount: number;
+  baselineEquity: number | null;
+  triggered: boolean;
+  triggeredAt: string | null;
+  triggeredEquity: number | null;
+  triggeredReason: string | null;
+}
+
+export interface FastProfitProtectionConfig {
+  enableQuickTakeProfit: boolean;
+  quickProfitPips: number;
+  enableTrailingProfit: boolean;
+  trailingActivationPips: number;
+  trailingDistancePips: number;
+  enableBreakEven: boolean;
+  breakEvenActivationPips: number;
+}
+
 export interface TradingSettings {
   riskPerTrade: string;
   timeframe: Timeframe;
@@ -114,6 +151,7 @@ export interface TradingSettings {
   symbolScope: string;
   maxOpenTrades: number;
   maxDailyLoss: string;
+  enableTakeProfit: boolean;
   takeProfitPips: number;
   stopLossPips: number;
   useTrendFilter: boolean;

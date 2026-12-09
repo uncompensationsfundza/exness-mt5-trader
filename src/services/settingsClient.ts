@@ -1,4 +1,9 @@
-import { PivotEngulfingConfig, TradingSettings } from '../types/trading';
+import {
+  EquityKillSwitchConfig,
+  FastProfitProtectionConfig,
+  PivotEngulfingConfig,
+  TradingSettings,
+} from '../types/trading';
 
 export interface PersistedSettingsPayload {
   version?: 1;
@@ -10,6 +15,8 @@ export interface PersistedSettingsPayload {
   disabledSymbols: string[];
   preferredAccountMode: 'DEMO' | 'REAL';
   pivotEngulfing?: PivotEngulfingConfig;
+  equityKillSwitch?: EquityKillSwitchConfig;
+  fastProfitProtection?: FastProfitProtectionConfig;
 }
 
 export interface LoadSettingsResponse {
@@ -157,5 +164,7 @@ export function buildSettingsSnapshotKey(payload: Omit<PersistedSettingsPayload,
           tradingSymbols: [...payload.pivotEngulfing.tradingSymbols].sort(),
         }
       : undefined,
+    equityKillSwitch: payload.equityKillSwitch ?? undefined,
+    fastProfitProtection: payload.fastProfitProtection ?? undefined,
   });
 }

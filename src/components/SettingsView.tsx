@@ -4,14 +4,20 @@ import {
   CandlestickChart as ChartIcon,
   Check,
   CheckCircle2,
+  OctagonAlert,
   Plus,
   RotateCcw,
   Save,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   Wrench,
+  Zap,
 } from 'lucide-react';
 import {
+  EquityKillSwitchConfig,
+  EquityKillSwitchTargetType,
+  FastProfitProtectionConfig,
   MarketSymbol,
   PivotEngulfingConfig,
   PivotTimeframe,
@@ -29,11 +35,29 @@ import {
   VALID_STRATEGY_TIMEFRAMES,
   VALID_TAKE_PROFIT_METHODS,
 } from '../services/pivotEngulfingStrategy';
+import {
+  EquityKillSwitchEvaluation,
+  PROFIT_TARGET_BANNER_TEXT,
+  SL_TP_MAX_PIPS,
+  SL_TP_MIN_PIPS,
+} from '../services/riskProtection';
 
 interface SettingsViewProps {
   settings: TradingSettings;
   pivotEngulfing: PivotEngulfingConfig;
   pivotValidationErrors: Record<string, string>;
+  slTpValidationErrors: { takeProfitPips?: string; stopLossPips?: string };
+  equityKillSwitch: EquityKillSwitchConfig;
+  killSwitchEvaluation: EquityKillSwitchEvaluation;
+  killSwitchValidationErrors: { targetType?: string; targetAmount?: string };
+  fastProfitProtection: FastProfitProtectionConfig;
+  fastProfitValidationErrors: {
+    quickProfitPips?: string;
+    trailingActivationPips?: string;
+    trailingDistancePips?: string;
+    breakEvenActivationPips?: string;
+  };
+  accountCurrency: string;
   manualLots: number;
   selectedSymbol: string;
   scannerEnabled: boolean;
@@ -48,6 +72,15 @@ interface SettingsViewProps {
     key: K,
     value: PivotEngulfingConfig[K]
   ) => void;
+  onUpdateKillSwitch: <K extends keyof EquityKillSwitchConfig>(
+    key: K,
+    value: EquityKillSwitchConfig[K]
+  ) => void;
+  onUpdateFastProfitProtection: <K extends keyof FastProfitProtectionConfig>(
+    key: K,
+    value: FastProfitProtectionConfig[K]
+  ) => void;
+  onConfirmResetKillSwitch: () => void;
   onResetPivotDefaults: () => void;
   onChangeManualLots: (lots: number) => void;
   onSelectSymbol: (symbol: string) => void;
@@ -83,6 +116,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   pivotEngulfing,
   pivotValidationErrors,
+  slTpValidationErrors,
+  equityKillSwitch,
+  killSwitchEvaluation,
+  killSwitchValidationErrors,
+  fastProfitProtection,
+  fastProfitValidationErrors,
+  accountCurrency,
   manualLots,
   selectedSymbol,
   scannerEnabled,
@@ -94,6 +134,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   saveError,
   onUpdateSettings,
   onUpdatePivotEngulfing,
+  onUpdateKillSwitch,
+  onUpdateFastProfitProtection,
+  onConfirmResetKillSwitch,
   onResetPivotDefaults,
   onChangeManualLots,
   onSelectSymbol,
@@ -104,10 +147,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onResetDefaults,
 }) => {
   const [customSymbolInput, setCustomSymbolInput] = useState('');
+  const [confirmKillResetOpen, setConfirmKillResetOpen] = useState(false);
   const savedTimeText = formatSavedTime(lastSavedAt);
-  const validationErrorList = Object.values(pivotValidationErrors);
+  const validationErrorList = [
+    ...Object.values(slTpValidationErrors).filter((v): v is string => Boolean(v)),
+    ...Object.values(killSwitchValidationErrors).filter((v): v is string => Boolean(v)),
+    ...Object.values(fastProfitValidationErrors).filter((v): v is string => Boolean(v)),
+    ...Object.values(pivotValidationErrors).filter((v): v is string => Boolean(v)),
+  ];
   const hasValidationErrors = validationErrorList.length > 0;
   const isPivotStrategySelected = settings.strategy === 'Pivot Engulfing';
+
+  const formatMoney = (val: number | null) =>
+    val === null ? 'Unavailable' : `${val.toFixed(2)} ${accountCurrency}`;
 
   const availableSymbolNames = Array.from(
     new Set([...markets.map((m) => m.symbol), ...pivotEngulfing.tradingSymbols])
@@ -303,31 +355,89 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </select>
             </label>
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-slate-300 font-medium">Take Profit (pips)</span>
-              <select
-                value={settings.takeProfitPips}
-                onChange={(e) => onUpdateSettings('takeProfitPips', Number(e.target.value))}
-                className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-2 text-white font-mono-num focus:outline-none focus:border-amber-400"
-              >
-                {[15, 25, 40, 50, 75, 100].map((p) => (
-                  <option key={p} value={p}>{p} pips</option>
-                ))}
-              </select>
-            </label>
+            <div className="sm:col-span-2 bg-[#0e141e]/70 border border-[#253145] rounded p-3 flex flex-col gap-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-slate-200 font-semibold">
+                  Order Take Profit &amp; Stop Loss ({SL_TP_MIN_PIPS}–{SL_TP_MAX_PIPS} pips)
+                </span>
+                <button
+                  type="button"
+                  aria-label="Enable Take Profit Toggle"
+                  onClick={() => onUpdateSettings('enableTakeProfit', !settings.enableTakeProfit)}
+                  className={`px-2.5 py-0.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                    settings.enableTakeProfit
+                      ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                      : 'bg-slate-800 border-slate-600 text-slate-300'
+                  }`}
+                >
+                  Enable Take Profit: {settings.enableTakeProfit ? 'ON' : 'OFF (No TP)'}
+                </button>
+              </div>
 
-            <label className="flex flex-col gap-1.5">
-              <span className="text-slate-300 font-medium">Stop Loss (pips)</span>
-              <select
-                value={settings.stopLossPips}
-                onChange={(e) => onUpdateSettings('stopLossPips', Number(e.target.value))}
-                className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-2 text-white font-mono-num focus:outline-none focus:border-amber-400"
-              >
-                {[15, 25, 40, 50, 75, 100].map((p) => (
-                  <option key={p} value={p}>{p} pips</option>
-                ))}
-              </select>
-            </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-300 font-medium">
+                    Take Profit (pips){!settings.enableTakeProfit ? ' — Disabled' : ''}
+                  </span>
+                  <input
+                    aria-label="Take Profit (pips)"
+                    type="number"
+                    min={SL_TP_MIN_PIPS}
+                    max={SL_TP_MAX_PIPS}
+                    step={1}
+                    disabled={!settings.enableTakeProfit}
+                    value={settings.takeProfitPips}
+                    onChange={(e) =>
+                      onUpdateSettings('takeProfitPips', numValue(e.target.value, 0))
+                    }
+                    className={`bg-[#0e141e] border rounded px-3 py-1.5 font-mono-num focus:outline-none ${
+                      !settings.enableTakeProfit
+                        ? 'border-[#253145] text-slate-500 cursor-not-allowed'
+                        : slTpValidationErrors.takeProfitPips
+                        ? 'border-rose-500 text-white focus:border-rose-400'
+                        : 'border-[#2f3d54] text-white focus:border-amber-400'
+                    }`}
+                  />
+                  {settings.enableTakeProfit && slTpValidationErrors.takeProfitPips ? (
+                    <span className="text-[10px] text-rose-400">
+                      {slTpValidationErrors.takeProfitPips}
+                    </span>
+                  ) : !settings.enableTakeProfit ? (
+                    <span className="text-[10px] text-slate-400">
+                      TP disabled — new orders execute without Take Profit (tp = 0).
+                    </span>
+                  ) : null}
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-300 font-medium">Stop Loss (pips)</span>
+                  <input
+                    aria-label="Stop Loss (pips)"
+                    type="number"
+                    min={SL_TP_MIN_PIPS}
+                    max={SL_TP_MAX_PIPS}
+                    step={1}
+                    value={settings.stopLossPips}
+                    onChange={(e) =>
+                      onUpdateSettings('stopLossPips', numValue(e.target.value, 0))
+                    }
+                    className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                      slTpValidationErrors.stopLossPips
+                        ? 'border-rose-500 focus:border-rose-400'
+                        : 'border-[#2f3d54] focus:border-amber-400'
+                    }`}
+                  />
+                  {slTpValidationErrors.stopLossPips && (
+                    <span className="text-[10px] text-rose-400">
+                      {slTpValidationErrors.stopLossPips}
+                    </span>
+                  )}
+                </label>
+              </div>
+              <span className="text-[10px] text-slate-400">
+                Applies to new orders only. Existing open positions remain under normal SL/TP management.
+              </span>
+            </div>
           </div>
         </div>
 
@@ -471,6 +581,431 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </span>
           </div>
         </div>
+      </div>
+
+      {/* Feature 1: Account Equity Goal / Profit Target Kill-Switch (Strategy-Independent) */}
+      <div className="bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-4 flex flex-col gap-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#253145] pb-2.5">
+          <div className="flex items-center gap-2.5">
+            <ShieldAlert
+              className={`w-4 h-4 ${
+                equityKillSwitch.triggered
+                  ? 'text-rose-400'
+                  : equityKillSwitch.enabled
+                  ? 'text-emerald-400'
+                  : 'text-slate-400'
+              }`}
+            />
+            <h2 className="text-sm font-semibold text-white">
+              Account Equity Goal / Profit Target Kill-Switch
+            </h2>
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                equityKillSwitch.triggered
+                  ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                  : equityKillSwitch.enabled
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-[#0e141e] border-[#32425c] text-slate-400'
+              }`}
+            >
+              {equityKillSwitch.triggered
+                ? 'TRIGGERED – TRADING STOPPED'
+                : equityKillSwitch.enabled
+                ? 'ARMED & MONITORING'
+                : 'DISABLED'}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            aria-label="Enable Equity Kill-Switch Toggle"
+            disabled={equityKillSwitch.triggered}
+            onClick={() => onUpdateKillSwitch('enabled', !equityKillSwitch.enabled)}
+            className={`px-3 py-1 rounded border text-xs font-semibold transition-colors ${
+              equityKillSwitch.triggered
+                ? 'bg-[#1b2433] border-[#2b374d] text-slate-500 cursor-not-allowed'
+                : equityKillSwitch.enabled
+                ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300 cursor-pointer'
+                : 'bg-[#0e141e] border-[#32425c] text-slate-300 hover:text-white cursor-pointer'
+            }`}
+          >
+            Kill-Switch: {equityKillSwitch.enabled ? 'ON' : 'OFF'}
+          </button>
+        </div>
+
+        {equityKillSwitch.triggered && (
+          <div
+            role="alert"
+            className="bg-rose-950/70 border border-rose-500/60 rounded p-3 flex flex-col gap-2 text-xs text-rose-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-rose-300">
+                <OctagonAlert className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{PROFIT_TARGET_BANNER_TEXT}</span>
+              </div>
+              {!confirmKillResetOpen && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmKillResetOpen(true)}
+                  className="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+                >
+                  Manual Reset Kill-Switch...
+                </button>
+              )}
+            </div>
+            <div className="text-[11px] text-rose-200 flex flex-wrap gap-4 font-mono-num">
+              <span>
+                Activated At:{' '}
+                {equityKillSwitch.triggeredAt
+                  ? new Date(equityKillSwitch.triggeredAt).toLocaleString()
+                  : 'Recorded'}
+              </span>
+              <span>
+                Equity at Trigger:{' '}
+                {equityKillSwitch.triggeredEquity !== null
+                  ? `${equityKillSwitch.triggeredEquity.toFixed(2)} ${accountCurrency}`
+                  : '—'}
+              </span>
+            </div>
+            <p className="text-[11px] text-rose-200/90">
+              Auto-Trade is disarmed and all new automatic BUY/SELL orders are blocked. Existing open positions remain under normal SL/TP management.
+            </p>
+
+            {confirmKillResetOpen && (
+              <div className="mt-1 p-2.5 rounded bg-[#0e141e] border border-rose-500/50 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-200">
+                  Confirm manual reset? This clears the stop state and resets the profit baseline to current equity without placing orders or enabling Auto-Trade.
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmKillResetOpen(false)}
+                    className="px-2.5 py-1 rounded bg-[#232e42] hover:bg-[#2d3b54] text-slate-200 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onConfirmResetKillSwitch();
+                      setConfirmKillResetOpen(false);
+                    }}
+                    className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                  >
+                    Confirm Manual Reset
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Target Type</span>
+            <select
+              aria-label="Kill-Switch Target Type"
+              disabled={equityKillSwitch.triggered}
+              value={equityKillSwitch.targetType}
+              onChange={(e) =>
+                onUpdateKillSwitch('targetType', e.target.value as EquityKillSwitchTargetType)
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-2 text-white focus:outline-none ${
+                killSwitchValidationErrors.targetType
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            >
+              <option value="ACCOUNT_EQUITY">Account Equity Target</option>
+              <option value="PROFIT_TARGET">Profit Target</option>
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              {equityKillSwitch.targetType === 'ACCOUNT_EQUITY'
+                ? `Target Equity (${accountCurrency})`
+                : `Target Profit (${accountCurrency})`}
+            </span>
+            <input
+              aria-label="Kill-Switch Target Amount"
+              type="number"
+              min={0.01}
+              step="0.01"
+              disabled={equityKillSwitch.triggered}
+              value={equityKillSwitch.targetAmount}
+              onChange={(e) =>
+                onUpdateKillSwitch('targetAmount', numValue(e.target.value, 0))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-2 text-white font-mono-num focus:outline-none ${
+                killSwitchValidationErrors.targetAmount
+                  ? 'border-rose-500 focus:border-rose-400'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {killSwitchValidationErrors.targetAmount && (
+              <span className="text-[10px] text-rose-400">
+                {killSwitchValidationErrors.targetAmount}
+              </span>
+            )}
+          </label>
+
+          <div className="grid grid-cols-3 gap-2 bg-[#0e141e]/80 border border-[#253145] rounded px-3 py-2">
+            <div className="flex flex-col justify-center">
+              <span className="text-[10px] text-slate-400">Current Equity</span>
+              <span className="font-mono-num font-bold text-white">
+                {formatMoney(killSwitchEvaluation.currentEquity)}
+              </span>
+            </div>
+            <div className="flex flex-col justify-center">
+              <span className="text-[10px] text-slate-400">
+                {equityKillSwitch.targetType === 'ACCOUNT_EQUITY' ? 'Target Equity' : 'Target Profit'}
+              </span>
+              <span className="font-mono-num font-bold text-amber-300">
+                {equityKillSwitch.targetType === 'ACCOUNT_EQUITY'
+                  ? formatMoney(equityKillSwitch.targetAmount)
+                  : `${equityKillSwitch.targetAmount.toFixed(2)} ${accountCurrency}`}
+              </span>
+              {equityKillSwitch.targetType === 'PROFIT_TARGET' && (
+                <span className="text-[9px] font-mono-num text-slate-400">
+                  Base:{' '}
+                  {killSwitchEvaluation.baselineEquity !== null
+                    ? killSwitchEvaluation.baselineEquity.toFixed(2)
+                    : equityKillSwitch.enabled
+                    ? 'Pending'
+                    : 'On Arm'}
+                  {killSwitchEvaluation.targetEquityEquivalent !== null
+                    ? ` · Eq ≥ ${killSwitchEvaluation.targetEquityEquivalent.toFixed(2)}`
+                    : ''}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-col justify-center">
+              <span className="text-[10px] text-slate-400">Remaining</span>
+              <span className="font-mono-num font-bold text-emerald-300">
+                {formatMoney(killSwitchEvaluation.remainingAmount)}
+              </span>
+            </div>
+          </div>
+        </div>
+        <p className="text-[11px] text-slate-400">
+          Operates across all strategies. When reached, Auto-Trade stops immediately and remains latched across restarts until manually confirmed for reset.
+        </p>
+      </div>
+
+      {/* Fast Profit Protection (Quick Take Profit, Trailing Profit Protection, Break-Even) */}
+      <div className="bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-4 flex flex-col gap-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#253145] pb-2.5">
+          <div className="flex items-center gap-2.5">
+            <Zap className="w-4 h-4 text-amber-400" />
+            <h2 className="text-sm font-semibold text-white">Fast Profit Protection</h2>
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                fastProfitProtection.enableQuickTakeProfit ||
+                fastProfitProtection.enableTrailingProfit ||
+                fastProfitProtection.enableBreakEven
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-[#0e141e] border-[#32425c] text-slate-400'
+              }`}
+            >
+              {fastProfitProtection.enableQuickTakeProfit ||
+              fastProfitProtection.enableTrailingProfit ||
+              fastProfitProtection.enableBreakEven
+                ? 'ACTIVE ON BUY & SELL POSITIONS'
+                : 'DISABLED'}
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
+          {/* 1. Quick Take Profit */}
+          <div className="bg-[#0e141e]/75 border border-[#253145] rounded p-3 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-white">Quick Take Profit</span>
+              <button
+                type="button"
+                aria-label="Enable Quick Take Profit Toggle"
+                onClick={() =>
+                  onUpdateFastProfitProtection(
+                    'enableQuickTakeProfit',
+                    !fastProfitProtection.enableQuickTakeProfit
+                  )
+                }
+                className={`px-2.5 py-0.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                  fastProfitProtection.enableQuickTakeProfit
+                    ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                    : 'bg-[#151d2b] border-[#32425c] text-slate-300'
+                }`}
+              >
+                {fastProfitProtection.enableQuickTakeProfit ? 'ON' : 'OFF'}
+              </button>
+            </div>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300 font-medium">
+                Quick Profit Target ({SL_TP_MIN_PIPS}–{SL_TP_MAX_PIPS} pips)
+              </span>
+              <input
+                aria-label="Quick Profit Target (pips)"
+                type="number"
+                min={SL_TP_MIN_PIPS}
+                max={SL_TP_MAX_PIPS}
+                step={1}
+                value={fastProfitProtection.quickProfitPips}
+                onChange={(e) =>
+                  onUpdateFastProfitProtection('quickProfitPips', numValue(e.target.value, 0))
+                }
+                className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                  fastProfitValidationErrors.quickProfitPips
+                    ? 'border-rose-500 focus:border-rose-400'
+                    : 'border-[#2f3d54] focus:border-amber-400'
+                }`}
+              />
+              {fastProfitValidationErrors.quickProfitPips && (
+                <span className="text-[10px] text-rose-400">
+                  {fastProfitValidationErrors.quickProfitPips}
+                </span>
+              )}
+            </label>
+            <span className="text-[10px] text-slate-400">
+              Closes the full BUY or SELL position immediately once net MT5 floating profit reaches the exact symbol-spec monetary value of the target pips.
+            </span>
+          </div>
+
+          {/* 2. Trailing Profit Protection */}
+          <div className="bg-[#0e141e]/75 border border-[#253145] rounded p-3 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-white">Trailing Profit Protection</span>
+              <button
+                type="button"
+                aria-label="Enable Trailing Profit Protection Toggle"
+                onClick={() =>
+                  onUpdateFastProfitProtection(
+                    'enableTrailingProfit',
+                    !fastProfitProtection.enableTrailingProfit
+                  )
+                }
+                className={`px-2.5 py-0.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                  fastProfitProtection.enableTrailingProfit
+                    ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                    : 'bg-[#151d2b] border-[#32425c] text-slate-300'
+                }`}
+              >
+                {fastProfitProtection.enableTrailingProfit ? 'ON' : 'OFF'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="flex flex-col gap-1">
+                <span className="text-slate-300 font-medium">Activation (pips)</span>
+                <input
+                  aria-label="Trailing Activation Threshold (pips)"
+                  type="number"
+                  min={SL_TP_MIN_PIPS}
+                  max={SL_TP_MAX_PIPS}
+                  step={1}
+                  value={fastProfitProtection.trailingActivationPips}
+                  onChange={(e) =>
+                    onUpdateFastProfitProtection('trailingActivationPips', numValue(e.target.value, 0))
+                  }
+                  className={`bg-[#0e141e] border rounded px-2.5 py-1.5 text-white font-mono-num focus:outline-none ${
+                    fastProfitValidationErrors.trailingActivationPips
+                      ? 'border-rose-500 focus:border-rose-400'
+                      : 'border-[#2f3d54] focus:border-amber-400'
+                  }`}
+                />
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-slate-300 font-medium">Trailing Dist (pips)</span>
+                <input
+                  aria-label="Trailing Distance (pips)"
+                  type="number"
+                  min={SL_TP_MIN_PIPS}
+                  max={SL_TP_MAX_PIPS}
+                  step={1}
+                  value={fastProfitProtection.trailingDistancePips}
+                  onChange={(e) =>
+                    onUpdateFastProfitProtection('trailingDistancePips', numValue(e.target.value, 0))
+                  }
+                  className={`bg-[#0e141e] border rounded px-2.5 py-1.5 text-white font-mono-num focus:outline-none ${
+                    fastProfitValidationErrors.trailingDistancePips
+                      ? 'border-rose-500 focus:border-rose-400'
+                      : 'border-[#2f3d54] focus:border-amber-400'
+                  }`}
+                />
+              </label>
+            </div>
+            {(fastProfitValidationErrors.trailingActivationPips ||
+              fastProfitValidationErrors.trailingDistancePips) && (
+              <span className="text-[10px] text-rose-400">
+                {fastProfitValidationErrors.trailingActivationPips ||
+                  fastProfitValidationErrors.trailingDistancePips}
+              </span>
+            )}
+            <span className="text-[10px] text-slate-400">
+              Trails Stop Loss forward in profit as price moves favourably. Never moves SL backwards or widens risk.
+            </span>
+          </div>
+
+          {/* 3. Break-Even Protection */}
+          <div className="bg-[#0e141e]/75 border border-[#253145] rounded p-3 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-white">Break-Even Protection</span>
+              <button
+                type="button"
+                aria-label="Enable Break-Even Protection Toggle"
+                onClick={() =>
+                  onUpdateFastProfitProtection(
+                    'enableBreakEven',
+                    !fastProfitProtection.enableBreakEven
+                  )
+                }
+                className={`px-2.5 py-0.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                  fastProfitProtection.enableBreakEven
+                    ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                    : 'bg-[#151d2b] border-[#32425c] text-slate-300'
+                }`}
+              >
+                {fastProfitProtection.enableBreakEven ? 'ON' : 'OFF'}
+              </button>
+            </div>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300 font-medium">
+                Break-Even Activation ({SL_TP_MIN_PIPS}–{SL_TP_MAX_PIPS} pips)
+              </span>
+              <input
+                aria-label="Break-Even Activation Threshold (pips)"
+                type="number"
+                min={SL_TP_MIN_PIPS}
+                max={SL_TP_MAX_PIPS}
+                step={1}
+                value={fastProfitProtection.breakEvenActivationPips}
+                onChange={(e) =>
+                  onUpdateFastProfitProtection('breakEvenActivationPips', numValue(e.target.value, 0))
+                }
+                className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                  fastProfitValidationErrors.breakEvenActivationPips
+                    ? 'border-rose-500 focus:border-rose-400'
+                    : 'border-[#2f3d54] focus:border-amber-400'
+                }`}
+              />
+              {fastProfitValidationErrors.breakEvenActivationPips && (
+                <span className="text-[10px] text-rose-400">
+                  {fastProfitValidationErrors.breakEvenActivationPips}
+                </span>
+              )}
+            </label>
+            <span className="text-[10px] text-slate-400">
+              Moves Stop Loss to entry price (plus swap/commission cost buffer when accrued) once reached. Never worsens an existing SL.
+            </span>
+          </div>
+        </div>
+
+        <p className="text-[11px] text-slate-400">
+          Monitors live MT5 prices continuously across all strategies, enforces broker stop levels and precision, and strictly preserves Equity Kill-Switch, Emergency STOP, and DEMO/REAL controls.
+        </p>
       </div>
 
       {/* Fully Configurable Chart-Based Strategy: Pivot Engulfing (Separate & Independently Selectable) */}

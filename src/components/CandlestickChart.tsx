@@ -23,12 +23,21 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 780, height: 245 });
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    setSelectedIdx(null);
+  }, [market.symbol, timeframe]);
 
   const candles = market.candles;
   const lastCandle = candles.length > 0 ? candles[candles.length - 1] : undefined;
   const inspectedCandle: Candle | undefined =
-    hoverIdx !== null && candles[hoverIdx] ? candles[hoverIdx] : lastCandle;
+    hoverIdx !== null && candles[hoverIdx]
+      ? candles[hoverIdx]
+      : selectedIdx !== null && candles[selectedIdx]
+      ? candles[selectedIdx]
+      : lastCandle;
   const symbolTrades = openTrades.filter((t) => t.symbol === market.symbol);
   const signalsByBar = new Map<number, PivotEngulfingSignal>();
   if (pivotEngulfingEvaluation) {
@@ -38,8 +47,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
     }
   }
-  const inspectedSignal: PivotEngulfingSignal | undefined =
+  const hoveredSignal: PivotEngulfingSignal | undefined =
     hoverIdx !== null ? signalsByBar.get(hoverIdx) : undefined;
+  const selectedSignal: PivotEngulfingSignal | undefined =
+    selectedIdx !== null ? signalsByBar.get(selectedIdx) : undefined;
+  const inspectedSignal: PivotEngulfingSignal | undefined = selectedSignal ?? hoveredSignal;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -337,6 +349,16 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           ctx.fillStyle = triColor;
           ctx.fill();
         }
+
+        if (idx === selectedIdx) {
+          ctx.save();
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(xCenter, cy, triSize + 4, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
     });
 
@@ -394,25 +416,47 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
       ctx.restore();
     }
-  }, [candles, market, size, hoverIdx, mousePos, lastCandle, symbolTrades, pivotEngulfingEvaluation]);
+  }, [candles, market, size, hoverIdx, selectedIdx, mousePos, lastCandle, symbolTrades, pivotEngulfingEvaluation]);
+
+  const mapClientXToBarIndex = (clientX: number, rectLeft: number): number | null => {
+    if (candles.length === 0) return null;
+    const x = clientX - rectLeft;
+    const padLeft = 10;
+    const padRight = 72;
+    const plotW = Math.max(100, size.width - padLeft - padRight);
+    if (x < padLeft || x > padLeft + plotW) return null;
+    return Math.min(
+      candles.length - 1,
+      Math.max(0, Math.floor(((x - padLeft) / plotW) * candles.length))
+    );
+  };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    const padLeft = 10;
-    const padRight = 72;
-    const plotW = Math.max(100, size.width - padLeft - padRight);
-    if (x >= padLeft && x <= padLeft + plotW) {
-      const idx = Math.min(
-        candles.length - 1,
-        Math.max(0, Math.floor(((x - padLeft) / plotW) * candles.length))
-      );
+    const idx = mapClientXToBarIndex(e.clientX, rect.left);
+    if (idx !== null) {
       setHoverIdx(idx);
       setMousePos({ x, y });
     } else {
       setHoverIdx(null);
       setMousePos(null);
+    }
+  };
+
+  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const idx = mapClientXToBarIndex(e.clientX, rect.left);
+    if (idx === null) {
+      setSelectedIdx(null);
+      return;
+    }
+    const candidate = [idx, idx - 1, idx + 1].find((bar) => signalsByBar.has(bar));
+    if (candidate !== undefined) {
+      setSelectedIdx((prev) => (prev === candidate ? null : candidate));
+    } else {
+      setSelectedIdx(null);
     }
   };
 
@@ -472,6 +516,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         <canvas
           ref={canvasRef}
           onMouseMove={handleMouseMove}
+          onClick={handleCanvasClick}
           onMouseLeave={() => {
             setHoverIdx(null);
             setMousePos(null);
@@ -486,8 +531,56 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         )}
 
         {inspectedSignal && (
-          <div className="pointer-events-none absolute left-3 top-2 max-w-md px-2.5 py-1 rounded bg-[#141c28]/95 border border-[#32425c] text-[11px] text-slate-200 shadow-lg">
-            {inspectedSignal.reason}
+          <div
+            className={`${
+              selectedSignal ? 'pointer-events-auto' : 'pointer-events-none'
+            } absolute left-3 top-2 max-w-lg px-3 py-2 rounded bg-[#141c28]/95 border border-[#32425c] text-[11px] text-slate-200 shadow-lg flex flex-col gap-1`}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 font-semibold">
+                <span
+                  className={
+                    inspectedSignal.status === 'ACCEPTED_BUY'
+                      ? 'text-emerald-400'
+                      : inspectedSignal.status === 'ACCEPTED_SELL'
+                      ? 'text-rose-400'
+                      : 'text-slate-300'
+                  }
+                >
+                  {inspectedSignal.status.replace(/_/g, ' ')}
+                </span>
+                <span className="text-slate-400 font-mono-num">{inspectedSignal.timeLabel}</span>
+                {selectedSignal && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[10px]">
+                    Pinned
+                  </span>
+                )}
+              </div>
+              {selectedSignal && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIdx(null)}
+                  className="text-slate-400 hover:text-white px-1 cursor-pointer"
+                  aria-label="Close signal details"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+            {inspectedSignal.executable &&
+              inspectedSignal.referenceEntryPrice !== null &&
+              inspectedSignal.stopLoss !== null &&
+              inspectedSignal.takeProfit !== null && (
+                <div className="font-mono-num text-[10px] text-slate-300 flex flex-wrap gap-3">
+                  <span>Ref: {fmt(inspectedSignal.referenceEntryPrice)}</span>
+                  <span className="text-rose-300">SL: {fmt(inspectedSignal.stopLoss)}</span>
+                  <span className="text-emerald-300">TP: {fmt(inspectedSignal.takeProfit)}</span>
+                  {inspectedSignal.netRewardRisk !== null && (
+                    <span className="text-sky-300">Net R:R {inspectedSignal.netRewardRisk.toFixed(2)}</span>
+                  )}
+                </div>
+              )}
+            <div className="text-slate-200 leading-snug">{inspectedSignal.reason}</div>
           </div>
         )}
 

@@ -2,6 +2,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
+  EquityKillSwitchConfig,
+  FastProfitProtectionConfig,
   PivotEngulfingConfig,
   Timeframe,
   TradingMode,
@@ -12,6 +14,15 @@ import {
   DEFAULT_PIVOT_ENGULFING_CONFIG,
   validatePivotEngulfingConfig,
 } from '../services/pivotEngulfingStrategy';
+import {
+  DEFAULT_EQUITY_KILL_SWITCH,
+  DEFAULT_FAST_PROFIT_PROTECTION,
+  SL_TP_MAX_PIPS,
+  SL_TP_MIN_PIPS,
+  validateEquityKillSwitchConfig,
+  validateFastProfitProtectionConfig,
+  validateSlTpSettings,
+} from '../services/riskProtection';
 
 export interface PersistedAppSettings {
   version: 1;
@@ -23,6 +34,8 @@ export interface PersistedAppSettings {
   disabledSymbols: string[];
   preferredAccountMode: 'DEMO' | 'REAL';
   pivotEngulfing: PivotEngulfingConfig;
+  equityKillSwitch: EquityKillSwitchConfig;
+  fastProfitProtection: FastProfitProtectionConfig;
 }
 
 export interface LoadSettingsResult {
@@ -70,6 +83,7 @@ export const DEFAULT_TRADING_SETTINGS: TradingSettings = {
   symbolScope: 'All Exness Markets',
   maxOpenTrades: 5,
   maxDailyLoss: '-5%',
+  enableTakeProfit: true,
   takeProfitPips: 25,
   stopLossPips: 25,
   useTrendFilter: true,
@@ -91,6 +105,8 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
       ...DEFAULT_PIVOT_ENGULFING_CONFIG,
       tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
     },
+    equityKillSwitch: { ...DEFAULT_EQUITY_KILL_SWITCH },
+    fastProfitProtection: { ...DEFAULT_FAST_PROFIT_PROTECTION },
   };
 }
 
@@ -123,15 +139,18 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
 export function validatePersistedSettings(raw: unknown): {
   valid: boolean;
   warnings: string[];
+  errors: string[];
   data: PersistedAppSettings;
 } {
   const defaults = createDefaultPersistedSettings();
   const warnings: string[] = [];
+  const errors: string[] = [];
 
   if (!isPlainObject(raw)) {
     return {
       valid: false,
       warnings: ['Settings root payload must be a JSON object'],
+      errors: ['Settings payload must be a JSON object'],
       data: defaults,
     };
   }
@@ -205,26 +224,51 @@ export function validatePersistedSettings(raw: unknown): {
     warnings.push('Invalid maxDailyLoss; using default');
   }
 
+  if (typeof rawSettings.enableTakeProfit === 'boolean') {
+    normalizedSettings.enableTakeProfit = rawSettings.enableTakeProfit;
+  } else if (rawSettings.enableTakeProfit !== undefined) {
+    errors.push('Invalid enableTakeProfit: must be true or false');
+    warnings.push('Invalid enableTakeProfit; using default');
+  }
+
   if (
     typeof rawSettings.takeProfitPips === 'number' &&
     Number.isFinite(rawSettings.takeProfitPips) &&
-    rawSettings.takeProfitPips >= 1 &&
-    rawSettings.takeProfitPips <= 5000
+    Number.isInteger(rawSettings.takeProfitPips) &&
+    (normalizedSettings.enableTakeProfit
+      ? rawSettings.takeProfitPips >= SL_TP_MIN_PIPS && rawSettings.takeProfitPips <= SL_TP_MAX_PIPS
+      : rawSettings.takeProfitPips >= 0 && rawSettings.takeProfitPips <= SL_TP_MAX_PIPS)
   ) {
-    normalizedSettings.takeProfitPips = Math.round(rawSettings.takeProfitPips);
+    normalizedSettings.takeProfitPips = rawSettings.takeProfitPips;
   } else if (rawSettings.takeProfitPips !== undefined) {
+    const tpErr = `Invalid takeProfitPips: must be a whole number between ${SL_TP_MIN_PIPS} and ${SL_TP_MAX_PIPS} pips`;
+    errors.push(tpErr);
     warnings.push('Invalid takeProfitPips; using default');
   }
 
   if (
     typeof rawSettings.stopLossPips === 'number' &&
     Number.isFinite(rawSettings.stopLossPips) &&
-    rawSettings.stopLossPips >= 1 &&
-    rawSettings.stopLossPips <= 5000
+    Number.isInteger(rawSettings.stopLossPips) &&
+    rawSettings.stopLossPips >= SL_TP_MIN_PIPS &&
+    rawSettings.stopLossPips <= SL_TP_MAX_PIPS
   ) {
-    normalizedSettings.stopLossPips = Math.round(rawSettings.stopLossPips);
+    normalizedSettings.stopLossPips = rawSettings.stopLossPips;
   } else if (rawSettings.stopLossPips !== undefined) {
+    const slErr = `Invalid stopLossPips: must be a whole number between ${SL_TP_MIN_PIPS} and ${SL_TP_MAX_PIPS} pips`;
+    errors.push(slErr);
     warnings.push('Invalid stopLossPips; using default');
+  }
+
+  const slTpCheck = validateSlTpSettings(
+    normalizedSettings.enableTakeProfit,
+    normalizedSettings.takeProfitPips,
+    normalizedSettings.stopLossPips
+  );
+  if (!slTpCheck.valid) {
+    for (const msg of Object.values(slTpCheck.errors)) {
+      if (msg) errors.push(`Invalid ${msg}`);
+    }
   }
 
   if (typeof rawSettings.useTrendFilter === 'boolean') {
@@ -298,18 +342,47 @@ export function validatePersistedSettings(raw: unknown): {
       : '';
 
   let pivotEngulfing = defaults.pivotEngulfing;
-  const pivotErrors: string[] = [];
   if (raw.pivotEngulfing !== undefined) {
     if (isPlainObject(raw.pivotEngulfing)) {
       const checked = validatePivotEngulfingConfig(raw.pivotEngulfing);
       pivotEngulfing = checked.normalized;
       for (const [k, msg] of Object.entries(checked.errors)) {
-        pivotErrors.push(`pivotEngulfing.${k}: ${msg}`);
+        errors.push(`Invalid pivotEngulfing.${k}: ${msg}`);
         warnings.push(`Invalid pivotEngulfing.${k}: ${msg}`);
       }
     } else {
       warnings.push('Invalid pivotEngulfing object; using defaults');
-      pivotErrors.push('Invalid pivotEngulfing payload');
+      errors.push('Invalid pivotEngulfing payload');
+    }
+  }
+
+  let equityKillSwitch = defaults.equityKillSwitch;
+  if (raw.equityKillSwitch !== undefined) {
+    if (isPlainObject(raw.equityKillSwitch)) {
+      const checkedKill = validateEquityKillSwitchConfig(raw.equityKillSwitch);
+      equityKillSwitch = checkedKill.normalized;
+      for (const [k, msg] of Object.entries(checkedKill.errors)) {
+        errors.push(`Invalid equityKillSwitch.${k}: ${msg}`);
+        warnings.push(`Invalid equityKillSwitch.${k}: ${msg}`);
+      }
+    } else {
+      warnings.push('Invalid equityKillSwitch object; using defaults');
+      errors.push('Invalid equityKillSwitch payload');
+    }
+  }
+
+  let fastProfitProtection = defaults.fastProfitProtection;
+  if (raw.fastProfitProtection !== undefined) {
+    if (isPlainObject(raw.fastProfitProtection)) {
+      const checkedFast = validateFastProfitProtectionConfig(raw.fastProfitProtection);
+      fastProfitProtection = checkedFast.normalized;
+      for (const [k, msg] of Object.entries(checkedFast.errors)) {
+        errors.push(`Invalid fastProfitProtection.${k}: ${msg}`);
+        warnings.push(`Invalid fastProfitProtection.${k}: ${msg}`);
+      }
+    } else {
+      warnings.push('Invalid fastProfitProtection object; using defaults');
+      errors.push('Invalid fastProfitProtection payload');
     }
   }
 
@@ -317,6 +390,8 @@ export function validatePersistedSettings(raw: unknown): {
   const hasAnyRecognizedField =
     isPlainObject(raw.settings) ||
     isPlainObject(raw.pivotEngulfing) ||
+    isPlainObject(raw.equityKillSwitch) ||
+    isPlainObject(raw.fastProfitProtection) ||
     raw.manualLots !== undefined ||
     raw.selectedSymbol !== undefined ||
     raw.scannerEnabled !== undefined ||
@@ -327,8 +402,9 @@ export function validatePersistedSettings(raw: unknown): {
     raw.riskPerTrade !== undefined;
 
   return {
-    valid: hasAnyRecognizedField && pivotErrors.length === 0,
+    valid: hasAnyRecognizedField && errors.length === 0,
     warnings,
+    errors,
     data: {
       version: 1,
       updatedAt,
@@ -339,6 +415,8 @@ export function validatePersistedSettings(raw: unknown): {
       disabledSymbols,
       preferredAccountMode,
       pivotEngulfing,
+      equityKillSwitch,
+      fastProfitProtection,
     },
   };
 }
@@ -452,9 +530,8 @@ export function savePersistedSettings(
   fs.mkdirSync(dir, { recursive: true });
 
   const validated = validatePersistedSettings(input);
-  if (validated.warnings.some((w) => w.startsWith('Invalid pivotEngulfing.'))) {
-    const errMsg = validated.warnings.filter((w) => w.startsWith('Invalid pivotEngulfing.')).join('; ');
-    throw new Error(errMsg);
+  if (validated.errors.length > 0) {
+    throw new Error(validated.errors.join('; '));
   }
   const savedAt = new Date().toISOString();
   const payloadToPersist: PersistedAppSettings = {

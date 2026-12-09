@@ -138,6 +138,11 @@ export class MT5BridgeClient {
         dayChange: Number(s.day_change ?? 0),
         dayChangePct: Number(s.day_change_pct ?? 0),
         candles: [],
+        point,
+        tickSize: Number(s.tick_size ?? point),
+        tickValue: Number(s.tick_value ?? 0),
+        tickValueProfit: Number(s.tick_value_profit ?? s.tick_value ?? 0),
+        tradeStopsLevel: Number(s.trade_stops_level ?? 0),
         tradable: Boolean(s.tradable),
         untradableReason: s.untradable_reason ? String(s.untradable_reason) : null,
         volumeMin: Number(s.volume_min ?? 0.01),
@@ -158,19 +163,31 @@ export class MT5BridgeClient {
 
   async getPositions(): Promise<OpenTrade[]> {
     const raw = await this.request<{ positions: Array<Record<string, unknown>> }>('/api/mt5/positions');
-    return raw.positions.map((p) => ({
-      id: Number(p.ticket || 0),
-      symbol: String(p.symbol || ''),
-      type: p.type === 'SELL' ? 'SELL' : 'BUY',
-      lots: Number(p.lots || 0),
-      entryPrice: Number(p.entry_price || 0),
-      currentPrice: Number(p.current_price || 0),
-      sl: Number(p.sl || 0),
-      tp: Number(p.tp || 0),
-      profit: Number(p.profit || 0),
-      openedAt: p.time ? new Date(Number(p.time) * 1000).toLocaleString('en-GB') : '',
-      source: String(p.comment || '').includes('MANUAL') ? 'MANUAL' : 'AUTO',
-    }));
+    return raw.positions.map((p) => {
+      const profit = Number(p.profit || 0);
+      const swap = Number(p.swap || 0);
+      const commission = Number(p.commission || 0);
+      const netProfit =
+        p.net_profit !== undefined && Number.isFinite(Number(p.net_profit))
+          ? Number(p.net_profit)
+          : Number((profit + swap + commission).toFixed(2));
+      return {
+        id: Number(p.ticket || 0),
+        symbol: String(p.symbol || ''),
+        type: p.type === 'SELL' ? 'SELL' : 'BUY',
+        lots: Number(p.lots || 0),
+        entryPrice: Number(p.entry_price || 0),
+        currentPrice: Number(p.current_price || 0),
+        sl: Number(p.sl || 0),
+        tp: Number(p.tp || 0),
+        profit,
+        swap,
+        commission,
+        netProfit,
+        openedAt: p.time ? new Date(Number(p.time) * 1000).toLocaleString('en-GB') : '',
+        source: String(p.comment || '').includes('MANUAL') ? 'MANUAL' : 'AUTO',
+      };
+    });
   }
 
   async getHistory(days = 7): Promise<ClosedTrade[]> {
@@ -211,17 +228,37 @@ export class MT5BridgeClient {
     });
   }
 
-  async closePosition(ticket: number): Promise<{ status: string; ticket: number; close_price: number }> {
+  async closePosition(
+    ticket: number,
+    safety?: { expectedMode?: 'DEMO' | 'REAL'; confirmReal?: boolean; comment?: string }
+  ): Promise<{ status: string; ticket: number; close_price: number }> {
     return this.request('/api/mt5/position/close', {
       method: 'POST',
-      body: JSON.stringify({ ticket }),
+      body: JSON.stringify({
+        ticket,
+        ...(safety?.expectedMode ? { expected_mode: safety.expectedMode } : {}),
+        ...(safety?.confirmReal !== undefined ? { confirm_real: safety.confirmReal } : {}),
+        ...(safety?.comment ? { comment: safety.comment } : {}),
+      }),
     });
   }
 
-  async modifyPosition(ticket: number, sl: number, tp: number): Promise<{ status: string; ticket: number }> {
+  async modifyPosition(
+    ticket: number,
+    sl: number,
+    tp: number,
+    safety?: { expectedMode?: 'DEMO' | 'REAL'; confirmReal?: boolean; neverWorsen?: boolean }
+  ): Promise<{ status: string; ticket: number; sl?: number; tp?: number }> {
     return this.request('/api/mt5/position/modify', {
       method: 'POST',
-      body: JSON.stringify({ ticket, sl, tp }),
+      body: JSON.stringify({
+        ticket,
+        sl,
+        tp,
+        ...(safety?.expectedMode ? { expected_mode: safety.expectedMode } : {}),
+        ...(safety?.confirmReal !== undefined ? { confirm_real: safety.confirmReal } : {}),
+        ...(safety?.neverWorsen !== undefined ? { never_worsen: safety.neverWorsen } : {}),
+      }),
     });
   }
 }

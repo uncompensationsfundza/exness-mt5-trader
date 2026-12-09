@@ -256,6 +256,7 @@ export const INITIAL_SETTINGS: TradingSettings = {
   symbolScope: 'All Exness Markets',
   maxOpenTrades: 5,
   maxDailyLoss: '-5%',
+  enableTakeProfit: true,
   takeProfitPips: 25,
   stopLossPips: 25,
   useTrendFilter: true,

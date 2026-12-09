@@ -768,6 +768,233 @@ class TestMT5Bridge(unittest.TestCase):
         finally:
             self.mock_mt5.copy_rates_from_pos = orig_copy
 
+    def test_16_forex_gold_pip_precision_no_tp_and_stops_level(self) -> None:
+        # Gold XAUUSDm (2 digits, point=0.01 -> 1 pip = 0.10): 1 pip SL & 100 pip TP
+        code_g, res_g = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={
+                "symbol": "XAUUSDm",
+                "side": "BUY",
+                "lots": 0.10,
+                "sl_pips": 1,
+                "tp_pips": 100,
+                "expected_mode": "DEMO",
+                "client_order_id": "gold-1-100",
+            },
+        )
+        self.assertEqual(code_g, 200)
+        self.assertAlmostEqual(res_g["entry_price"], 2655.07, places=2)
+        self.assertAlmostEqual(res_g["sl"], 2654.97, places=2)
+        self.assertAlmostEqual(res_g["tp"], 2665.07, places=2)
+
+        # Forex EURUSDm (5 digits, point=0.00001 -> 1 pip = 0.0001) with TP OFF (tp_pips=0)
+        code_fx, res_fx = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={
+                "symbol": "EURUSDm",
+                "side": "SELL",
+                "lots": 0.10,
+                "sl_pips": 50,
+                "tp_pips": 0,
+                "expected_mode": "DEMO",
+                "client_order_id": "fx-50-notp",
+            },
+        )
+        self.assertEqual(code_fx, 200)
+        self.assertAlmostEqual(res_fx["entry_price"], 1.16750, places=5)
+        self.assertAlmostEqual(res_fx["sl"], 1.17250, places=5)
+        self.assertEqual(res_fx["tp"], 0.0)
+
+        # Broker minimum stops_level check rejects too-close SL without silently altering SL
+        orig_stops = self.mock_mt5.symbols["XAUUSDm"].trade_stops_level
+        try:
+            self.mock_mt5.symbols["XAUUSDm"].trade_stops_level = 30
+            code_bad, res_bad = self._req(
+                "/api/mt5/order",
+                method="POST",
+                body={
+                    "symbol": "XAUUSDm",
+                    "side": "BUY",
+                    "lots": 0.10,
+                    "sl_pips": 1,
+                    "tp_pips": 50,
+                    "expected_mode": "DEMO",
+                    "client_order_id": "gold-tight-stop",
+                },
+            )
+            self.assertEqual(code_bad, 400)
+            self.assertEqual(res_bad["retcode"], br.TRADE_RETCODE_INVALID_STOPS)
+        finally:
+            self.mock_mt5.symbols["XAUUSDm"].trade_stops_level = orig_stops
+
+    def test_17_position_specs_net_profit_modify_stops_never_worsen_and_real_safety(self) -> None:
+        # 1. Symbols expose tick_value, tick_value_profit, and trade_stops_level
+        self.mock_mt5.symbols["XAUUSDm"].trade_tick_value = 1.0
+        self.mock_mt5.symbols["XAUUSDm"].trade_tick_value_profit = 1.0
+        self.mock_mt5.symbols["XAUUSDm"].trade_stops_level = 15
+        code_s, data_s = self._req("/api/mt5/symbols?symbols=XAUUSDm,EURUSDm")
+        self.assertEqual(code_s, 200)
+        gold_spec = [s for s in data_s["symbols"] if s["symbol"] == "XAUUSDm"][0]
+        self.assertEqual(gold_spec["tick_value_profit"], 1.0)
+        self.assertEqual(gold_spec["trade_stops_level"], 15)
+
+        # 2. Positions expose swap, commission, and net_profit
+        code_buy, res_buy = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={
+                "symbol": "XAUUSDm",
+                "side": "BUY",
+                "lots": 0.10,
+                "sl_pips": 25,
+                "tp_pips": 60,
+                "expected_mode": "DEMO",
+                "client_order_id": "prot-buy-1",
+            },
+        )
+        self.assertEqual(code_buy, 200)
+        ticket_buy = res_buy["position_ticket"]
+
+        code_sell, res_sell = self._req(
+            "/api/mt5/order",
+            method="POST",
+            body={
+                "symbol": "EURUSDm",
+                "side": "SELL",
+                "lots": 0.10,
+                "sl_pips": 25,
+                "tp_pips": 60,
+                "expected_mode": "DEMO",
+                "client_order_id": "prot-sell-1",
+            },
+        )
+        self.assertEqual(code_sell, 200)
+        ticket_sell = res_sell["position_ticket"]
+
+        # Inject swap & commission and move price favourably in mock MT5
+        for p in self.mock_mt5.positions:
+            if p.ticket == ticket_buy:
+                p.profit = 18.50
+                p.swap = -0.80
+                p.commission = -0.70
+        self.mock_mt5.symbols["XAUUSDm"].bid = 2657.07
+        self.mock_mt5.symbols["XAUUSDm"].ask = 2657.27
+
+        code_pos, pos_data = self._req("/api/mt5/positions")
+        self.assertEqual(code_pos, 200)
+        buy_pos = [p for p in pos_data["positions"] if p["ticket"] == ticket_buy][0]
+        self.assertAlmostEqual(buy_pos["swap"], -0.80, places=2)
+        self.assertAlmostEqual(buy_pos["commission"], -0.70, places=2)
+        self.assertAlmostEqual(buy_pos["net_profit"], 17.00, places=2)
+
+        # 3. Valid forward SL move on BUY works and preserves TP
+        code_mod_ok, res_mod_ok = self._req(
+            "/api/mt5/position/modify",
+            method="POST",
+            body={
+                "ticket": ticket_buy,
+                "sl": 2655.30,
+                "tp": res_buy["tp"],
+                "expected_mode": "DEMO",
+                "never_worsen": True,
+            },
+        )
+        self.assertEqual(code_mod_ok, 200)
+        self.assertAlmostEqual(res_mod_ok["sl"], 2655.30, places=2)
+        self.assertAlmostEqual(res_mod_ok["tp"], res_buy["tp"], places=2)
+
+        # 4. Never move BUY SL backwards (never_worsen=True) -> rejected 400
+        code_back, _ = self._req(
+            "/api/mt5/position/modify",
+            method="POST",
+            body={
+                "ticket": ticket_buy,
+                "sl": 2654.00,
+                "tp": res_buy["tp"],
+                "expected_mode": "DEMO",
+                "never_worsen": True,
+            },
+        )
+        self.assertEqual(code_back, 400)
+
+        # 5. Minimum stops_level check on modify rejects SL too close to bid
+        code_tight, res_tight = self._req(
+            "/api/mt5/position/modify",
+            method="POST",
+            body={
+                "ticket": ticket_buy,
+                "sl": 2657.00,  # 0.07 from bid 2657.07 < 15*0.01 (0.15)
+                "tp": res_buy["tp"],
+                "expected_mode": "DEMO",
+                "never_worsen": True,
+            },
+        )
+        self.assertEqual(code_tight, 400)
+        self.assertEqual(res_tight["retcode"], br.TRADE_RETCODE_INVALID_STOPS)
+
+        # 6. Valid forward SL move on SELL works (moves SL downward toward profit)
+        self.mock_mt5.symbols["EURUSDm"].bid = 1.16450
+        self.mock_mt5.symbols["EURUSDm"].ask = 1.16460
+        code_sell_mod, res_sell_mod = self._req(
+            "/api/mt5/position/modify",
+            method="POST",
+            body={
+                "ticket": ticket_sell,
+                "sl": 1.16740,
+                "tp": res_sell["tp"],
+                "expected_mode": "DEMO",
+                "never_worsen": True,
+            },
+        )
+        self.assertEqual(code_sell_mod, 200)
+        self.assertAlmostEqual(res_sell_mod["sl"], 1.16740, places=5)
+
+        # Attempting to widen SELL SL upwards -> rejected 400
+        code_sell_widen, _ = self._req(
+            "/api/mt5/position/modify",
+            method="POST",
+            body={
+                "ticket": ticket_sell,
+                "sl": 1.16850,
+                "tp": res_sell["tp"],
+                "expected_mode": "DEMO",
+                "never_worsen": True,
+            },
+        )
+        self.assertEqual(code_sell_widen, 400)
+
+        # 7. REAL safety guard blocks position modify/close without confirm_real=True
+        orig_mode = self.mock_mt5.account.trade_mode
+        try:
+            self.mock_mt5.account.trade_mode = br.ACCOUNT_TRADE_MODE_REAL
+            code_real_block, _ = self._req(
+                "/api/mt5/position/close",
+                method="POST",
+                body={
+                    "ticket": ticket_buy,
+                    "expected_mode": "REAL",
+                    "confirm_real": False,
+                },
+            )
+            self.assertEqual(code_real_block, 403)
+        finally:
+            self.mock_mt5.account.trade_mode = orig_mode
+
+        # 8. Valid Quick TP full position close succeeds
+        code_cls, res_cls = self._req(
+            "/api/mt5/position/close",
+            method="POST",
+            body={
+                "ticket": ticket_buy,
+                "expected_mode": "DEMO",
+                "comment": "ExnessMT5-QuickTP",
+            },
+        )
+        self.assertEqual(code_cls, 200)
+        self.assertEqual(res_cls["status"], "closed")
+
 
 if __name__ == "__main__":
     unittest.main()

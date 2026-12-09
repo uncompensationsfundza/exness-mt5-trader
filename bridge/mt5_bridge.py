@@ -658,6 +658,11 @@ class MT5BridgeService:
                         "digits": digits,
                         "point": point,
                         "tick_size": tick_size,
+                        "tick_value": float(_attr(s, "trade_tick_value", 0.0) or 0.0),
+                        "tick_value_profit": float(
+                            _attr(s, "trade_tick_value_profit", _attr(s, "trade_tick_value", 0.0)) or 0.0
+                        ),
+                        "trade_stops_level": int(_attr(s, "trade_stops_level", 0) or 0),
                         "volume_min": float(_attr(s, "volume_min", 0.01) or 0.01),
                         "volume_max": float(_attr(s, "volume_max", 100.0) or 100.0),
                         "volume_step": float(_attr(s, "volume_step", 0.01) or 0.01),
@@ -783,6 +788,9 @@ class MT5BridgeService:
             positions: List[Dict[str, Any]] = []
             for p in raw:
                 p_type = int(_attr(p, "type", ORDER_TYPE_BUY))
+                raw_profit = float(_attr(p, "profit", 0.0) or 0.0)
+                raw_swap = float(_attr(p, "swap", 0.0) or 0.0)
+                raw_commission = float(_attr(p, "commission", 0.0) or 0.0)
                 positions.append(
                     {
                         "ticket": int(_attr(p, "ticket", 0)),
@@ -793,8 +801,10 @@ class MT5BridgeService:
                         "current_price": float(_attr(p, "price_current", 0.0)),
                         "sl": float(_attr(p, "sl", 0.0)),
                         "tp": float(_attr(p, "tp", 0.0)),
-                        "profit": round(float(_attr(p, "profit", 0.0)), 2),
-                        "swap": round(float(_attr(p, "swap", 0.0)), 2),
+                        "profit": round(raw_profit, 2),
+                        "swap": round(raw_swap, 2),
+                        "commission": round(raw_commission, 2),
+                        "net_profit": round(raw_profit + raw_swap + raw_commission, 2),
                         "time": int(_attr(p, "time", 0)),
                         "comment": str(_attr(p, "comment", "")),
                     }
@@ -1062,6 +1072,35 @@ class MT5BridgeService:
             )
             return 200, exec_payload
 
+    def _check_account_safety(self, payload: Dict[str, Any]) -> Optional[Tuple[int, Dict[str, Any]]]:
+        acct = self._mt5.account_info()
+        term = self._mt5.terminal_info()
+        if acct is None or term is None:
+            return 503, {"error": "MT5 account or terminal info unavailable"}
+
+        actual_mode = _account_mode_label(_attr(acct, "trade_mode"))
+        if "expected_mode" in payload and payload.get("expected_mode"):
+            expected_mode = str(payload.get("expected_mode", "")).strip().upper()
+            if actual_mode == "UNKNOWN":
+                return 403, {"error": "Refusing action: MT5 account mode (DEMO/REAL) is uncertain"}
+            if expected_mode != actual_mode:
+                return 403, {
+                    "error": f"Mode mismatch blocked: UI expects {expected_mode}, MT5 account is {actual_mode}"
+                }
+
+        if actual_mode == "REAL" and ("confirm_real" in payload or "expected_mode" in payload):
+            if not bool(payload.get("confirm_real", False)):
+                return 403, {
+                    "error": "Explicit user confirmation required before managing positions on a REAL account"
+                }
+
+        if not bool(_attr(term, "trade_allowed", False)) or not bool(
+            _attr(acct, "trade_allowed", False)
+        ):
+            return 403, {"error": "AutoTrading or account trading is disabled in MT5 terminal"}
+
+        return None
+
     def modify_position(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         if not self.ensure_connected():
             return 503, {"error": self._last_error or "MT5 not connected"}
@@ -1072,19 +1111,69 @@ class MT5BridgeService:
         except (TypeError, ValueError):
             return 400, {"error": "Invalid ticket, sl, or tp value"}
 
+        never_worsen = bool(payload.get("never_worsen", False))
+
         with self._lock:
+            safety_err = self._check_account_safety(payload)
+            if safety_err is not None:
+                return safety_err
+
             positions = self._mt5.positions_get(ticket=ticket) or []
             if not positions:
                 return 404, {"error": f"Position ticket {ticket} not found"}
             pos = positions[0]
             symbol = str(_attr(pos, "symbol", ""))
+            p_type = int(_attr(pos, "type", ORDER_TYPE_BUY))
+            existing_sl = float(_attr(pos, "sl", 0.0) or 0.0)
             sym = self._mt5.symbol_info(symbol)
+            if sym is None:
+                return 404, {"error": f"Symbol info unavailable for {symbol}"}
+            tick = self._mt5.symbol_info_tick(symbol)
+            bid = float(_attr(tick, "bid", _attr(sym, "bid", 0.0)) or 0.0)
+            ask = float(_attr(tick, "ask", _attr(sym, "ask", 0.0)) or 0.0)
+
             digits = int(_attr(sym, "digits", 5) or 5)
             point = float(_attr(sym, "point", 0.00001) or 0.00001)
             tick_size = float(_attr(sym, "trade_tick_size", point) or point)
+            stops_level = int(_attr(sym, "trade_stops_level", 0) or 0)
+            min_stop_dist = stops_level * point
 
             norm_sl = _normalize_price(sl, tick_size, digits) if sl > 0 else 0.0
             norm_tp = _normalize_price(tp, tick_size, digits) if tp > 0 else 0.0
+
+            ref_price = bid if p_type == ORDER_TYPE_BUY else ask
+            if norm_sl > 0 and ref_price > 0:
+                if p_type == ORDER_TYPE_BUY and norm_sl >= ref_price:
+                    return 400, {
+                        "error": f"Invalid BUY Stop Loss {norm_sl}: must remain below bid {ref_price}",
+                        "retcode": TRADE_RETCODE_INVALID_STOPS,
+                    }
+                if p_type == ORDER_TYPE_SELL and norm_sl <= ref_price:
+                    return 400, {
+                        "error": f"Invalid SELL Stop Loss {norm_sl}: must remain above ask {ref_price}",
+                        "retcode": TRADE_RETCODE_INVALID_STOPS,
+                    }
+                if min_stop_dist > 0 and abs(ref_price - norm_sl) + 1e-12 < min_stop_dist:
+                    return 400, {
+                        "error": f"Stop Loss too close to market (min {stops_level} points)",
+                        "retcode": TRADE_RETCODE_INVALID_STOPS,
+                    }
+
+            if norm_tp > 0 and ref_price > 0 and min_stop_dist > 0:
+                if abs(norm_tp - ref_price) + 1e-12 < min_stop_dist:
+                    return 400, {
+                        "error": f"Take Profit too close to market (min {stops_level} points)",
+                        "retcode": TRADE_RETCODE_INVALID_STOPS,
+                    }
+
+            if never_worsen:
+                if existing_sl > 0 and norm_sl == 0:
+                    return 400, {"error": "Refusing to remove existing Stop Loss protection"}
+                if existing_sl > 0 and norm_sl > 0:
+                    if p_type == ORDER_TYPE_BUY and norm_sl <= existing_sl:
+                        return 400, {"error": "Refusing to move BUY Stop Loss backwards or increase risk"}
+                    if p_type == ORDER_TYPE_SELL and norm_sl >= existing_sl:
+                        return 400, {"error": "Refusing to move SELL Stop Loss backwards or increase risk"}
 
             req = {
                 "action": TRADE_ACTION_SLTP,
@@ -1111,6 +1200,10 @@ class MT5BridgeService:
             return 400, {"error": "Invalid position ticket"}
 
         with self._lock:
+            safety_err = self._check_account_safety(payload)
+            if safety_err is not None:
+                return safety_err
+
             positions = self._mt5.positions_get(ticket=ticket) or []
             if not positions:
                 return 404, {"error": f"Open position #{ticket} not found"}
@@ -1138,7 +1231,7 @@ class MT5BridgeService:
                 "price": close_price,
                 "deviation": 20,
                 "magic": 202604,
-                "comment": "ExnessMT5Trader-Close",
+                "comment": str(payload.get("comment", "ExnessMT5Trader-Close"))[:31],
                 "type_time": ORDER_TIME_GTC,
                 "type_filling": _resolve_filling_mode(sym),
             }
