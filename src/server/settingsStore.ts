@@ -9,11 +9,16 @@ import {
   TradingMode,
   TradingSettings,
   TradingStrategy,
+  TrendPullbackConfig,
 } from '../types/trading';
 import {
   DEFAULT_PIVOT_ENGULFING_CONFIG,
   validatePivotEngulfingConfig,
 } from '../services/pivotEngulfingStrategy';
+import {
+  DEFAULT_TREND_PULLBACK_CONFIG,
+  validateTrendPullbackConfig,
+} from '../services/trendPullbackStrategy';
 import {
   DEFAULT_EQUITY_KILL_SWITCH,
   DEFAULT_FAST_PROFIT_PROTECTION,
@@ -35,6 +40,7 @@ export interface PersistedAppSettings {
   disabledSymbols: string[];
   preferredAccountMode: 'DEMO' | 'REAL';
   pivotEngulfing: PivotEngulfingConfig;
+  trendPullback: TrendPullbackConfig;
   equityKillSwitch: EquityKillSwitchConfig;
   fastProfitProtection: FastProfitProtectionConfig;
 }
@@ -66,6 +72,7 @@ const VALID_STRATEGIES: readonly TradingStrategy[] = [
   'Breakout',
   'Scalping',
   'Pivot Engulfing',
+  'Trend-Pullback Confluence',
 ];
 const VALID_TIMEFRAMES: readonly Timeframe[] = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 const VALID_RISK_VALUES = ['0.5%', '1%', '2%', '3%', '5%'] as const;
@@ -105,6 +112,10 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
     pivotEngulfing: {
       ...DEFAULT_PIVOT_ENGULFING_CONFIG,
       tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
+    },
+    trendPullback: {
+      ...DEFAULT_TREND_PULLBACK_CONFIG,
+      tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
     },
     equityKillSwitch: { ...DEFAULT_EQUITY_KILL_SWITCH },
     fastProfitProtection: { ...DEFAULT_FAST_PROFIT_PROTECTION },
@@ -362,6 +373,21 @@ export function validatePersistedSettings(raw: unknown): {
     }
   }
 
+  let trendPullback = defaults.trendPullback;
+  if (raw.trendPullback !== undefined) {
+    if (isPlainObject(raw.trendPullback)) {
+      const checkedTp = validateTrendPullbackConfig(raw.trendPullback);
+      trendPullback = checkedTp.normalized;
+      for (const [k, msg] of Object.entries(checkedTp.errors)) {
+        errors.push(`Invalid trendPullback.${k}: ${msg}`);
+        warnings.push(`Invalid trendPullback.${k}: ${msg}`);
+      }
+    } else {
+      warnings.push('Invalid trendPullback object; using defaults');
+      errors.push('Invalid trendPullback payload');
+    }
+  }
+
   let equityKillSwitch = defaults.equityKillSwitch;
   if (raw.equityKillSwitch !== undefined) {
     if (isPlainObject(raw.equityKillSwitch)) {
@@ -396,6 +422,7 @@ export function validatePersistedSettings(raw: unknown): {
   const hasAnyRecognizedField =
     isPlainObject(raw.settings) ||
     isPlainObject(raw.pivotEngulfing) ||
+    isPlainObject(raw.trendPullback) ||
     isPlainObject(raw.equityKillSwitch) ||
     isPlainObject(raw.fastProfitProtection) ||
     raw.manualLots !== undefined ||
@@ -421,6 +448,7 @@ export function validatePersistedSettings(raw: unknown): {
       disabledSymbols,
       preferredAccountMode,
       pivotEngulfing,
+      trendPullback,
       equityKillSwitch,
       fastProfitProtection,
     },

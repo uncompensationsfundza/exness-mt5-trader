@@ -637,6 +637,10 @@ class MT5BridgeService:
                     }
                 )
                 spread_pips = round((ask - bid) / (point * 10.0), 1) if (point > 0 and ask >= bid) else 0.0
+                if point > 0 and ask >= bid > 0.0:
+                    spread_points = int(round((ask - bid) / point))
+                else:
+                    spread_points = int(_attr(s, "spread", 0) or 0)
 
                 session_open = float(_attr(s, "session_open", 0.0) or 0.0)
                 raw_pct = _attr(s, "price_change", None)
@@ -668,6 +672,7 @@ class MT5BridgeService:
                         "volume_step": float(_attr(s, "volume_step", 0.01) or 0.01),
                         "contract_size": float(_attr(s, "trade_contract_size", 100000.0) or 100000.0),
                         "spread_pips": spread_pips,
+                        "spread_points": spread_points,
                         "bid": round(bid, digits),
                         "ask": round(ask, digits),
                         "tick_time": tick_time,

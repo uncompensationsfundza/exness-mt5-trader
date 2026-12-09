@@ -4,13 +4,20 @@ import {
   PivotEngulfingSignal,
   StrategyEvaluationResult,
 } from '../services/pivotEngulfingStrategy';
+import {
+  TrendPullbackEvaluationResult,
+  TrendPullbackSignal,
+} from '../services/trendPullbackStrategy';
 import { GoldBarsIcon } from './ExnessLogo';
+
+type PlottedStrategySignal = PivotEngulfingSignal | TrendPullbackSignal;
 
 interface CandlestickChartProps {
   market: MarketSymbol;
   timeframe: Timeframe;
   openTrades: OpenTrade[];
   pivotEngulfingEvaluation?: StrategyEvaluationResult | null;
+  trendPullbackEvaluation?: TrendPullbackEvaluationResult | null;
 }
 
 export const CandlestickChart: React.FC<CandlestickChartProps> = ({
@@ -18,6 +25,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   timeframe,
   openTrades,
   pivotEngulfingEvaluation = null,
+  trendPullbackEvaluation = null,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -39,19 +47,25 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       ? candles[selectedIdx]
       : lastCandle;
   const symbolTrades = openTrades.filter((t) => t.symbol === market.symbol);
-  const signalsByBar = new Map<number, PivotEngulfingSignal>();
+  const signalsByBar = new Map<number, PlottedStrategySignal>();
   if (pivotEngulfingEvaluation) {
     for (const sig of pivotEngulfingEvaluation.signals) {
       if (sig.markerShape !== 'NONE') {
         signalsByBar.set(sig.barIndex, sig);
       }
     }
+  } else if (trendPullbackEvaluation) {
+    for (const sig of trendPullbackEvaluation.signals) {
+      if (sig.markerShape !== 'NONE') {
+        signalsByBar.set(sig.barIndex, sig);
+      }
+    }
   }
-  const hoveredSignal: PivotEngulfingSignal | undefined =
+  const hoveredSignal: PlottedStrategySignal | undefined =
     hoverIdx !== null ? signalsByBar.get(hoverIdx) : undefined;
-  const selectedSignal: PivotEngulfingSignal | undefined =
+  const selectedSignal: PlottedStrategySignal | undefined =
     selectedIdx !== null ? signalsByBar.get(selectedIdx) : undefined;
-  const inspectedSignal: PivotEngulfingSignal | undefined = selectedSignal ?? hoveredSignal;
+  const inspectedSignal: PlottedStrategySignal | undefined = selectedSignal ?? hoveredSignal;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -107,12 +121,18 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     // Compute min/max price across valid OHLC candles & EMA
     let minPrice = Infinity;
     let maxPrice = -Infinity;
-    for (const c of candles) {
+    for (let idx = 0; idx < candles.length; idx++) {
+      const c = candles[idx];
       if (Number.isFinite(c.low) && c.low > 0 && c.low < minPrice) minPrice = c.low;
       if (Number.isFinite(c.high) && c.high > 0 && c.high > maxPrice) maxPrice = c.high;
       if (Number.isFinite(c.ema200) && c.ema200 > 0) {
         if (c.ema200 < minPrice) minPrice = c.ema200;
         if (c.ema200 > maxPrice) maxPrice = c.ema200;
+      }
+      const tpEma = trendPullbackEvaluation?.series.ema200Series[idx];
+      if (typeof tpEma === 'number' && Number.isFinite(tpEma) && tpEma > 0) {
+        if (tpEma < minPrice) minPrice = tpEma;
+        if (tpEma > maxPrice) maxPrice = tpEma;
       }
     }
     if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice)) {
@@ -244,6 +264,62 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       if (latestPivot) {
         const pivotLines: Array<{ label: string; val: number; color: string }> = [
           { label: `${pivotEngulfingEvaluation.config.pivotTimeframe} P`, val: latestPivot.p, color: 'rgba(250, 204, 21, 0.55)' },
+          { label: 'R1', val: latestPivot.r1, color: 'rgba(45, 212, 191, 0.45)' },
+          { label: 'S1', val: latestPivot.s1, color: 'rgba(251, 113, 133, 0.45)' },
+        ];
+        for (const pl of pivotLines) {
+          const py = priceToY(pl.val);
+          if (py >= padTop && py <= padTop + plotH) {
+            ctx.save();
+            ctx.setLineDash([4, 4]);
+            ctx.strokeStyle = pl.color;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(padLeft, py);
+            ctx.lineTo(padLeft + plotW, py);
+            ctx.stroke();
+            ctx.restore();
+            ctx.fillStyle = pl.color;
+            ctx.font = '600 9px "IBM Plex Mono", monospace';
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(pl.label, padLeft + plotW - 4, py - 2);
+          }
+        }
+      }
+    } else if (trendPullbackEvaluation) {
+      // EMA 200 (configurable period) curve from Trend-Pullback Confluence evaluation
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2.4;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      let startedTpEma = false;
+      trendPullbackEvaluation.series.ema200Series.forEach((val, idx) => {
+        if (!Number.isFinite(val) || val <= 0 || idx >= candles.length) return;
+        const x = padLeft + idx * stepX + stepX / 2;
+        const y = priceToY(val);
+        if (!startedTpEma) {
+          ctx.moveTo(x, y);
+          startedTpEma = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      });
+      if (startedTpEma) {
+        ctx.stroke();
+      }
+
+      // Latest causal Pivot Levels (P, R1, S1) used for Nearest Pivot SL / Pivot-Snapped TP
+      const latestPivot = [...trendPullbackEvaluation.series.pivotSeries]
+        .reverse()
+        .find((p) => p !== null);
+      if (latestPivot) {
+        const pivotLines: Array<{ label: string; val: number; color: string }> = [
+          {
+            label: `${trendPullbackEvaluation.config.pivotTimeframe} P`,
+            val: latestPivot.p,
+            color: 'rgba(250, 204, 21, 0.55)',
+          },
           { label: 'R1', val: latestPivot.r1, color: 'rgba(45, 212, 191, 0.45)' },
           { label: 'S1', val: latestPivot.s1, color: 'rgba(251, 113, 133, 0.45)' },
         ];
@@ -416,7 +492,18 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       }
       ctx.restore();
     }
-  }, [candles, market, size, hoverIdx, selectedIdx, mousePos, lastCandle, symbolTrades, pivotEngulfingEvaluation]);
+  }, [
+    candles,
+    market,
+    size,
+    hoverIdx,
+    selectedIdx,
+    mousePos,
+    lastCandle,
+    symbolTrades,
+    pivotEngulfingEvaluation,
+    trendPullbackEvaluation,
+  ]);
 
   const mapClientXToBarIndex = (clientX: number, rectLeft: number): number | null => {
     if (candles.length === 0) return null;
@@ -606,6 +693,66 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               Pivots: {pivotEngulfingEvaluation.config.pivotTimeframe}
             </span>
           </div>
+        ) : trendPullbackEvaluation ? (
+          (() => {
+            const defaultBar1Idx = trendPullbackEvaluation.config.assumeLatestCandleForming
+              ? Math.max(0, candles.length - 2)
+              : Math.max(0, candles.length - 1);
+            const refBar1Idx =
+              hoverIdx !== null && hoverIdx >= 0 && hoverIdx < candles.length
+                ? hoverIdx
+                : selectedIdx !== null && selectedIdx >= 0 && selectedIdx < candles.length
+                ? selectedIdx
+                : defaultBar1Idx;
+            const emaVal = trendPullbackEvaluation.series.ema200Series[refBar1Idx];
+            const rsi2Val =
+              refBar1Idx > 0 ? trendPullbackEvaluation.series.rsiSeries[refBar1Idx - 1] : NaN;
+            const macd1Val = trendPullbackEvaluation.series.macdMainSeries[refBar1Idx];
+            const macdSig1Val = trendPullbackEvaluation.series.macdSignalSeries[refBar1Idx];
+            const tpCfg = trendPullbackEvaluation.config;
+            return (
+              <div className="pointer-events-none absolute left-3 bottom-8 flex flex-wrap items-center gap-2.5 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[11px] font-medium text-slate-200 shadow-sm">
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-4 h-1 rounded-full bg-yellow-400 inline-block" />
+                  <span>EMA {tpCfg.emaPeriod}:</span>
+                  <span className="font-mono-num text-yellow-300">
+                    {Number.isFinite(emaVal) ? fmt(emaVal) : '—'}
+                  </span>
+                </span>
+                <span className="text-slate-300 font-mono-num">
+                  RSI({tpCfg.rsiPeriod})[2]:{' '}
+                  <span className="text-sky-300">
+                    {Number.isFinite(rsi2Val) ? rsi2Val.toFixed(1) : '—'}
+                  </span>
+                </span>
+                <span className="text-slate-300 font-mono-num">
+                  MACD({tpCfg.macdFastPeriod},{tpCfg.macdSlowPeriod},{tpCfg.macdSignalPeriod}):{' '}
+                  <span
+                    className={
+                      Number.isFinite(macd1Val) && Number.isFinite(macdSig1Val)
+                        ? macd1Val > macdSig1Val
+                          ? 'text-emerald-300'
+                          : 'text-rose-300'
+                        : 'text-slate-400'
+                    }
+                  >
+                    {Number.isFinite(macd1Val) && Number.isFinite(macdSig1Val)
+                      ? macd1Val > macdSig1Val
+                        ? 'Bull'
+                        : 'Bear'
+                      : '—'}
+                  </span>
+                </span>
+                <span className="text-slate-400">
+                  Pivots: {tpCfg.pivotTimeframe}
+                  {tpCfg.enableSessionFilter
+                    ? ` · ${String(tpCfg.startHour).padStart(2, '0')}:00–${String(tpCfg.endHour).padStart(2, '0')}:00`
+                    : ''}
+                  {tpCfg.enableSpreadFilter ? ` · MaxSpread ${tpCfg.maxSpreadPoints}pts` : ''}
+                </span>
+              </div>
+            );
+          })()
         ) : (
           <div className="pointer-events-none absolute left-3 bottom-8 flex items-center gap-2 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-xs font-medium text-slate-200 shadow-sm">
             <span className="w-5 h-1.5 rounded-full bg-yellow-400 inline-block" />

@@ -19,7 +19,8 @@ export type TradingStrategy =
   | 'EMA Cross'
   | 'Breakout'
   | 'Scalping'
-  | 'Pivot Engulfing';
+  | 'Pivot Engulfing'
+  | 'Trend-Pullback Confluence';
 
 export type TradingMode = 'Live Trading' | 'Demo Simulation' | 'Conservative';
 
@@ -46,6 +47,7 @@ export interface MarketSymbol {
   pipSize: number; // e.g. 0.10 for XAUUSDm, 0.0001 for EURUSDm, 1.0 for BTCUSDm
   contractSize: number;
   spreadPips: number;
+  spreadPoints?: number;
   confluenceScore: number; // out of 9
   bias: MarketBias;
   bid: number;
@@ -169,6 +171,7 @@ export interface BridgeStatus {
   company: string;
   reconnectAttempts: number;
   lastError: string | null;
+  serverTime?: number;
 }
 
 export interface PivotEngulfingConfig {
@@ -206,6 +209,42 @@ export interface PivotEngulfingConfig {
    * When true, the final bar in a live array is treated as still forming unless
    * bar.isClosed === true explicitly confirms closure.
    */
+  assumeLatestCandleForming: boolean;
+}
+
+export type TrendPullbackLotMode = 'FIXED_LOTS' | 'RISK_PERCENT';
+
+export interface TrendPullbackConfig {
+  entryTimeframe: StrategyTimeframe;
+  pivotTimeframe: PivotTimeframe;
+  enableSessionFilter: boolean;
+  startHour: number;
+  endHour: number;
+  enableSpreadFilter: boolean;
+  maxSpreadPoints: number;
+  emaPeriod: number;
+  rsiPeriod: number;
+  rsiBuyMax: number;
+  rsiSellMin: number;
+  macdFastPeriod: number;
+  macdSlowPeriod: number;
+  macdSignalPeriod: number;
+  atrPeriod: number;
+  stopLossMethod: StopLossMethod;
+  fixedStopLossPips: number;
+  slAtrBuffer: number;
+  slAtrMultiplier: number;
+  minSlAtr: number;
+  takeProfitMethod: TakeProfitMethod;
+  fixedTakeProfitPips: number;
+  rewardRiskRatio: number;
+  minNetRewardRisk: number;
+  lotSizingMode: TrendPullbackLotMode;
+  fixedLots: number;
+  riskPerTradePct: number;
+  tradingSymbols: string[];
+  allowBuy: boolean;
+  allowSell: boolean;
   assumeLatestCandleForming: boolean;
 }
 

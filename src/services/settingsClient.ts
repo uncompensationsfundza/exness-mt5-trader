@@ -3,6 +3,7 @@ import {
   FastProfitProtectionConfig,
   PivotEngulfingConfig,
   TradingSettings,
+  TrendPullbackConfig,
 } from '../types/trading';
 
 export interface PersistedSettingsPayload {
@@ -15,6 +16,7 @@ export interface PersistedSettingsPayload {
   disabledSymbols: string[];
   preferredAccountMode: 'DEMO' | 'REAL';
   pivotEngulfing?: PivotEngulfingConfig;
+  trendPullback?: TrendPullbackConfig;
   equityKillSwitch?: EquityKillSwitchConfig;
   fastProfitProtection?: FastProfitProtectionConfig;
 }
@@ -162,6 +164,12 @@ export function buildSettingsSnapshotKey(payload: Omit<PersistedSettingsPayload,
       ? {
           ...payload.pivotEngulfing,
           tradingSymbols: [...payload.pivotEngulfing.tradingSymbols].sort(),
+        }
+      : undefined,
+    trendPullback: payload.trendPullback
+      ? {
+          ...payload.trendPullback,
+          tradingSymbols: [...payload.trendPullback.tradingSymbols].sort(),
         }
       : undefined,
     equityKillSwitch: payload.equityKillSwitch ?? undefined,

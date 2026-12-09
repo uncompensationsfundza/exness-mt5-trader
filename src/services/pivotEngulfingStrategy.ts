@@ -962,7 +962,7 @@ function detectCandidateCandleSetup(
   return null;
 }
 
-function estimateTotalCostPriceUnits(
+export function estimateTotalCostPriceUnits(
   costSpec: TradingCostSpec,
   symbol?: string,
   referencePrice?: number
@@ -980,13 +980,23 @@ function estimateTotalCostPriceUnits(
   return spreadPrice + slippageRoundTripPrice + commissionPriceEq;
 }
 
-function computeStopAndTarget(
+export function computeStopAndTarget(
   direction: SignalDirection,
   prev: StrategyBar,
   curr: StrategyBar,
   atr: number,
   pivots: HourlyPivots,
-  config: PivotEngulfingConfig,
+  config: Pick<
+    PivotEngulfingConfig,
+    | 'stopLossMethod'
+    | 'fixedStopLossPips'
+    | 'slAtrBuffer'
+    | 'slAtrMultiplier'
+    | 'minSlAtr'
+    | 'takeProfitMethod'
+    | 'fixedTakeProfitPips'
+    | 'rewardRiskRatio'
+  >,
   costSpec: TradingCostSpec
 ): { stopLoss: number; takeProfit: number; riskDistance: number; rewardDistance: number } {
   const entry = curr.close;
@@ -1473,7 +1483,7 @@ export function evaluatePivotEngulfingStrategy(
   };
 }
 
-function candlesToStrategyBars(
+export function candlesToStrategyBars(
   candles: Candle[],
   timeframe: StrategyTimeframe,
   assumeLatestForming: boolean

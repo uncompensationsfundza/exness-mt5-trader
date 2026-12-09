@@ -122,6 +122,16 @@ export class MT5BridgeClient {
           ? 'Crypto'
           : 'Forex';
 
+      const bid = Number(s.bid ?? 0);
+      const ask = Number(s.ask ?? 0);
+      const spreadPips = Number(s.spread_pips ?? 0);
+      const computedSpreadPoints =
+        s.spread_points !== undefined && Number.isFinite(Number(s.spread_points))
+          ? Number(s.spread_points)
+          : point > 0 && ask >= bid && bid > 0
+          ? Math.round((ask - bid) / point)
+          : Math.round(spreadPips * 10);
+
       return {
         symbol: sym,
         displayName: String(s.description || sym),
@@ -129,11 +139,12 @@ export class MT5BridgeClient {
         decimals: digits,
         pipSize: point * 10,
         contractSize: Number(s.contract_size ?? 100000),
-        spreadPips: Number(s.spread_pips ?? 0),
+        spreadPips,
+        spreadPoints: computedSpreadPoints,
         confluenceScore: 5,
         bias: 'Waiting',
-        bid: Number(s.bid ?? 0),
-        ask: Number(s.ask ?? 0),
+        bid,
+        ask,
         tickTime: Number(s.tick_time ?? 0),
         dayChange: Number(s.day_change ?? 0),
         dayChangePct: Number(s.day_change_pct ?? 0),

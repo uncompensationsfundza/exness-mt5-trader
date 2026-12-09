@@ -314,6 +314,8 @@ class TestMT5Bridge(unittest.TestCase):
         self.assertIn("XAUUSDm", by_name)
         self.assertTrue(by_name["XAUUSDm"]["tradable"])
         self.assertEqual(by_name["XAUUSDm"]["bid"], 2654.87)
+        self.assertEqual(by_name["XAUUSDm"]["spread_points"], 20)
+        self.assertEqual(by_name["EURUSDm"]["spread_points"], 10)
         self.assertFalse(by_name["CLOSEDPAIRm"]["tradable"])
         self.assertIn("disabled", by_name["CLOSEDPAIRm"]["untradable_reason"].lower())
 

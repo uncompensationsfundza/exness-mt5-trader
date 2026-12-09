@@ -55,6 +55,12 @@ import {
   validatePivotEngulfingConfig,
 } from './services/pivotEngulfingStrategy';
 import {
+  DEFAULT_TREND_PULLBACK_CONFIG,
+  evaluateTrendPullbackForMarket,
+  TrendPullbackEvaluationResult,
+  validateTrendPullbackConfig,
+} from './services/trendPullbackStrategy';
+import {
   buildPrioritySymbolRequests,
   isApprovedInstrumentSymbol,
   resolveUniverseFromLiveSymbols,
@@ -95,6 +101,7 @@ import {
   TradingMode,
   TradingSettings,
   TradingStrategy,
+  TrendPullbackConfig,
 } from './types/trading';
 
 function evaluateSelectedStrategy(
@@ -103,8 +110,21 @@ function evaluateSelectedStrategy(
   activePivotConfig: PivotEngulfingConfig,
   trendCandlesMap: Record<string, Candle[]>,
   accountBalance: number,
-  fallbackLots: number
+  fallbackLots: number,
+  activeTrendPullback: TrendPullbackConfig = DEFAULT_TREND_PULLBACK_CONFIG
 ) {
+  if (activeSettings.strategy === 'Trend-Pullback Confluence') {
+    const tpRes = evaluateTrendPullbackForMarket(
+      mkt,
+      activeTrendPullback,
+      accountBalance,
+      fallbackLots
+    );
+    return {
+      ...tpRes,
+      tpPips: activeSettings.enableTakeProfit ? tpRes.tpPips : 0,
+    };
+  }
   if (activeSettings.strategy !== 'Pivot Engulfing') {
     const evalRes = evaluateMarketStrategy(mkt, activeSettings);
     return {
@@ -153,6 +173,16 @@ function computePivotCandleLimits(config: PivotEngulfingConfig): {
   );
   const trendLimit = Math.min(400, Math.max(160, trendWarmup + 60));
   return { entryLimit, trendLimit };
+}
+
+function computeTrendPullbackCandleLimit(config: TrendPullbackConfig): number {
+  const indicatorWarmup = Math.max(
+    config.emaPeriod + 2,
+    config.macdSlowPeriod + config.macdSignalPeriod + 2,
+    config.rsiPeriod + 3,
+    config.atrPeriod + 2
+  );
+  return Math.min(500, Math.max(300, indicatorWarmup + 100));
 }
 
 function formatTimestamp(d: Date): string {
@@ -211,6 +241,10 @@ export function App() {
     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
     tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
   }));
+  const [trendPullback, setTrendPullback] = useState<TrendPullbackConfig>(() => ({
+    ...DEFAULT_TREND_PULLBACK_CONFIG,
+    tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
+  }));
   const [equityKillSwitch, setEquityKillSwitch] = useState<EquityKillSwitchConfig>(() => ({
     ...DEFAULT_EQUITY_KILL_SWITCH,
   }));
@@ -245,6 +279,7 @@ export function App() {
   const selectedSymbolRef = useRef<string>(selectedSymbol);
   const settingsRef = useRef<TradingSettings>(settings);
   const pivotEngulfingRef = useRef<PivotEngulfingConfig>(pivotEngulfing);
+  const trendPullbackRef = useRef<TrendPullbackConfig>(trendPullback);
   const equityKillSwitchRef = useRef<EquityKillSwitchConfig>(equityKillSwitch);
   const fastProfitProtectionRef = useRef<FastProfitProtectionConfig>(fastProfitProtection);
   const pivotTrendCandlesRef = useRef<Record<string, Candle[]>>(pivotTrendCandles);
@@ -269,6 +304,7 @@ export function App() {
   selectedSymbolRef.current = selectedSymbol;
   settingsRef.current = settings;
   pivotEngulfingRef.current = pivotEngulfing;
+  trendPullbackRef.current = trendPullback;
   equityKillSwitchRef.current = equityKillSwitch;
   fastProfitProtectionRef.current = fastProfitProtection;
   pivotTrendCandlesRef.current = pivotTrendCandles;
@@ -427,6 +463,7 @@ export function App() {
       selectedSymbol?: string;
       settings?: TradingSettings;
       pivotEngulfing?: PivotEngulfingConfig;
+      trendPullback?: TrendPullbackConfig;
       disabledSymbols?: string[];
     }) => {
       if (isPollingBridgeRef.current) return;
@@ -435,13 +472,18 @@ export function App() {
       const activeSelectedSymbol = overrides?.selectedSymbol ?? selectedSymbolRef.current;
       const activeSettings = overrides?.settings ?? settingsRef.current;
       const activePivot = overrides?.pivotEngulfing ?? pivotEngulfingRef.current;
-      const fetchTimeframe: Timeframe =
-        activeSettings.strategy === 'Pivot Engulfing'
-          ? activePivot.entryTimeframe
-          : activeSettings.timeframe;
+      const activeTrendPullback = overrides?.trendPullback ?? trendPullbackRef.current;
       const isPivotStrategy = activeSettings.strategy === 'Pivot Engulfing';
+      const isTrendPullbackStrategy = activeSettings.strategy === 'Trend-Pullback Confluence';
+      const fetchTimeframe: Timeframe = isPivotStrategy
+        ? activePivot.entryTimeframe
+        : isTrendPullbackStrategy
+        ? activeTrendPullback.entryTimeframe
+        : activeSettings.timeframe;
       const { entryLimit, trendLimit } = isPivotStrategy
         ? computePivotCandleLimits(activePivot)
+        : isTrendPullbackStrategy
+        ? { entryLimit: computeTrendPullbackCandleLimit(activeTrendPullback), trendLimit: 80 }
         : { entryLimit: 80, trendLimit: 80 };
       const activeCandleLimit = entryLimit;
       const initialDisabledSet = new Set(overrides?.disabledSymbols ?? []);
@@ -590,7 +632,11 @@ export function App() {
             secondaryCandles = await client.getCandles(
               secondarySymbol,
               fetchTimeframe,
-              isPivotStrategy ? Math.min(260, entryLimit) : 40
+              isPivotStrategy
+                ? Math.min(260, entryLimit)
+                : isTrendPullbackStrategy
+                ? entryLimit
+                : 40
             );
             if (
               isPivotStrategy &&
@@ -671,7 +717,8 @@ export function App() {
               activePivot,
               updatedTrendCandles,
               acct.balance,
-              manualLotsRef.current
+              manualLotsRef.current,
+              activeTrendPullback
             );
             return {
               ...enriched,
@@ -705,6 +752,7 @@ export function App() {
             selectedSymbol: string;
             settings: TradingSettings;
             pivotEngulfing: PivotEngulfingConfig;
+            trendPullback: TrendPullbackConfig;
             disabledSymbols: string[];
           }
         | undefined;
@@ -722,6 +770,12 @@ export function App() {
                 ...DEFAULT_PIVOT_ENGULFING_CONFIG,
                 tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
               };
+          const restoredTrendPullback = restored.trendPullback
+            ? validateTrendPullbackConfig(restored.trendPullback).normalized
+            : {
+                ...DEFAULT_TREND_PULLBACK_CONFIG,
+                tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
+              };
           const restoredKillSwitch = restored.equityKillSwitch
             ? validateEquityKillSwitchConfig(restored.equityKillSwitch).normalized
             : { ...DEFAULT_EQUITY_KILL_SWITCH };
@@ -732,12 +786,14 @@ export function App() {
           selectedSymbolRef.current = restored.selectedSymbol;
           settingsRef.current = restored.settings;
           pivotEngulfingRef.current = restoredPivot;
+          trendPullbackRef.current = restoredTrendPullback;
           equityKillSwitchRef.current = restoredKillSwitch;
           fastProfitProtectionRef.current = restoredFastProfit;
           hydratedOverrides = {
             selectedSymbol: restored.selectedSymbol,
             settings: restored.settings,
             pivotEngulfing: restoredPivot,
+            trendPullback: restoredTrendPullback,
             disabledSymbols: restored.disabledSymbols,
           };
 
@@ -749,6 +805,7 @@ export function App() {
             disabledSymbols: restored.disabledSymbols,
             preferredAccountMode: restored.preferredAccountMode,
             pivotEngulfing: restoredPivot,
+            trendPullback: restoredTrendPullback,
             equityKillSwitch: restoredKillSwitch,
             fastProfitProtection: restoredFastProfit,
           });
@@ -756,6 +813,7 @@ export function App() {
           latestPayloadRef.current = {
             ...restored,
             pivotEngulfing: restoredPivot,
+            trendPullback: restoredTrendPullback,
             equityKillSwitch: restoredKillSwitch,
             fastProfitProtection: restoredFastProfit,
           };
@@ -763,6 +821,7 @@ export function App() {
 
           setSettings(restored.settings);
           setPivotEngulfing(restoredPivot);
+          setTrendPullback(restoredTrendPullback);
           setEquityKillSwitch(restoredKillSwitch);
           setFastProfitProtection(restoredFastProfit);
           setManualLots(restored.manualLots);
@@ -781,7 +840,8 @@ export function App() {
                 restoredPivot,
                 {},
                 simBalance,
-                restored.manualLots
+                restored.manualLots,
+                restoredTrendPullback
               );
               return { ...updatedMkt, confluenceScore: evalRes.score, bias: evalRes.bias };
             })
@@ -800,12 +860,14 @@ export function App() {
           if (loaded.restoredFromBackup) {
             appendLog('Recovered saved settings from backup profile', 'warning', 'info');
           } else {
+            const activeTf =
+              restored.settings.strategy === 'Pivot Engulfing'
+                ? restoredPivot.entryTimeframe
+                : restored.settings.strategy === 'Trend-Pullback Confluence'
+                ? restoredTrendPullback.entryTimeframe
+                : restored.settings.timeframe;
             appendLog(
-              `Restored saved settings (${restored.selectedSymbol} · ${
-                restored.settings.strategy === 'Pivot Engulfing'
-                  ? restoredPivot.entryTimeframe
-                  : restored.settings.timeframe
-              } · ${restored.settings.strategy} · ${restored.manualLots.toFixed(2)} lots)`,
+              `Restored saved settings (${restored.selectedSymbol} · ${activeTf} · ${restored.settings.strategy} · ${restored.manualLots.toFixed(2)} lots)`,
               'info',
               'check'
             );
@@ -819,6 +881,7 @@ export function App() {
             disabledSymbols: [],
             preferredAccountMode: 'DEMO',
             pivotEngulfing: DEFAULT_PIVOT_ENGULFING_CONFIG,
+            trendPullback: DEFAULT_TREND_PULLBACK_CONFIG,
             equityKillSwitch: DEFAULT_EQUITY_KILL_SWITCH,
             fastProfitProtection: DEFAULT_FAST_PROFIT_PROTECTION,
           });
@@ -1295,7 +1358,11 @@ export function App() {
     if (!autoTrade) {
       setAutoTrade(true);
       const tfLabel =
-        settings.strategy === 'Pivot Engulfing' ? pivotEngulfing.entryTimeframe : settings.timeframe;
+        settings.strategy === 'Pivot Engulfing'
+          ? pivotEngulfing.entryTimeframe
+          : settings.strategy === 'Trend-Pullback Confluence'
+          ? trendPullback.entryTimeframe
+          : settings.timeframe;
       appendLog(`Auto Trade Armed (${settings.strategy} · ${tfLabel})`, 'success', 'rocket');
     }
   };
@@ -1339,7 +1406,8 @@ export function App() {
           pivotEngulfing,
           pivotTrendCandles,
           bal,
-          manualLots
+          manualLots,
+          trendPullback
         );
         return { ...m, confluenceScore: evalRes.score, bias: evalRes.bias };
       })
@@ -1362,6 +1430,13 @@ export function App() {
     value: PivotEngulfingConfig[K]
   ) => {
     setPivotEngulfing((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const updateTrendPullbackSetting = <K extends keyof TrendPullbackConfig>(
+    key: K,
+    value: TrendPullbackConfig[K]
+  ) => {
+    setTrendPullback((prev) => ({ ...prev, [key]: value }));
   };
 
   const updateKillSwitchSetting = <K extends keyof EquityKillSwitchConfig>(
@@ -1404,6 +1479,11 @@ export function App() {
     [pivotEngulfing]
   );
 
+  const trendPullbackValidation = useMemo(
+    () => validateTrendPullbackConfig(trendPullback),
+    [trendPullback]
+  );
+
   const fastProfitValidation = useMemo(
     () => validateFastProfitProtectionConfig(fastProfitProtection),
     [fastProfitProtection]
@@ -1420,12 +1500,13 @@ export function App() {
           pivotEngulfing,
           pivotTrendCandles,
           bal,
-          manualLots
+          manualLots,
+          trendPullback
         );
         return { ...m, confluenceScore: evalRes.score, bias: evalRes.bias };
       })
     );
-  }, [settings, pivotEngulfing, pivotTrendCandles, simBalance, manualLots]);
+  }, [settings, pivotEngulfing, trendPullback, pivotTrendCandles, simBalance, manualLots]);
 
   const requestSwitchAccountMode = (nextMode: 'DEMO' | 'REAL') => {
     if (nextMode === 'DEMO') {
@@ -1455,6 +1536,7 @@ export function App() {
       disabledSymbols,
       preferredAccountMode: accountMode,
       pivotEngulfing,
+      trendPullback,
       equityKillSwitch,
       fastProfitProtection,
     }),
@@ -1466,6 +1548,7 @@ export function App() {
       disabledSymbols,
       accountMode,
       pivotEngulfing,
+      trendPullback,
       equityKillSwitch,
       fastProfitProtection,
     ]
@@ -1533,6 +1616,20 @@ export function App() {
         if (!check.valid) {
           const firstErr =
             Object.values(check.errors)[0] || 'Fix invalid Pivot Engulfing parameters before saving';
+          setSaveSettingsError(firstErr);
+          if (source === 'manual') {
+            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
+          }
+          return;
+        }
+      }
+
+      if (payload.trendPullback) {
+        const checkTp = validateTrendPullbackConfig(payload.trendPullback);
+        if (!checkTp.valid) {
+          const firstErr =
+            Object.values(checkTp.errors)[0] ||
+            'Fix invalid Trend-Pullback Confluence parameters before saving';
           setSaveSettingsError(firstErr);
           if (source === 'manual') {
             appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
@@ -1682,6 +1779,7 @@ export function App() {
 
     if (
       !pivotValidation.valid ||
+      !trendPullbackValidation.valid ||
       !slTpValidation.valid ||
       !killSwitchValidation.valid ||
       !fastProfitValidation.valid
@@ -1711,6 +1809,7 @@ export function App() {
     currentSettingsPayload,
     currentSnapshotKey,
     pivotValidation.valid,
+    trendPullbackValidation.valid,
     slTpValidation.valid,
     killSwitchValidation.valid,
     fastProfitValidation.valid,
@@ -1757,6 +1856,9 @@ export function App() {
         ).valid &&
         validatePivotEngulfingConfig(
           latestPayloadRef.current.pivotEngulfing ?? DEFAULT_PIVOT_ENGULFING_CONFIG
+        ).valid &&
+        validateTrendPullbackConfig(
+          latestPayloadRef.current.trendPullback ?? DEFAULT_TREND_PULLBACK_CONFIG
         ).valid
       ) {
         flushPersistedSettingsOnUnload(latestPayloadRef.current);
@@ -1769,7 +1871,11 @@ export function App() {
   }, []);
 
   const effectiveChartTimeframe: Timeframe =
-    settings.strategy === 'Pivot Engulfing' ? pivotEngulfing.entryTimeframe : settings.timeframe;
+    settings.strategy === 'Pivot Engulfing'
+      ? pivotEngulfing.entryTimeframe
+      : settings.strategy === 'Trend-Pullback Confluence'
+      ? trendPullback.entryTimeframe
+      : settings.timeframe;
 
   // Immediate chart candle reload whenever user switches currency pair or timeframe in LIVE_MT5
   useEffect(() => {
@@ -1781,9 +1887,12 @@ export function App() {
     const reqSymbol = selectedSymbol;
     const reqTimeframe = effectiveChartTimeframe;
     const isPivotMode = settings.strategy === 'Pivot Engulfing';
+    const isTrendPullbackMode = settings.strategy === 'Trend-Pullback Confluence';
     const trendTf = pivotEngulfing.trendTimeframe;
     const { entryLimit, trendLimit } = isPivotMode
       ? computePivotCandleLimits(pivotEngulfing)
+      : isTrendPullbackMode
+      ? { entryLimit: computeTrendPullbackCandleLimit(trendPullback), trendLimit: 80 }
       : { entryLimit: 80, trendLimit: 80 };
     const candleLimit = entryLimit;
     const targetMarket = marketsRef.current.find((m) => m.symbol === reqSymbol);
@@ -1845,7 +1954,8 @@ export function App() {
               pivotEngulfingRef.current,
               nextTrendMap,
               liveAccountRef.current?.balance ?? simBalance,
-              manualLotsRef.current
+              manualLotsRef.current,
+              trendPullbackRef.current
             );
             return {
               ...enriched,
@@ -1875,6 +1985,7 @@ export function App() {
     effectiveChartTimeframe,
     settings.strategy,
     pivotEngulfing.trendTimeframe,
+    trendPullback.emaPeriod,
     simBalance,
     appendLog,
   ]);
@@ -1909,6 +2020,7 @@ export function App() {
           autoTickCounterRef.current += 1;
           const activeSettings = settingsRef.current;
           const activePivot = pivotEngulfingRef.current;
+          const activeTrendPullback = trendPullbackRef.current;
           const currentOpenTrades = openTradesRef.current;
           if (
             autoTickCounterRef.current % 3 === 0 &&
@@ -1921,7 +2033,8 @@ export function App() {
                 activePivot,
                 pivotTrendCandlesRef.current,
                 liveAccountRef.current?.balance ?? simBalance,
-                manualLotsRef.current
+                manualLotsRef.current,
+                activeTrendPullback
               );
               const alreadyOpen = currentOpenTrades.some((t) => t.symbol === m.symbol);
               if (evalRes.signal && !alreadyOpen) {
@@ -1993,7 +2106,8 @@ export function App() {
             pivotEngulfing,
             pivotTrendCandles,
             simBalance,
-            manualLots
+            manualLots,
+            trendPullback
           );
           return {
             ...enriched,
@@ -2073,7 +2187,35 @@ export function App() {
         autoTickCounterRef.current += 1;
         if (autoTickCounterRef.current % 6 === 0 && openTrades.length < settings.maxOpenTrades) {
           const tradable = markets.filter((m) => m.enabled !== false && m.tradable !== false);
-          if (settings.strategy === 'Pivot Engulfing') {
+          if (settings.strategy === 'Trend-Pullback Confluence') {
+            const evaluated = tradable
+              .map((m) => ({
+                m,
+                evalRes: evaluateTrendPullbackForMarket(m, trendPullback, simBalance, manualLots),
+              }))
+              .find(
+                (item) =>
+                  item.evalRes.signal !== null &&
+                  !openTrades.some((t) => t.symbol === item.m.symbol)
+              );
+            if (evaluated && evaluated.evalRes.signal) {
+              appendLog(
+                `[SIM] Trend-Pullback Confluence Signal: ${evaluated.evalRes.signal} ${evaluated.m.symbol} (${evaluated.evalRes.reason})`,
+                'info',
+                'search'
+              );
+              void executeOrder(
+                evaluated.m.symbol,
+                evaluated.evalRes.signal,
+                evaluated.evalRes.lots,
+                'AUTO',
+                {
+                  slPips: evaluated.evalRes.slPips,
+                  tpPips: settings.enableTakeProfit ? evaluated.evalRes.tpPips : 0,
+                }
+              );
+            }
+          } else if (settings.strategy === 'Pivot Engulfing') {
             const evaluated = tradable
               .map((m) => ({
                 m,
@@ -2139,6 +2281,7 @@ export function App() {
     openTrades,
     settings,
     pivotEngulfing,
+    trendPullback,
     pivotTrendCandles,
     simBalance,
     manualLots,
@@ -2210,6 +2353,25 @@ export function App() {
     activeMarket,
     pivotEngulfing,
     pivotTrendCandles,
+    liveAccount?.balance,
+    simBalance,
+    manualLots,
+  ]);
+
+  const activeTrendPullbackEvaluation = useMemo<TrendPullbackEvaluationResult | null>(() => {
+    if (settings.strategy !== 'Trend-Pullback Confluence' || !activeMarket) {
+      return null;
+    }
+    return evaluateTrendPullbackForMarket(
+      activeMarket,
+      trendPullback,
+      liveAccount?.balance ?? simBalance,
+      manualLots
+    ).evaluation;
+  }, [
+    settings.strategy,
+    activeMarket,
+    trendPullback,
     liveAccount?.balance,
     simBalance,
     manualLots,
@@ -2554,6 +2716,8 @@ export function App() {
                                 const nextTf = e.target.value as Timeframe;
                                 if (settings.strategy === 'Pivot Engulfing') {
                                   updatePivotSetting('entryTimeframe', nextTf);
+                                } else if (settings.strategy === 'Trend-Pullback Confluence') {
+                                  updateTrendPullbackSetting('entryTimeframe', nextTf);
                                 } else {
                                   updateSetting('timeframe', nextTf);
                                 }
@@ -2561,7 +2725,8 @@ export function App() {
                               className="w-[105px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
                             >
                               {(
-                                (settings.strategy === 'Pivot Engulfing'
+                                (settings.strategy === 'Pivot Engulfing' ||
+                                settings.strategy === 'Trend-Pullback Confluence'
                                   ? ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1']
                                   : ['M1', 'M5', 'M15', 'M30', 'H1', 'H4']) as Timeframe[]
                               ).map((tf) => (
@@ -2584,6 +2749,7 @@ export function App() {
                                   'Breakout',
                                   'Scalping',
                                   'Pivot Engulfing',
+                                  'Trend-Pullback Confluence',
                                 ] as TradingStrategy[]
                               ).map((st) => (
                                 <option key={st} value={st}>{st}</option>
@@ -2749,6 +2915,7 @@ export function App() {
                       timeframe={effectiveChartTimeframe}
                       openTrades={openTrades}
                       pivotEngulfingEvaluation={activePivotEvaluation}
+                      trendPullbackEvaluation={activeTrendPullbackEvaluation}
                     />
                   </div>
 
@@ -3093,6 +3260,8 @@ export function App() {
                 settings={settings}
                 pivotEngulfing={pivotEngulfing}
                 pivotValidationErrors={pivotValidation.errors}
+                trendPullback={trendPullback}
+                trendPullbackValidationErrors={trendPullbackValidation.errors}
                 slTpValidationErrors={slTpValidation.errors}
                 equityKillSwitch={equityKillSwitch}
                 killSwitchEvaluation={killSwitchEvaluation}
@@ -3111,6 +3280,7 @@ export function App() {
                 saveError={saveSettingsError}
                 onUpdateSettings={updateSetting}
                 onUpdatePivotEngulfing={updatePivotSetting}
+                onUpdateTrendPullback={updateTrendPullbackSetting}
                 onUpdateKillSwitch={updateKillSwitchSetting}
                 onUpdateFastProfitProtection={updateFastProfitSetting}
                 onConfirmResetKillSwitch={handleConfirmResetKillSwitch}
@@ -3120,6 +3290,30 @@ export function App() {
                     tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
                   });
                   appendLog('Pivot Engulfing parameters reset to defaults', 'info', 'info');
+                }}
+                onResetTrendPullbackDefaults={() => {
+                  setTrendPullback({
+                    ...DEFAULT_TREND_PULLBACK_CONFIG,
+                    tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
+                  });
+                  appendLog('Trend-Pullback Confluence parameters reset to defaults', 'info', 'info');
+                }}
+                onApplyTrendPullbackEaPreset={() => {
+                  setSettings((prev) => ({
+                    ...prev,
+                    strategy: 'Trend-Pullback Confluence',
+                    maxOpenTrades: 2,
+                  }));
+                  setManualLots(0.01);
+                  setTrendPullback({
+                    ...DEFAULT_TREND_PULLBACK_CONFIG,
+                    tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
+                  });
+                  appendLog(
+                    'Applied Trend-Pullback Confluence EA preset (0.01 lots · Max 2 trades · Session 09:00–18:00 · MaxSpread 25 pts)',
+                    'info',
+                    'check'
+                  );
                 }}
                 onChangeManualLots={(nextLots) => {
                   const clamped = Math.max(0.01, Math.min(100, Number(nextLots.toFixed(2))));
@@ -3135,6 +3329,10 @@ export function App() {
                   setPivotEngulfing({
                     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
                     tradingSymbols: [...DEFAULT_PIVOT_ENGULFING_CONFIG.tradingSymbols],
+                  });
+                  setTrendPullback({
+                    ...DEFAULT_TREND_PULLBACK_CONFIG,
+                    tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
                   });
                   setEquityKillSwitch((prev) =>
                     prev.triggered ? prev : { ...DEFAULT_EQUITY_KILL_SWITCH }

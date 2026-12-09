@@ -13,14 +13,14 @@ function buildCandlesWithVolume(
   seedOffset: number
 ): Candle[] {
   const labels: Record<number, string> = {
-    15: '12:00',
-    30: '15:00',
-    45: '18:00',
-    60: '21:00',
-    75: '6 Dec',
-    90: '03:00',
-    105: '06:00',
-    [count - 1]: '09:00',
+    [Math.max(0, count - 105)]: '12:00',
+    [Math.max(0, count - 90)]: '15:00',
+    [Math.max(0, count - 75)]: '18:00',
+    [Math.max(0, count - 60)]: '21:00',
+    [Math.max(0, count - 45)]: '6 Dec',
+    [Math.max(0, count - 30)]: '03:00',
+    [Math.max(0, count - 15)]: '06:00',
+    [count - 1]: '11:00',
   };
 
   const candles: Candle[] = [];
@@ -78,7 +78,7 @@ export const INITIAL_MARKETS: MarketSymbol[] = [
     ask: 1.16770,
     dayChange: 0.00142,
     dayChangePct: 0.12,
-    candles: buildCandlesWithVolume(120, 1.1635, 1.16762, 0.00045, 5, 0.0011, 1),
+    candles: buildCandlesWithVolume(260, 1.1635, 1.16762, 0.00045, 5, 0.0011, 1),
   },
   {
     symbol: 'USDJPYm',
@@ -94,7 +94,7 @@ export const INITIAL_MARKETS: MarketSymbol[] = [
     ask: 150.435,
     dayChange: 0.385,
     dayChangePct: 0.26,
-    candles: buildCandlesWithVolume(120, 149.85, 150.425, 0.065, 3, 0.18, 2),
+    candles: buildCandlesWithVolume(260, 149.85, 150.425, 0.065, 3, 0.18, 2),
   },
   {
     symbol: 'GBPUSDm',
@@ -110,7 +110,7 @@ export const INITIAL_MARKETS: MarketSymbol[] = [
     ask: 1.27490,
     dayChange: 0.00290,
     dayChangePct: 0.23,
-    candles: buildCandlesWithVolume(120, 1.2698, 1.2748, 0.00055, 5, 0.0014, 3),
+    candles: buildCandlesWithVolume(260, 1.2698, 1.2748, 0.00055, 5, 0.0014, 3),
   },
   {
     symbol: 'AUDUSDm',
@@ -126,7 +126,7 @@ export const INITIAL_MARKETS: MarketSymbol[] = [
     ask: 0.64295,
     dayChange: -0.00095,
     dayChangePct: -0.15,
-    candles: buildCandlesWithVolume(120, 0.6442, 0.64285, 0.00038, 5, -0.0009, 4),
+    candles: buildCandlesWithVolume(260, 0.6442, 0.64285, 0.00038, 5, -0.0009, 4),
   },
   {
     symbol: 'USDCADm',
@@ -142,7 +142,7 @@ export const INITIAL_MARKETS: MarketSymbol[] = [
     ask: 1.40851,
     dayChange: -0.00165,
     dayChangePct: -0.12,
-    candles: buildCandlesWithVolume(120, 1.4112, 1.4084, 0.00048, 5, -0.0012, 5),
+    candles: buildCandlesWithVolume(260, 1.4112, 1.4084, 0.00048, 5, -0.0012, 5),
   },
   {
     symbol: 'XAUUSDm',
@@ -158,7 +158,7 @@ export const INITIAL_MARKETS: MarketSymbol[] = [
     ask: 2655.07,
     dayChange: 6.45,
     dayChangePct: 0.24,
-    candles: buildCandlesWithVolume(120, 2641.2, 2654.87, 1.35, 2, 3.6, 6),
+    candles: buildCandlesWithVolume(260, 2641.2, 2654.87, 1.35, 2, 3.6, 6),
   },
 ];
 

@@ -27,6 +27,8 @@ import {
   TradingMode,
   TradingSettings,
   TradingStrategy,
+  TrendPullbackConfig,
+  TrendPullbackLotMode,
 } from '../types/trading';
 import {
   VALID_PIVOT_TIMEFRAMES,
@@ -34,6 +36,7 @@ import {
   VALID_STRATEGY_TIMEFRAMES,
   VALID_TAKE_PROFIT_METHODS,
 } from '../services/pivotEngulfingStrategy';
+import { VALID_LOT_SIZING_MODES } from '../services/trendPullbackStrategy';
 import {
   EquityKillSwitchEvaluation,
   PROFIT_TARGET_BANNER_TEXT,
@@ -51,6 +54,8 @@ interface SettingsViewProps {
   settings: TradingSettings;
   pivotEngulfing: PivotEngulfingConfig;
   pivotValidationErrors: Record<string, string>;
+  trendPullback: TrendPullbackConfig;
+  trendPullbackValidationErrors: Record<string, string>;
   slTpValidationErrors: { takeProfitPips?: string; stopLossPips?: string };
   equityKillSwitch: EquityKillSwitchConfig;
   killSwitchEvaluation: EquityKillSwitchEvaluation;
@@ -77,6 +82,10 @@ interface SettingsViewProps {
     key: K,
     value: PivotEngulfingConfig[K]
   ) => void;
+  onUpdateTrendPullback: <K extends keyof TrendPullbackConfig>(
+    key: K,
+    value: TrendPullbackConfig[K]
+  ) => void;
   onUpdateKillSwitch: <K extends keyof EquityKillSwitchConfig>(
     key: K,
     value: EquityKillSwitchConfig[K]
@@ -87,6 +96,8 @@ interface SettingsViewProps {
   ) => void;
   onConfirmResetKillSwitch: () => void;
   onResetPivotDefaults: () => void;
+  onResetTrendPullbackDefaults: () => void;
+  onApplyTrendPullbackEaPreset: () => void;
   onChangeManualLots: (lots: number) => void;
   onSelectSymbol: (symbol: string) => void;
   onToggleScanner: (enabled: boolean) => void;
@@ -121,6 +132,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   pivotEngulfing,
   pivotValidationErrors,
+  trendPullback,
+  trendPullbackValidationErrors,
   slTpValidationErrors,
   equityKillSwitch,
   killSwitchEvaluation,
@@ -139,10 +152,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   saveError,
   onUpdateSettings,
   onUpdatePivotEngulfing,
+  onUpdateTrendPullback,
   onUpdateKillSwitch,
   onUpdateFastProfitProtection,
   onConfirmResetKillSwitch,
   onResetPivotDefaults,
+  onResetTrendPullbackDefaults,
+  onApplyTrendPullbackEaPreset,
   onChangeManualLots,
   onSelectSymbol,
   onToggleScanner,
@@ -158,9 +174,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     ...Object.values(killSwitchValidationErrors).filter((v): v is string => Boolean(v)),
     ...Object.values(fastProfitValidationErrors).filter((v): v is string => Boolean(v)),
     ...Object.values(pivotValidationErrors).filter((v): v is string => Boolean(v)),
+    ...Object.values(trendPullbackValidationErrors).filter((v): v is string => Boolean(v)),
   ];
   const hasValidationErrors = validationErrorList.length > 0;
   const isPivotStrategySelected = settings.strategy === 'Pivot Engulfing';
+  const isTrendPullbackSelected = settings.strategy === 'Trend-Pullback Confluence';
 
   const formatMoney = (val: number | null) =>
     val === null ? 'Unavailable' : `${val.toFixed(2)} ${accountCurrency}`;
@@ -185,6 +203,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onUpdatePivotEngulfing('tradingSymbols', next);
   };
 
+  const toggleTrendPullbackSymbol = (sym: string) => {
+    if (!isApprovedInstrumentSymbol(sym)) return;
+    const exists = trendPullback.tradingSymbols.some((s) => symbolsMatchCanonical(s, sym));
+    const next = exists
+      ? trendPullback.tradingSymbols.filter((s) => !symbolsMatchCanonical(s, sym))
+      : [...trendPullback.tradingSymbols, sym];
+    onUpdateTrendPullback('tradingSymbols', next);
+  };
+
   const numValue = (raw: string, fallback = 0): number => {
     if (raw.trim() === '') return fallback;
     const parsed = Number(raw);
@@ -194,6 +221,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const inputClass = (field?: string) =>
     `bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
       field && pivotValidationErrors[field]
+        ? 'border-rose-500 focus:border-rose-400'
+        : 'border-[#2f3d54] focus:border-amber-400'
+    }`;
+
+  const tpInputClass = (field?: string) =>
+    `bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+      field && trendPullbackValidationErrors[field]
         ? 'border-rose-500 focus:border-rose-400'
         : 'border-[#2f3d54] focus:border-amber-400'
     }`;
@@ -291,6 +325,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) => onUpdateSettings('strategy', e.target.value as TradingStrategy)}
                 className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-2 text-white focus:outline-none focus:border-amber-400"
               >
+                <option value="Trend-Pullback Confluence">Trend-Pullback Confluence (EA Strategy)</option>
                 <option value="Confluence">Confluence</option>
                 <option value="EMA Cross">EMA Cross</option>
                 <option value="Breakout">Breakout</option>
@@ -1013,6 +1048,590 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <p className="text-[11px] text-slate-400">
           Monitors live MT5 prices continuously across all strategies, enforces broker stop levels and precision, and strictly preserves Equity Kill-Switch, Emergency STOP, and DEMO/REAL controls.
         </p>
+      </div>
+
+      {/* Configurable EA Strategy: Trend-Pullback Confluence with Session & Spread Filter */}
+      <div className="bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-4 flex flex-col gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#253145] pb-2.5">
+          <div className="flex items-center gap-2.5">
+            <Zap className="w-4 h-4 text-yellow-400" />
+            <h2 className="text-sm font-semibold text-white">
+              Trend-Pullback Confluence EA Strategy (Session &amp; Spread Filter)
+            </h2>
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                isTrendPullbackSelected
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-[#0e141e] border-[#32425c] text-slate-400'
+              }`}
+            >
+              {isTrendPullbackSelected
+                ? 'Active Strategy'
+                : `Standby (Using ${settings.strategy})`}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onApplyTrendPullbackEaPreset}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-[11px] font-semibold text-amber-200 cursor-pointer"
+            >
+              <Zap className="w-3 h-3" />
+              <span>Apply EA Preset (0.01 Lots · Max 2 Trades)</span>
+            </button>
+            <button
+              type="button"
+              onClick={onResetTrendPullbackDefaults}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#232e42] hover:bg-[#2d3b54] border border-[#3a4a66] text-[11px] text-slate-200 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset Strategy Defaults</span>
+            </button>
+          </div>
+        </div>
+
+        <p className="text-[11px] text-slate-400 leading-relaxed">
+          Evaluates closed candles strictly (<code className="text-slate-200">bar [1]</code> vs{' '}
+          <code className="text-slate-200">bar [2]</code>). BUY requires{' '}
+          <code className="text-emerald-300">Close[1] &gt; EMA200[1]</code>,{' '}
+          <code className="text-emerald-300">RSI[2] &lt; {trendPullback.rsiBuyMax}</code>, and{' '}
+          <code className="text-emerald-300">MACD_Main[1] &gt; MACD_Signal[1]</code> crossing from{' '}
+          <code className="text-emerald-300">&lt;=</code> on bar [2]. SELL mirrors below EMA200 with{' '}
+          <code className="text-rose-300">RSI[2] &gt; {trendPullback.rsiSellMin}</code>. Uses Nearest Pivot + ATR Buffer SL &amp; Pivot-Snapped Reward:Risk TP.
+        </p>
+
+        {/* Session & Spread Filter Controls */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+          <div className="bg-[#0e141e]/70 border border-[#253145] rounded p-3 flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-200">
+                Broker Session Filter (Server Time)
+              </span>
+              <button
+                type="button"
+                aria-label="Trend-Pullback Session Filter Toggle"
+                onClick={() =>
+                  onUpdateTrendPullback('enableSessionFilter', !trendPullback.enableSessionFilter)
+                }
+                className={`px-2.5 py-0.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                  trendPullback.enableSessionFilter
+                    ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                    : 'bg-slate-800 border-slate-600 text-slate-400'
+                }`}
+              >
+                {trendPullback.enableSessionFilter ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="flex flex-col gap-1">
+                <span className="text-slate-400">StartHour (0–23)</span>
+                <input
+                  aria-label="Session Start Hour"
+                  type="number"
+                  min={0}
+                  max={23}
+                  step={1}
+                  disabled={!trendPullback.enableSessionFilter}
+                  value={trendPullback.startHour}
+                  onChange={(e) =>
+                    onUpdateTrendPullback('startHour', numValue(e.target.value, 9))
+                  }
+                  className={tpInputClass('startHour')}
+                />
+                {trendPullbackValidationErrors.startHour && (
+                  <span className="text-[10px] text-rose-400">
+                    {trendPullbackValidationErrors.startHour}
+                  </span>
+                )}
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-slate-400">EndHour (1–24)</span>
+                <input
+                  aria-label="Session End Hour"
+                  type="number"
+                  min={1}
+                  max={24}
+                  step={1}
+                  disabled={!trendPullback.enableSessionFilter}
+                  value={trendPullback.endHour}
+                  onChange={(e) =>
+                    onUpdateTrendPullback('endHour', numValue(e.target.value, 18))
+                  }
+                  className={tpInputClass('endHour')}
+                />
+                {trendPullbackValidationErrors.endHour && (
+                  <span className="text-[10px] text-rose-400">
+                    {trendPullbackValidationErrors.endHour}
+                  </span>
+                )}
+              </label>
+            </div>
+            <span className="text-[10px] text-slate-400">
+              Allows new trade entries strictly between {String(trendPullback.startHour).padStart(2, '0')}:00 and {String(trendPullback.endHour).padStart(2, '0')}:00 broker server time.
+            </span>
+          </div>
+
+          <div className="bg-[#0e141e]/70 border border-[#253145] rounded p-3 flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-200">
+                Spread Guardrail (MaxSpreadPoints)
+              </span>
+              <button
+                type="button"
+                aria-label="Trend-Pullback Spread Filter Toggle"
+                onClick={() =>
+                  onUpdateTrendPullback('enableSpreadFilter', !trendPullback.enableSpreadFilter)
+                }
+                className={`px-2.5 py-0.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                  trendPullback.enableSpreadFilter
+                    ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                    : 'bg-slate-800 border-slate-600 text-slate-400'
+                }`}
+              >
+                {trendPullback.enableSpreadFilter ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-400">MaxSpreadPoints (Points)</span>
+              <input
+                aria-label="Max Spread Points"
+                type="number"
+                min={1}
+                max={5000}
+                step={1}
+                disabled={!trendPullback.enableSpreadFilter}
+                value={trendPullback.maxSpreadPoints}
+                onChange={(e) =>
+                  onUpdateTrendPullback('maxSpreadPoints', numValue(e.target.value, 25))
+                }
+                className={tpInputClass('maxSpreadPoints')}
+              />
+              {trendPullbackValidationErrors.maxSpreadPoints && (
+                <span className="text-[10px] text-rose-400">
+                  {trendPullbackValidationErrors.maxSpreadPoints}
+                </span>
+              )}
+            </label>
+            <span className="text-[10px] text-slate-400">
+              Blocks new trade entries whenever live MT5 symbol spread exceeds {trendPullback.maxSpreadPoints} points ({(trendPullback.maxSpreadPoints / 10).toFixed(1)} pips on 5-digit pairs).
+            </span>
+          </div>
+        </div>
+
+        {/* Indicator Parameters (PRICE_CLOSE, Closed Bar 1 vs Bar 2) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs pt-2 border-t border-[#253145]">
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Entry Timeframe</span>
+            <select
+              aria-label="Trend-Pullback Entry Timeframe"
+              value={trendPullback.entryTimeframe}
+              onChange={(e) =>
+                onUpdateTrendPullback('entryTimeframe', e.target.value as StrategyTimeframe)
+              }
+              className={tpInputClass('entryTimeframe')}
+            >
+              {VALID_STRATEGY_TIMEFRAMES.map((tf) => (
+                <option key={tf} value={tf}>
+                  {tf}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Pivot Timeframe</span>
+            <select
+              aria-label="Trend-Pullback Pivot Timeframe"
+              value={trendPullback.pivotTimeframe}
+              onChange={(e) =>
+                onUpdateTrendPullback('pivotTimeframe', e.target.value as PivotTimeframe)
+              }
+              className={tpInputClass('pivotTimeframe')}
+            >
+              {VALID_PIVOT_TIMEFRAMES.map((tf) => (
+                <option key={tf} value={tf}>
+                  {tf}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Trend EMA Period</span>
+            <input
+              aria-label="Trend-Pullback EMA Period"
+              type="number"
+              min={2}
+              max={500}
+              step={1}
+              value={trendPullback.emaPeriod}
+              onChange={(e) =>
+                onUpdateTrendPullback('emaPeriod', numValue(e.target.value, 200))
+              }
+              className={tpInputClass('emaPeriod')}
+            />
+            {trendPullbackValidationErrors.emaPeriod && (
+              <span className="text-[10px] text-rose-400">
+                {trendPullbackValidationErrors.emaPeriod}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">RSI Period (Bar 2)</span>
+            <input
+              aria-label="Trend-Pullback RSI Period"
+              type="number"
+              min={2}
+              max={100}
+              step={1}
+              value={trendPullback.rsiPeriod}
+              onChange={(e) =>
+                onUpdateTrendPullback('rsiPeriod', numValue(e.target.value, 14))
+              }
+              className={tpInputClass('rsiPeriod')}
+            />
+            {trendPullbackValidationErrors.rsiPeriod && (
+              <span className="text-[10px] text-rose-400">
+                {trendPullbackValidationErrors.rsiPeriod}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">RSI BUY Max (&lt;)</span>
+            <input
+              aria-label="Trend-Pullback RSI BUY Max"
+              type="number"
+              min={1}
+              max={99}
+              step={0.5}
+              value={trendPullback.rsiBuyMax}
+              onChange={(e) =>
+                onUpdateTrendPullback('rsiBuyMax', numValue(e.target.value, 45))
+              }
+              className={tpInputClass('rsiBuyMax')}
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">RSI SELL Min (&gt;)</span>
+            <input
+              aria-label="Trend-Pullback RSI SELL Min"
+              type="number"
+              min={1}
+              max={99}
+              step={0.5}
+              value={trendPullback.rsiSellMin}
+              onChange={(e) =>
+                onUpdateTrendPullback('rsiSellMin', numValue(e.target.value, 55))
+              }
+              className={tpInputClass('rsiSellMin')}
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">MACD Fast / Slow / Signal</span>
+            <div className="grid grid-cols-3 gap-1.5">
+              <input
+                aria-label="MACD Fast Period"
+                type="number"
+                min={2}
+                max={100}
+                step={1}
+                value={trendPullback.macdFastPeriod}
+                onChange={(e) =>
+                  onUpdateTrendPullback('macdFastPeriod', numValue(e.target.value, 12))
+                }
+                className={tpInputClass('macdFastPeriod')}
+              />
+              <input
+                aria-label="MACD Slow Period"
+                type="number"
+                min={3}
+                max={200}
+                step={1}
+                value={trendPullback.macdSlowPeriod}
+                onChange={(e) =>
+                  onUpdateTrendPullback('macdSlowPeriod', numValue(e.target.value, 26))
+                }
+                className={tpInputClass('macdSlowPeriod')}
+              />
+              <input
+                aria-label="MACD Signal Period"
+                type="number"
+                min={2}
+                max={100}
+                step={1}
+                value={trendPullback.macdSignalPeriod}
+                onChange={(e) =>
+                  onUpdateTrendPullback('macdSignalPeriod', numValue(e.target.value, 9))
+                }
+                className={tpInputClass('macdSignalPeriod')}
+              />
+            </div>
+            {trendPullbackValidationErrors.macdSlowPeriod && (
+              <span className="text-[10px] text-rose-400">
+                {trendPullbackValidationErrors.macdSlowPeriod}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Lot Sizing Mode &amp; Volume</span>
+            <div className="grid grid-cols-2 gap-1.5">
+              <select
+                aria-label="Trend-Pullback Lot Mode"
+                value={trendPullback.lotSizingMode}
+                onChange={(e) =>
+                  onUpdateTrendPullback('lotSizingMode', e.target.value as TrendPullbackLotMode)
+                }
+                className={tpInputClass('lotSizingMode')}
+              >
+                {VALID_LOT_SIZING_MODES.map((m) => (
+                  <option key={m} value={m}>
+                    {m === 'FIXED_LOTS' ? 'Fixed Lots' : 'Risk %'}
+                  </option>
+                ))}
+              </select>
+              {trendPullback.lotSizingMode === 'FIXED_LOTS' ? (
+                <input
+                  aria-label="Trend-Pullback Fixed Lots"
+                  type="number"
+                  min={0.01}
+                  max={100}
+                  step={0.01}
+                  value={trendPullback.fixedLots}
+                  onChange={(e) =>
+                    onUpdateTrendPullback('fixedLots', numValue(e.target.value, 0.01))
+                  }
+                  className={tpInputClass('fixedLots')}
+                />
+              ) : (
+                <input
+                  aria-label="Trend-Pullback Risk Pct"
+                  type="number"
+                  min={0.1}
+                  max={10}
+                  step={0.1}
+                  value={trendPullback.riskPerTradePct}
+                  onChange={(e) =>
+                    onUpdateTrendPullback('riskPerTradePct', numValue(e.target.value, 1.0))
+                  }
+                  className={tpInputClass('riskPerTradePct')}
+                />
+              )}
+            </div>
+          </label>
+        </div>
+
+        {/* Pivot Stop-Loss & Take-Profit Methods */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-3 border-t border-[#253145] text-xs">
+          <div className="bg-[#0e141e]/70 border border-[#253145] rounded p-3 flex flex-col gap-2.5">
+            <span className="font-semibold text-slate-200">Stop-Loss Method &amp; Value</span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="flex flex-col gap-1">
+                <span className="text-slate-400">Method</span>
+                <select
+                  aria-label="Trend-Pullback Stop-Loss Method"
+                  value={trendPullback.stopLossMethod}
+                  onChange={(e) =>
+                    onUpdateTrendPullback('stopLossMethod', e.target.value as StopLossMethod)
+                  }
+                  className={tpInputClass('stopLossMethod')}
+                >
+                  {VALID_STOP_LOSS_METHODS.map((m) => (
+                    <option key={m} value={m}>
+                      {SL_METHOD_LABELS[m]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {trendPullback.stopLossMethod === 'FIXED_PIPS' ? (
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-400">Fixed Stop-Loss (pips)</span>
+                  <input
+                    aria-label="Trend-Pullback Fixed Stop-Loss Pips"
+                    type="number"
+                    min={1}
+                    max={5000}
+                    step={1}
+                    value={trendPullback.fixedStopLossPips}
+                    onChange={(e) =>
+                      onUpdateTrendPullback('fixedStopLossPips', numValue(e.target.value, 25))
+                    }
+                    className={tpInputClass('fixedStopLossPips')}
+                  />
+                </label>
+              ) : trendPullback.stopLossMethod === 'ATR_MULTIPLIER' ? (
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-400">Stop-Loss ATR Multiplier</span>
+                  <input
+                    aria-label="Trend-Pullback SL ATR Multiplier"
+                    type="number"
+                    min={0.3}
+                    max={10}
+                    step={0.1}
+                    value={trendPullback.slAtrMultiplier}
+                    onChange={(e) =>
+                      onUpdateTrendPullback('slAtrMultiplier', numValue(e.target.value, 1.5))
+                    }
+                    className={tpInputClass('slAtrMultiplier')}
+                  />
+                </label>
+              ) : (
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-400">Stop-Loss ATR Buffer</span>
+                  <input
+                    aria-label="Trend-Pullback SL ATR Buffer"
+                    type="number"
+                    min={0}
+                    max={5}
+                    step={0.05}
+                    value={trendPullback.slAtrBuffer}
+                    onChange={(e) =>
+                      onUpdateTrendPullback('slAtrBuffer', numValue(e.target.value, 0.25))
+                    }
+                    className={tpInputClass('slAtrBuffer')}
+                  />
+                </label>
+              )}
+            </div>
+          </div>
+
+          <div className="bg-[#0e141e]/70 border border-[#253145] rounded p-3 flex flex-col gap-2.5">
+            <span className="font-semibold text-slate-200">Take-Profit Method &amp; Value</span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="flex flex-col gap-1">
+                <span className="text-slate-400">Method</span>
+                <select
+                  aria-label="Trend-Pullback Take-Profit Method"
+                  value={trendPullback.takeProfitMethod}
+                  onChange={(e) =>
+                    onUpdateTrendPullback('takeProfitMethod', e.target.value as TakeProfitMethod)
+                  }
+                  className={tpInputClass('takeProfitMethod')}
+                >
+                  {VALID_TAKE_PROFIT_METHODS.map((m) => (
+                    <option key={m} value={m}>
+                      {TP_METHOD_LABELS[m]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {trendPullback.takeProfitMethod === 'FIXED_PIPS' ? (
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-400">Fixed Take-Profit (pips)</span>
+                  <input
+                    aria-label="Trend-Pullback Fixed Take-Profit Pips"
+                    type="number"
+                    min={1}
+                    max={10000}
+                    step={1}
+                    value={trendPullback.fixedTakeProfitPips}
+                    onChange={(e) =>
+                      onUpdateTrendPullback('fixedTakeProfitPips', numValue(e.target.value, 50))
+                    }
+                    className={tpInputClass('fixedTakeProfitPips')}
+                  />
+                </label>
+              ) : (
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-400">Target Reward:Risk Ratio</span>
+                  <input
+                    aria-label="Trend-Pullback Target Reward Risk Ratio"
+                    type="number"
+                    min={0.5}
+                    max={10}
+                    step={0.1}
+                    value={trendPullback.rewardRiskRatio}
+                    onChange={(e) =>
+                      onUpdateTrendPullback('rewardRiskRatio', numValue(e.target.value, 2.0))
+                    }
+                    className={tpInputClass('rewardRiskRatio')}
+                  />
+                </label>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Direction Permissions & 6 Approved Symbols */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-3 border-t border-[#253145] text-xs">
+          <div className="flex flex-col gap-2">
+            <span className="font-semibold text-slate-200">BUY &amp; SELL Permissions</span>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                aria-label="Trend-Pullback Allow BUY Signals"
+                onClick={() => onUpdateTrendPullback('allowBuy', !trendPullback.allowBuy)}
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded border font-semibold cursor-pointer ${
+                  trendPullback.allowBuy
+                    ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                    : 'bg-[#0e141e] border-[#2e3a4f] text-slate-500'
+                }`}
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Allow BUY Signals ({trendPullback.allowBuy ? 'ON' : 'OFF'})</span>
+              </button>
+
+              <button
+                type="button"
+                aria-label="Trend-Pullback Allow SELL Signals"
+                onClick={() => onUpdateTrendPullback('allowSell', !trendPullback.allowSell)}
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded border font-semibold cursor-pointer ${
+                  trendPullback.allowSell
+                    ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                    : 'bg-[#0e141e] border-[#2e3a4f] text-slate-500'
+                }`}
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Allow SELL Signals ({trendPullback.allowSell ? 'ON' : 'OFF'})</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-200">
+                EA Trading Symbols ({approvedMarkets.filter((m) => trendPullback.tradingSymbols.some((s) => symbolsMatchCanonical(s, m.symbol))).length} of 6 selected)
+              </span>
+              {trendPullbackValidationErrors.tradingSymbols && (
+                <span className="text-[10px] text-rose-400">
+                  {trendPullbackValidationErrors.tradingSymbols}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {approvedMarkets.map((m) => {
+                const selected = trendPullback.tradingSymbols.some((s) =>
+                  symbolsMatchCanonical(s, m.symbol)
+                );
+                return (
+                  <button
+                    key={`tp-${m.base}`}
+                    type="button"
+                    title={!m.tradable ? m.untradableReason : undefined}
+                    onClick={() => toggleTrendPullbackSymbol(m.symbol)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-mono-num border cursor-pointer transition-colors ${
+                      selected
+                        ? m.tradable
+                          ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                          : 'bg-rose-950/40 border-rose-500/50 text-rose-200'
+                        : 'bg-[#0e141e] border-[#2e3a4f] text-slate-500'
+                    }`}
+                  >
+                    {m.symbol}{!m.tradable ? ' (Unavailable)' : ''}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Fully Configurable Chart-Based Strategy: Pivot Engulfing (Separate & Independently Selectable) */}
