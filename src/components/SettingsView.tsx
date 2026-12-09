@@ -5,7 +5,6 @@ import {
   Check,
   CheckCircle2,
   OctagonAlert,
-  Plus,
   RotateCcw,
   Save,
   ShieldAlert,
@@ -41,6 +40,12 @@ import {
   SL_TP_MAX_PIPS,
   SL_TP_MIN_PIPS,
 } from '../services/riskProtection';
+import {
+  APPROVED_INSTRUMENT_BASES,
+  APPROVED_INSTRUMENT_METADATA,
+  isApprovedInstrumentSymbol,
+  symbolsMatchCanonical,
+} from '../services/instrumentUniverse';
 
 interface SettingsViewProps {
   settings: TradingSettings;
@@ -146,7 +151,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSaveSettings,
   onResetDefaults,
 }) => {
-  const [customSymbolInput, setCustomSymbolInput] = useState('');
   const [confirmKillResetOpen, setConfirmKillResetOpen] = useState(false);
   const savedTimeText = formatSavedTime(lastSavedAt);
   const validationErrorList = [
@@ -161,27 +165,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const formatMoney = (val: number | null) =>
     val === null ? 'Unavailable' : `${val.toFixed(2)} ${accountCurrency}`;
 
-  const availableSymbolNames = Array.from(
-    new Set([...markets.map((m) => m.symbol), ...pivotEngulfing.tradingSymbols])
-  );
+  const approvedMarkets = APPROVED_INSTRUMENT_BASES.map((base) => {
+    const matched = markets.find((m) => symbolsMatchCanonical(m.symbol, base));
+    return {
+      base,
+      symbol: matched?.symbol ?? APPROVED_INSTRUMENT_METADATA[base].defaultSymbol,
+      tradable: matched ? matched.tradable !== false : false,
+      enabled: matched ? matched.enabled !== false : false,
+      untradableReason: matched?.untradableReason ?? `Unavailable: ${base} not found on MT5`,
+    };
+  });
 
   const togglePivotTradingSymbol = (sym: string) => {
-    const exists = pivotEngulfing.tradingSymbols.some(
-      (s) => s.toLowerCase() === sym.toLowerCase()
-    );
+    if (!isApprovedInstrumentSymbol(sym)) return;
+    const exists = pivotEngulfing.tradingSymbols.some((s) => symbolsMatchCanonical(s, sym));
     const next = exists
-      ? pivotEngulfing.tradingSymbols.filter((s) => s.toLowerCase() !== sym.toLowerCase())
+      ? pivotEngulfing.tradingSymbols.filter((s) => !symbolsMatchCanonical(s, sym))
       : [...pivotEngulfing.tradingSymbols, sym];
     onUpdatePivotEngulfing('tradingSymbols', next);
-  };
-
-  const handleAddCustomSymbol = () => {
-    const clean = customSymbolInput.trim();
-    if (!clean || clean.length > 32) return;
-    if (!pivotEngulfing.tradingSymbols.some((s) => s.toLowerCase() === clean.toLowerCase())) {
-      onUpdatePivotEngulfing('tradingSymbols', [...pivotEngulfing.tradingSymbols, clean]);
-    }
-    setCustomSymbolInput('');
   };
 
   const numValue = (raw: string, fallback = 0): number => {
@@ -450,15 +451,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <label className="flex flex-col gap-1.5">
-              <span className="text-slate-300 font-medium">Allowed Symbols</span>
+              <span className="text-slate-300 font-medium">Allowed Trading Universe</span>
               <select
-                value={settings.symbolScope}
+                value="Forex & Gold Only"
                 onChange={(e) => onUpdateSettings('symbolScope', e.target.value)}
                 className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-2 text-white focus:outline-none focus:border-amber-400"
               >
-                <option value="All Exness Markets">All Exness Markets</option>
-                <option value="Forex & Gold Only">Forex &amp; Gold Only</option>
-                <option value="Crypto Pairs Only">Crypto Pairs Only</option>
+                <option value="Forex & Gold Only">
+                  Approved 6 Pairs (EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD)
+                </option>
               </select>
             </label>
 
@@ -470,9 +471,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) => onSelectSymbol(e.target.value)}
                 className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-2 text-amber-300 font-semibold focus:outline-none focus:border-amber-400"
               >
-                {markets.map((m) => (
-                  <option key={m.symbol} value={m.symbol}>
-                    {m.symbol}
+                {approvedMarkets.map((m) => (
+                  <option key={m.base} value={m.symbol}>
+                    {m.symbol}{!m.tradable ? ' (Unavailable)' : ''}
                   </option>
                 ))}
               </select>
@@ -552,22 +553,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           <div className="flex flex-col gap-1.5 pt-2 border-t border-[#253145]">
-            <span className="text-xs font-medium text-slate-300">Enabled Scanner Markets</span>
+            <span className="text-xs font-medium text-slate-300">
+              Enabled Scanner Markets (Approved 6 Pairs)
+            </span>
             <div className="flex flex-wrap gap-1.5">
-              {markets.slice(0, 12).map((m) => {
-                const enabled = m.enabled !== false;
+              {approvedMarkets.map((m) => {
+                const enabled = m.enabled && m.tradable;
                 return (
                   <button
-                    key={m.symbol}
+                    key={m.base}
                     type="button"
+                    disabled={!m.tradable}
+                    title={!m.tradable ? m.untradableReason : undefined}
                     onClick={() => onToggleMarketEnabled(m.symbol)}
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors ${
-                      enabled
-                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                        : 'bg-[#0e141e] border-[#2e3a4f] text-slate-500'
+                    className={`px-2 py-0.5 rounded text-[11px] font-mono-num border transition-colors ${
+                      !m.tradable
+                        ? 'bg-rose-950/30 border-rose-500/40 text-rose-300 cursor-not-allowed'
+                        : enabled
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 cursor-pointer'
+                        : 'bg-[#0e141e] border-[#2e3a4f] text-slate-500 cursor-pointer'
                     }`}
                   >
-                    {m.symbol}
+                    {m.symbol}{!m.tradable ? ' (Unavailable)' : ''}
                   </button>
                 );
               })}
@@ -1519,7 +1526,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold text-slate-200">
-                Strategy Trading Symbols ({pivotEngulfing.tradingSymbols.length} selected)
+                Strategy Trading Symbols ({approvedMarkets.filter((m) => pivotEngulfing.tradingSymbols.some((s) => symbolsMatchCanonical(s, m.symbol))).length} of 6 selected)
               </span>
               {pivotValidationErrors.tradingSymbols && (
                 <span className="text-[10px] text-rose-400">
@@ -1528,50 +1535,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {availableSymbolNames.slice(0, 16).map((sym) => {
-                const selected = pivotEngulfing.tradingSymbols.some(
-                  (s) => s.toLowerCase() === sym.toLowerCase()
+              {approvedMarkets.map((m) => {
+                const selected = pivotEngulfing.tradingSymbols.some((s) =>
+                  symbolsMatchCanonical(s, m.symbol)
                 );
                 return (
                   <button
-                    key={sym}
+                    key={m.base}
                     type="button"
-                    onClick={() => togglePivotTradingSymbol(sym)}
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono-num border cursor-pointer transition-colors ${
+                    title={!m.tradable ? m.untradableReason : undefined}
+                    onClick={() => togglePivotTradingSymbol(m.symbol)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-mono-num border cursor-pointer transition-colors ${
                       selected
-                        ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                        ? m.tradable
+                          ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                          : 'bg-rose-950/40 border-rose-500/50 text-rose-200'
                         : 'bg-[#0e141e] border-[#2e3a4f] text-slate-500'
                     }`}
                   >
-                    {sym}
+                    {m.symbol}{!m.tradable ? ' (Unavailable)' : ''}
                   </button>
                 );
               })}
             </div>
-            <div className="flex items-center gap-1.5 mt-1">
-              <input
-                type="text"
-                aria-label="Add strategy trading symbol"
-                placeholder="Add Exness symbol (e.g. XAUUSDm)"
-                value={customSymbolInput}
-                onChange={(e) => setCustomSymbolInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleAddCustomSymbol();
-                  }
-                }}
-                className="flex-1 bg-[#0e141e] border border-[#2f3d54] rounded px-2.5 py-1 text-xs text-white focus:outline-none focus:border-amber-400"
-              />
-              <button
-                type="button"
-                onClick={handleAddCustomSymbol}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#232e42] hover:bg-[#2d3b54] border border-[#3a4a66] text-xs text-slate-200 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add</span>
-              </button>
-            </div>
+            <span className="text-[10px] text-slate-400">
+              Restricted to the 6 approved instruments (EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD). Broker suffixes resolve automatically.
+            </span>
           </div>
         </div>
       </div>

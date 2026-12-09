@@ -51,8 +51,15 @@ import {
   DEFAULT_PIVOT_ENGULFING_CONFIG,
   evaluatePivotEngulfingForMarket,
   StrategyEvaluationResult,
+  timeframeToSeconds,
   validatePivotEngulfingConfig,
 } from './services/pivotEngulfingStrategy';
+import {
+  buildPrioritySymbolRequests,
+  isApprovedInstrumentSymbol,
+  resolveUniverseFromLiveSymbols,
+  symbolsMatchCanonical,
+} from './services/instrumentUniverse';
 import {
   calculateOrderStopsFromPips,
   captureKillSwitchBaselineIfMissing,
@@ -126,6 +133,28 @@ function evaluateSelectedStrategy(
   };
 }
 
+function computePivotCandleLimits(config: PivotEngulfingConfig): {
+  entryLimit: number;
+  trendLimit: number;
+} {
+  const trendWarmup =
+    Math.max(
+      config.fastEmaPeriod,
+      config.slowEmaPeriod,
+      config.smaTrendPeriod + config.smaSlopeLookback
+    ) + 10;
+  const entryWarmup = Math.max(config.atrPeriod + 1, config.volumeSmaPeriod) + 10;
+  const entrySec = timeframeToSeconds(config.entryTimeframe);
+  const trendSec = timeframeToSeconds(config.trendTimeframe);
+  const ratio = trendSec > entrySec ? Math.ceil(trendSec / entrySec) : 1;
+  const entryLimit = Math.min(
+    600,
+    Math.max(260, entryWarmup + 120, trendWarmup * Math.min(ratio, 4) + 20)
+  );
+  const trendLimit = Math.min(400, Math.max(160, trendWarmup + 60));
+  return { entryLimit, trendLimit };
+}
+
 function formatTimestamp(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(
@@ -172,7 +201,7 @@ export function App() {
   const [liveAccount, setLiveAccount] = useState<AccountInfo | null>(null);
 
   const [markets, setMarkets] = useState<MarketSymbol[]>(INITIAL_MARKETS);
-  const [totalAvailableSymbols, setTotalAvailableSymbols] = useState<number>(60);
+  const [totalAvailableSymbols, setTotalAvailableSymbols] = useState<number>(INITIAL_MARKETS.length);
   const [selectedSymbol, setSelectedSymbol] = useState<string>('XAUUSDm');
   const [openTrades, setOpenTrades] = useState<OpenTrade[]>(INITIAL_OPEN_TRADES);
   const [closedTrades, setClosedTrades] = useState<ClosedTrade[]>([]);
@@ -234,6 +263,8 @@ export function App() {
   const lastLoadedTimeframeRef = useRef<Timeframe>(settings.timeframe);
   const scannerCandleIdxRef = useRef<number>(0);
   const lastCandleErrorKeyRef = useRef<string>('');
+  const lastUnavailableKeyRef = useRef<string>('');
+  const positionMarketsRef = useRef<MarketSymbol[]>(INITIAL_MARKETS);
 
   selectedSymbolRef.current = selectedSymbol;
   settingsRef.current = settings;
@@ -408,7 +439,11 @@ export function App() {
         activeSettings.strategy === 'Pivot Engulfing'
           ? activePivot.entryTimeframe
           : activeSettings.timeframe;
-      const activeCandleLimit = activeSettings.strategy === 'Pivot Engulfing' ? 200 : 80;
+      const isPivotStrategy = activeSettings.strategy === 'Pivot Engulfing';
+      const { entryLimit, trendLimit } = isPivotStrategy
+        ? computePivotCandleLimits(activePivot)
+        : { entryLimit: 80, trendLimit: 80 };
+      const activeCandleLimit = entryLimit;
       const initialDisabledSet = new Set(overrides?.disabledSymbols ?? []);
 
       try {
@@ -421,21 +456,9 @@ export function App() {
           return;
         }
 
+        const openPosSymbols = openTradesRef.current.map((t) => t.symbol).filter(Boolean);
         const prioritySymbols = Array.from(
-          new Set([
-            activeSelectedSymbol,
-            'XAUUSDm',
-            'EURUSDm',
-            'GBPUSDm',
-            'USDJPYm',
-            'BTCUSDm',
-            'USOILm',
-            'XAUUSD',
-            'EURUSD',
-            'GBPUSD',
-            'USDJPY',
-            'BTCUSD',
-          ])
+          new Set([...buildPrioritySymbolRequests(activeSelectedSymbol), ...openPosSymbols])
         );
 
         const [acct, symResp, positions, history] = await Promise.all([
@@ -445,18 +468,71 @@ export function App() {
           client.getHistory(7),
         ]);
 
+        // Ensure open positions (even on removed instruments) keep live quotes/specs for protection
+        let liveProtectionMarkets = [...symResp.symbols];
+        const missingPositionSymbols = Array.from(
+          new Set(
+            positions
+              .map((p) => p.symbol)
+              .filter(
+                (posSym) =>
+                  !liveProtectionMarkets.some(
+                    (m) => m.symbol.toLowerCase() === posSym.toLowerCase()
+                  )
+              )
+          )
+        );
+        if (missingPositionSymbols.length > 0) {
+          try {
+            const extraSymResp = await client.getSymbols(
+              Math.max(20, missingPositionSymbols.length),
+              '',
+              missingPositionSymbols
+            );
+            for (const s of extraSymResp.symbols) {
+              if (!liveProtectionMarkets.some((m) => m.symbol === s.symbol)) {
+                liveProtectionMarkets.push(s);
+              }
+            }
+          } catch {
+            // Keep protection working with already available market specs
+          }
+        }
+        positionMarketsRef.current = liveProtectionMarkets;
+
+        const prevDisabledSet = new Set([
+          ...marketsRef.current.filter((m) => m.enabled === false).map((m) => m.symbol),
+          ...initialDisabledSet,
+        ]);
+        const universe = resolveUniverseFromLiveSymbols(symResp.symbols, {
+          preferredSymbol: activeSelectedSymbol,
+          disabledSymbols: prevDisabledSet,
+        });
+
         setLiveAccount(acct);
         setOpenTrades(positions);
         setClosedTrades(history);
-        setTotalAvailableSymbols(symResp.totalAvailable);
+        setTotalAvailableSymbols(universe.markets.filter((m) => m.tradable !== false).length);
         setBridgeError(null);
 
-        const symStrip = (name: string) => name.replace(/(m|c|r|z)$/i, '').toUpperCase();
+        const unavailableKey = universe.unavailableBases.join(',');
+        if (unavailableKey !== lastUnavailableKeyRef.current) {
+          lastUnavailableKeyRef.current = unavailableKey;
+          if (universe.unavailableBases.length > 0) {
+            appendLog(
+              `Unavailable MT5 instruments (not substituted): ${universe.unavailableBases.join(', ')}`,
+              'warning',
+              'info'
+            );
+          }
+        }
+
         const matchedSym =
-          symResp.symbols.find((s) => s.symbol === activeSelectedSymbol) ||
-          symResp.symbols.find((s) => symStrip(s.symbol) === symStrip(activeSelectedSymbol)) ||
-          symResp.symbols[0];
-        const targetSymbol = matchedSym?.symbol || activeSelectedSymbol;
+          universe.markets.find((s) => s.symbol === activeSelectedSymbol) ||
+          universe.markets.find((s) => symbolsMatchCanonical(s.symbol, activeSelectedSymbol)) ||
+          universe.markets.find((s) => s.tradable !== false) ||
+          universe.markets[0];
+        const targetSymbol = matchedSym.symbol;
 
         if (targetSymbol !== activeSelectedSymbol) {
           selectedSymbolRef.current = targetSymbol;
@@ -464,26 +540,33 @@ export function App() {
         }
 
         let activeCandles: MarketSymbol['candles'] = [];
-        try {
-          activeCandles = await client.getCandles(targetSymbol, fetchTimeframe, activeCandleLimit);
-          lastCandleErrorKeyRef.current = '';
-        } catch (err) {
-          const errKey = `${targetSymbol}:${fetchTimeframe}`;
-          if (lastCandleErrorKeyRef.current !== errKey) {
-            lastCandleErrorKeyRef.current = errKey;
-            const msg = err instanceof Error ? err.message : 'No historical candles returned';
-            appendLog(`Chart data warning (${targetSymbol} ${fetchTimeframe}): ${msg}`, 'warning', 'chart');
+        if (matchedSym.tradable !== false || matchedSym.bid > 0) {
+          try {
+            activeCandles = await client.getCandles(targetSymbol, fetchTimeframe, activeCandleLimit);
+            lastCandleErrorKeyRef.current = '';
+          } catch (err) {
+            const errKey = `${targetSymbol}:${fetchTimeframe}`;
+            if (lastCandleErrorKeyRef.current !== errKey) {
+              lastCandleErrorKeyRef.current = errKey;
+              const msg = err instanceof Error ? err.message : 'No historical candles returned';
+              appendLog(`Chart data warning (${targetSymbol} ${fetchTimeframe}): ${msg}`, 'warning', 'chart');
+            }
+            activeCandles = [];
           }
-          activeCandles = [];
         }
 
         let updatedTrendCandles = pivotTrendCandlesRef.current;
         if (
-          activeSettings.strategy === 'Pivot Engulfing' &&
-          activePivot.trendTimeframe !== activePivot.entryTimeframe
+          isPivotStrategy &&
+          activePivot.trendTimeframe !== activePivot.entryTimeframe &&
+          (matchedSym.tradable !== false || matchedSym.bid > 0)
         ) {
           try {
-            const trendBars = await client.getCandles(targetSymbol, activePivot.trendTimeframe, 200);
+            const trendBars = await client.getCandles(
+              targetSymbol,
+              activePivot.trendTimeframe,
+              trendLimit
+            );
             if (trendBars.length > 0) {
               updatedTrendCandles = { ...updatedTrendCandles, [targetSymbol]: trendBars };
               setPivotTrendCandles((prev) => ({ ...prev, [targetSymbol]: trendBars }));
@@ -494,7 +577,7 @@ export function App() {
         }
 
         // Refresh one secondary Market Scanner symbol's candles per poll so scanner scores stay live
-        const secondaryCandidates = symResp.symbols.filter(
+        const secondaryCandidates = universe.markets.filter(
           (s) => s.symbol !== targetSymbol && s.tradable !== false
         );
         let secondarySymbol: string | null = null;
@@ -507,8 +590,26 @@ export function App() {
             secondaryCandles = await client.getCandles(
               secondarySymbol,
               fetchTimeframe,
-              activeSettings.strategy === 'Pivot Engulfing' ? 120 : 40
+              isPivotStrategy ? Math.min(260, entryLimit) : 40
             );
+            if (
+              isPivotStrategy &&
+              activePivot.trendTimeframe !== activePivot.entryTimeframe
+            ) {
+              try {
+                const secTrend = await client.getCandles(
+                  secondarySymbol,
+                  activePivot.trendTimeframe,
+                  trendLimit
+                );
+                if (secTrend.length > 0) {
+                  updatedTrendCandles = { ...updatedTrendCandles, [secondarySymbol]: secTrend };
+                  setPivotTrendCandles((prev) => ({ ...prev, [secondarySymbol!]: secTrend }));
+                }
+              } catch {
+                // Fall back to causal resampling
+              }
+            }
           } catch {
             secondaryCandles = [];
           }
@@ -520,18 +621,14 @@ export function App() {
         }
 
         setMarkets((prevMarkets) => {
-          const disabledSet = new Set([
-            ...prevMarkets.filter((m) => m.enabled === false).map((m) => m.symbol),
-            ...initialDisabledSet,
-          ]);
-          return symResp.symbols.map((sym) => {
+          return universe.markets.map((sym) => {
             const prevSym = prevMarkets.find((p) => p.symbol === sym.symbol);
             let candles: MarketSymbol['candles'];
             if (sym.symbol === targetSymbol && activeCandles.length > 0) {
               candles = activeCandles;
             } else if (sym.symbol === secondarySymbol && secondaryCandles.length > 0) {
               candles = secondaryCandles;
-            } else if (!timeframeChanged && prevSym?.candles?.length) {
+            } else if (!timeframeChanged && prevSym?.candles?.length && sym.tradable !== false) {
               candles = [...prevSym.candles];
               if (sym.bid > 0) {
                 const lastBar = candles[candles.length - 1];
@@ -567,7 +664,6 @@ export function App() {
               dayChange,
               dayChangePct,
               candles,
-              enabled: !disabledSet.has(sym.symbol),
             };
             const evalRes = evaluateSelectedStrategy(
               enriched,
@@ -585,7 +681,7 @@ export function App() {
           });
         });
 
-        await runLiveFastProfitProtection(positions, symResp.symbols);
+        await runLiveFastProfitProtection(positions, liveProtectionMarkets);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Lost connection to local MT5 bridge';
         setBridgeError(msg);
@@ -808,6 +904,8 @@ export function App() {
     setBridgeStatus(null);
     setBridgeError(null);
     setMarkets(INITIAL_MARKETS);
+    positionMarketsRef.current = INITIAL_MARKETS;
+    setTotalAvailableSymbols(INITIAL_MARKETS.length);
     setOpenTrades(INITIAL_OPEN_TRADES);
     setSelectedSymbol('XAUUSDm');
     appendLog('Switched to Preview Simulation Mode (fabricated demo data)', 'info', 'info');
@@ -865,6 +963,15 @@ export function App() {
         appendLog(
           `Order Skipped: Max open trades (${settings.maxOpenTrades}) reached`,
           'warning',
+          'stop'
+        );
+        return;
+      }
+
+      if (!isApprovedInstrumentSymbol(symbolName)) {
+        appendLog(
+          `Order Rejected (${symbolName}): Restricted to EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD only`,
+          'error',
           'stop'
         );
         return;
@@ -1669,7 +1776,14 @@ export function App() {
     const reqTimeframe = effectiveChartTimeframe;
     const isPivotMode = settings.strategy === 'Pivot Engulfing';
     const trendTf = pivotEngulfing.trendTimeframe;
-    const candleLimit = isPivotMode ? 200 : 80;
+    const { entryLimit, trendLimit } = isPivotMode
+      ? computePivotCandleLimits(pivotEngulfing)
+      : { entryLimit: 80, trendLimit: 80 };
+    const candleLimit = entryLimit;
+    const targetMarket = marketsRef.current.find((m) => m.symbol === reqSymbol);
+    if (targetMarket && targetMarket.tradable === false && targetMarket.bid === 0) {
+      return;
+    }
 
     (async () => {
       try {
@@ -1679,7 +1793,11 @@ export function App() {
         let nextTrendMap = pivotTrendCandlesRef.current;
         if (isPivotMode && trendTf !== reqTimeframe) {
           try {
-            const fetchedTrend = await bridgeClientRef.current.getCandles(reqSymbol, trendTf, 200);
+            const fetchedTrend = await bridgeClientRef.current.getCandles(
+              reqSymbol,
+              trendTf,
+              trendLimit
+            );
             if (!cancelled && fetchedTrend.length > 0) {
               nextTrendMap = { ...nextTrendMap, [reqSymbol]: fetchedTrend };
               setPivotTrendCandles((prev) => ({ ...prev, [reqSymbol]: fetchedTrend }));
@@ -2048,8 +2166,10 @@ export function App() {
   }, [dataSourceMode, liveAccount, simBalance, totalFloatingPnL, openTrades, accountMode]);
 
   const formatSymbolPrice = (sym: string, val: number) => {
-    const m = markets.find((x) => x.symbol === sym);
-    const dec = m ? m.decimals : 2;
+    const m =
+      markets.find((x) => x.symbol === sym) ??
+      positionMarketsRef.current.find((x) => x.symbol === sym);
+    const dec = m ? m.decimals : sym.toUpperCase().includes('JPY') ? 3 : 2;
     return val.toLocaleString('en-US', {
       minimumFractionDigits: dec,
       maximumFractionDigits: dec,
@@ -2529,7 +2649,7 @@ export function App() {
                     </div>
 
                     <div className="text-right text-[11px] text-slate-400 py-1">
-                      {totalAvailableSymbols} Markets {scannerEnabled ? 'Scanning...' : 'Paused'}
+                      {totalAvailableSymbols}/6 Approved Markets {scannerEnabled ? 'Scanning...' : 'Paused'}
                     </div>
 
                     <div className="flex flex-col divide-y divide-[#1f293a] max-h-[168px] overflow-y-auto">
@@ -2538,6 +2658,7 @@ export function App() {
                         const isBull = m.bias === 'Bullish';
                         const isBear = m.bias === 'Bearish';
                         const isDisabled = m.enabled === false || m.tradable === false;
+                        const isUnavailable = Boolean(m.untradableReason?.startsWith('Unavailable:'));
                         return (
                           <div
                             key={m.symbol}
@@ -2554,7 +2675,9 @@ export function App() {
                               <span className="flex items-center gap-2 min-w-0">
                                 <span
                                   className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                                    isDisabled
+                                    isUnavailable
+                                      ? 'bg-rose-500/70'
+                                      : isDisabled
                                       ? 'bg-slate-500'
                                       : isBull
                                       ? 'bg-[#19d25a] shadow-[0_0_6px_rgba(25,210,90,0.6)]'
@@ -2574,8 +2697,10 @@ export function App() {
                               <span className="text-slate-300">{m.confluenceScore}/9</span>
                               <span
                                 title={m.untradableReason || undefined}
-                                className={`font-sans font-semibold w-[64px] text-right ${
-                                  isDisabled
+                                className={`font-sans font-semibold w-[74px] text-right ${
+                                  isUnavailable
+                                    ? 'text-rose-400'
+                                    : isDisabled
                                     ? 'text-slate-500'
                                     : isBull
                                     ? 'text-emerald-400'
@@ -2585,7 +2710,9 @@ export function App() {
                                 }`}
                               >
                                 {m.tradable === false
-                                  ? 'Closed'
+                                  ? isUnavailable
+                                    ? 'Unavailable'
+                                    : 'Closed'
                                   : isBull
                                   ? 'Bullish ▲'
                                   : isBear
@@ -2646,13 +2773,11 @@ export function App() {
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-slate-300 whitespace-nowrap">Symbols:</span>
                           <select
-                            value={settings.symbolScope}
+                            value="Forex & Gold Only"
                             onChange={(e) => updateSetting('symbolScope', e.target.value)}
                             className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
                           >
-                            <option value="All Exness Markets">All Exness Markets</option>
-                            <option value="Forex & Gold Only">Forex &amp; Gold Only</option>
-                            <option value="Crypto Pairs Only">Crypto Pairs Only</option>
+                            <option value="Forex & Gold Only">Approved 6 Pairs</option>
                           </select>
                         </div>
 

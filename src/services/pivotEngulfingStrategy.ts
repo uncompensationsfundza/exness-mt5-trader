@@ -9,6 +9,13 @@ import {
   StrategyTimeframe,
   TakeProfitMethod,
 } from '../types/trading';
+import {
+  DEFAULT_APPROVED_BROKER_SYMBOLS,
+  isApprovedInstrumentSymbol,
+  normalizeApprovedSymbolList,
+  resolveApprovedInstrumentBase,
+  symbolsMatchCanonical,
+} from './instrumentUniverse';
 
 export type {
   PivotEngulfingConfig,
@@ -198,13 +205,13 @@ export const DEFAULT_PIVOT_ENGULFING_CONFIG: PivotEngulfingConfig = {
   atrPeriod: 14,
   enableVolumeConfirmation: true,
   volumeSmaPeriod: 20,
-  minVolumeRatio: 1.2,
+  minVolumeRatio: 1.05,
   requireEngulfingConfirmation: true,
-  minEmaSeparationAtr: 0.12,
-  minSmaSlopeAtr: 0.05,
-  minCandleRangeAtr: 0.55,
-  minBodyToRangeRatio: 0.5,
-  minEngulfBodyRatio: 1.05,
+  minEmaSeparationAtr: 0.05,
+  minSmaSlopeAtr: 0.01,
+  minCandleRangeAtr: 0.45,
+  minBodyToRangeRatio: 0.4,
+  minEngulfBodyRatio: 1.0,
   stopLossMethod: 'ATR_STRUCTURE',
   fixedStopLossPips: 25,
   slAtrBuffer: 0.25,
@@ -213,9 +220,9 @@ export const DEFAULT_PIVOT_ENGULFING_CONFIG: PivotEngulfingConfig = {
   takeProfitMethod: 'PIVOT_RR',
   fixedTakeProfitPips: 50,
   rewardRiskRatio: 2.0,
-  minNetRewardRisk: 1.3,
+  minNetRewardRisk: 1.25,
   riskPerTradePct: 1.0,
-  tradingSymbols: ['XAUUSDm', 'EURUSDm', 'GBPUSDm'],
+  tradingSymbols: [...DEFAULT_APPROVED_BROKER_SYMBOLS],
   allowBuy: true,
   allowSell: true,
   assumeLatestCandleForming: true,
@@ -240,6 +247,25 @@ export const DEFAULT_EURUSD_COST_SPEC: TradingCostSpec = {
   commissionPerLotRoundTrip: 7.0,
   referenceLots: 0.1,
 };
+
+export const DEFAULT_USDJPY_COST_SPEC: TradingCostSpec = {
+  pipSize: 0.01,
+  decimals: 3,
+  contractSize: 100000,
+  spreadPips: 1.0,
+  slippagePipsPerSide: 0.2,
+  commissionPerLotRoundTrip: 7.0,
+  referenceLots: 0.1,
+};
+
+export function resolveDefaultCostSpec(symbol?: string): TradingCostSpec {
+  const base = symbol ? resolveApprovedInstrumentBase(symbol) : null;
+  if (base === 'USDJPY') return { ...DEFAULT_USDJPY_COST_SPEC };
+  if (base === 'EURUSD' || base === 'GBPUSD' || base === 'AUDUSD' || base === 'USDCAD') {
+    return { ...DEFAULT_EURUSD_COST_SPEC };
+  }
+  return { ...DEFAULT_XAUUSD_COST_SPEC };
+}
 
 export function validatePivotEngulfingConfig(raw: unknown): PivotEngulfingValidationResult {
   const defaults = DEFAULT_PIVOT_ENGULFING_CONFIG;
@@ -497,15 +523,14 @@ export function validatePivotEngulfingConfig(raw: unknown): PivotEngulfingValida
   let tradingSymbols = [...defaults.tradingSymbols];
   if (obj.tradingSymbols !== undefined) {
     if (Array.isArray(obj.tradingSymbols)) {
-      const cleaned = Array.from(
-        new Set(
-          obj.tradingSymbols
-            .filter((s): s is string => typeof s === 'string' && s.trim().length > 0 && s.trim().length <= 32)
-            .map((s) => s.trim())
-        )
+      const cleaned = normalizeApprovedSymbolList(
+        obj.tradingSymbols
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0 && s.trim().length <= 32)
+          .map((s) => s.trim())
       );
       if (cleaned.length === 0) {
-        errors.tradingSymbols = 'Select at least one trading symbol';
+        errors.tradingSymbols =
+          'Select at least one approved trading symbol (EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD)';
         tradingSymbols = [];
       } else {
         tradingSymbols = cleaned;
@@ -871,7 +896,8 @@ function detectCandidateCandleSetup(
     return null;
   }
 
-  const tol = currRange * 1e-6;
+  // Allow tiny broker quote open-tick tolerance (up to 1.5% of prior body) while preserving true engulfing structure
+  const tol = Math.max(currRange * 1e-6, Math.min(prevBody * 0.015, currRange * 0.015));
 
   if (requireEngulfingConfirmation) {
     if (prevBody <= 0) return null;
@@ -936,12 +962,20 @@ function detectCandidateCandleSetup(
   return null;
 }
 
-function estimateTotalCostPriceUnits(costSpec: TradingCostSpec): number {
+function estimateTotalCostPriceUnits(
+  costSpec: TradingCostSpec,
+  symbol?: string,
+  referencePrice?: number
+): number {
   const spreadPrice = costSpec.spreadPips * costSpec.pipSize;
   const slippageRoundTripPrice = 2 * costSpec.slippagePipsPerSide * costSpec.pipSize;
+  const base = symbol ? resolveApprovedInstrumentBase(symbol) : null;
+  const isUsdBase = (base === 'USDJPY' || base === 'USDCAD') && typeof referencePrice === 'number' && referencePrice > 0;
   const commissionPriceEq =
     costSpec.contractSize > 0
-      ? costSpec.commissionPerLotRoundTrip / costSpec.contractSize
+      ? isUsdBase
+        ? (costSpec.commissionPerLotRoundTrip * referencePrice) / costSpec.contractSize
+        : costSpec.commissionPerLotRoundTrip / costSpec.contractSize
       : 0;
   return spreadPrice + slippageRoundTripPrice + commissionPriceEq;
 }
@@ -1070,7 +1104,7 @@ export function evaluatePivotEngulfingStrategy(
     ...configOverrides,
   });
   const costSpec: TradingCostSpec = {
-    ...DEFAULT_XAUUSD_COST_SPEC,
+    ...resolveDefaultCostSpec(options.symbol),
     ...costOverrides,
   };
 
@@ -1095,11 +1129,12 @@ export function evaluatePivotEngulfingStrategy(
     ignoredUnfinishedCandles: 0,
   };
 
-  const totalCostPrice = estimateTotalCostPriceUnits(costSpec);
+  const symbolPermittedUniverse = !options.symbol || isApprovedInstrumentSymbol(options.symbol);
   const symbolAllowed =
     !options.symbol ||
-    config.tradingSymbols.length === 0 ||
-    config.tradingSymbols.some((s) => s.toLowerCase() === options.symbol!.toLowerCase());
+    (symbolPermittedUniverse &&
+      (config.tradingSymbols.length === 0 ||
+        config.tradingSymbols.some((s) => symbolsMatchCanonical(s, options.symbol!))));
 
   for (let i = 1; i < bars.length; i++) {
     const prev = bars[i - 1];
@@ -1247,9 +1282,9 @@ export function evaluatePivotEngulfingStrategy(
           `Price ${curr.close.toFixed(costSpec.decimals)} below ${config.pivotTimeframe} S1 ${pivots.s1.toFixed(costSpec.decimals)}`
         );
       }
-      if (curr.close >= pivots.r2 - 0.35 * riskDistance) {
+      if (curr.close >= pivots.r2) {
         trendReasons.push(
-          `Chasing into ${config.pivotTimeframe} R2 ceiling (${pivots.r2.toFixed(costSpec.decimals)})`
+          `Chasing above ${config.pivotTimeframe} R2 ceiling (${pivots.r2.toFixed(costSpec.decimals)})`
         );
       }
     } else {
@@ -1277,9 +1312,9 @@ export function evaluatePivotEngulfingStrategy(
           `Price ${curr.close.toFixed(costSpec.decimals)} above ${config.pivotTimeframe} R1 ${pivots.r1.toFixed(costSpec.decimals)}`
         );
       }
-      if (curr.close <= pivots.s2 + 0.35 * riskDistance) {
+      if (curr.close <= pivots.s2) {
         trendReasons.push(
-          `Selling into ${config.pivotTimeframe} S2 floor (${pivots.s2.toFixed(costSpec.decimals)})`
+          `Selling below ${config.pivotTimeframe} S2 floor (${pivots.s2.toFixed(costSpec.decimals)})`
         );
       }
     }
@@ -1363,6 +1398,7 @@ export function evaluatePivotEngulfingStrategy(
     }
 
     // Step 5: Cost-adjusted Reward:Risk check (accounts for spread + slippage + commission)
+    const totalCostPrice = estimateTotalCostPriceUnits(costSpec, options.symbol, curr.close);
     const netReward = rewardDistance - totalCostPrice;
     const netRisk = riskDistance + totalCostPrice;
     const netRewardRisk = netRisk > 0 ? netReward / netRisk : 0;
@@ -1508,8 +1544,9 @@ export function evaluatePivotEngulfingForMarket(
   }
 
   const symbolIncluded =
-    config.tradingSymbols.length === 0 ||
-    config.tradingSymbols.some((s) => s.toLowerCase() === market.symbol.toLowerCase());
+    isApprovedInstrumentSymbol(market.symbol) &&
+    (config.tradingSymbols.length === 0 ||
+      config.tradingSymbols.some((s) => symbolsMatchCanonical(s, market.symbol)));
 
   if (!market.candles || market.candles.length < 10) {
     return {
@@ -1599,7 +1636,10 @@ export function evaluatePivotEngulfingForMarket(
       Math.round((latestSignal.rewardDistance ?? config.fixedTakeProfitPips * market.pipSize) / market.pipSize)
     );
     const riskBudgetUsd = Math.max(0.5, (accountBalance * config.riskPerTradePct) / 100);
-    const dollarRiskPerLot = (latestSignal.riskDistance ?? slPips * market.pipSize) * market.contractSize;
+    const base = resolveApprovedInstrumentBase(market.symbol);
+    const isUsdBase = (base === 'USDJPY' || base === 'USDCAD') && market.bid > 0;
+    const rawDollarRiskPerLot = (latestSignal.riskDistance ?? slPips * market.pipSize) * market.contractSize;
+    const dollarRiskPerLot = isUsdBase ? rawDollarRiskPerLot / market.bid : rawDollarRiskPerLot;
     const rawLots = dollarRiskPerLot > 0 ? riskBudgetUsd / dollarRiskPerLot : fallbackLots;
     const minVol = market.volumeMin ?? 0.01;
     const maxVol = market.volumeMax ?? 100;

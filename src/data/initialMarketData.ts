@@ -1,76 +1,26 @@
 import { ActivityLogItem, Candle, MarketSymbol, OpenTrade, TradingSettings } from '../types/trading';
 
-function buildXauCandles(): Candle[] {
-  // 84 candles shaped faithfully like the terminal screenshot:
-  // 10:00 -> 15:00 rally to 2651, 18:00 dip to 2639, 21:00 bounce, 6 Dec -> 09:00 climb to 2654.87
-  const anchors: number[] = [
-    2638.5, 2639.2, 2640.1, 2639.8, 2641.0, 2642.4, 2641.7, 2643.2, 2644.1, 2643.6,
-    2645.2, 2646.0, 2645.3, 2646.8, 2647.9, 2649.1, 2648.6, 2650.2, 2651.5, 2652.1,
-    2651.4, 2650.6, 2649.8, 2648.9, 2647.2, 2645.8, 2644.1, 2643.3, 2642.0, 2640.8,
-    2639.9, 2641.2, 2642.5, 2643.1, 2644.2, 2643.7, 2645.4, 2646.3, 2644.9, 2643.8,
-    2642.9, 2643.5, 2644.8, 2645.6, 2646.2, 2647.1, 2646.5, 2647.8, 2648.9, 2649.4,
-    2650.1, 2649.6, 2650.8, 2651.7, 2652.3, 2651.5, 2652.4, 2653.8, 2652.9, 2651.8,
-    2652.2, 2653.1, 2654.0, 2653.4, 2654.6, 2655.3, 2656.0, 2656.5, 2655.9, 2656.4,
-    2657.1, 2656.6, 2655.8, 2655.2, 2655.6, 2654.9, 2653.8, 2654.4, 2655.1, 2654.32,
-  ];
+const M15_SEC = 900;
+const SIM_BASE_TIME = Math.floor(Date.UTC(2026, 11, 5, 0, 0, 0) / 1000);
 
-  const labels: Record<number, string> = {
-    10: '12:00',
-    20: '15:00',
-    30: '18:00',
-    40: '21:00',
-    50: '6 Dec',
-    60: '03:00',
-    70: '06:00',
-    79: '09:00',
-  };
-
-  const candles: Candle[] = [];
-  for (let i = 0; i < anchors.length; i++) {
-    const prev = i === 0 ? 2637.8 : anchors[i - 1];
-    const close = i === anchors.length - 1 ? 2654.87 : anchors[i];
-    const open = i === anchors.length - 1 ? 2654.32 : Number((prev + (Math.sin(i * 1.7) * 0.25)).toFixed(2));
-    const high = i === anchors.length - 1
-      ? 2655.21
-      : Number((Math.max(open, close) + 0.55 + Math.abs(Math.cos(i * 2.1)) * 0.95).toFixed(2));
-    const low = i === anchors.length - 1
-      ? 2653.17
-      : Number((Math.min(open, close) - 0.50 - Math.abs(Math.sin(i * 1.9)) * 0.90).toFixed(2));
-
-    // Smooth rising EMA 200 from 2638.00 to 2650.10
-    const t = i / (anchors.length - 1);
-    const ema200 = Number((2638.0 + t * 12.1 + Math.sin(t * Math.PI) * 0.4).toFixed(2));
-
-    candles.push({
-      timeLabel: labels[i] ?? '',
-      open,
-      high,
-      low,
-      close,
-      ema200,
-    });
-  }
-
-  return candles;
-}
-
-function buildGenericCandles(
+function buildCandlesWithVolume(
+  count: number,
   startPrice: number,
   endPrice: number,
   volatility: number,
   decimals: number,
-  emaOffset: number
+  emaOffset: number,
+  seedOffset: number
 ): Candle[] {
-  const count = 80;
   const labels: Record<number, string> = {
-    10: '12:00',
-    20: '15:00',
-    30: '18:00',
-    40: '21:00',
-    50: '6 Dec',
-    60: '03:00',
-    70: '06:00',
-    79: '09:00',
+    15: '12:00',
+    30: '15:00',
+    45: '18:00',
+    60: '21:00',
+    75: '6 Dec',
+    90: '03:00',
+    105: '06:00',
+    [count - 1]: '09:00',
   };
 
   const candles: Candle[] = [];
@@ -78,22 +28,35 @@ function buildGenericCandles(
   const step = (endPrice - startPrice) / count;
 
   for (let i = 0; i < count; i++) {
-    const wave = Math.sin(i * 0.35) * volatility * 1.4 + Math.cos(i * 0.8) * volatility * 0.6;
+    const wave =
+      Math.sin((i + seedOffset) * 0.42) * volatility * 1.45 +
+      Math.cos((i + seedOffset) * 0.85) * volatility * 0.65;
     const open = Number(current.toFixed(decimals));
     const next = i === count - 1 ? endPrice : startPrice + step * (i + 1) + wave;
     const close = Number(next.toFixed(decimals));
-    const high = Number((Math.max(open, close) + volatility * (0.4 + Math.abs(Math.sin(i)))).toFixed(decimals));
-    const low = Number((Math.min(open, close) - volatility * (0.4 + Math.abs(Math.cos(i)))).toFixed(decimals));
+    const high = Number(
+      (Math.max(open, close) + volatility * (0.35 + Math.abs(Math.sin(i + seedOffset)) * 0.7)).toFixed(decimals)
+    );
+    const low = Number(
+      (Math.min(open, close) - volatility * (0.35 + Math.abs(Math.cos(i + seedOffset)) * 0.7)).toFixed(decimals)
+    );
     const ema200 = Number((startPrice + step * i * 0.85 - emaOffset).toFixed(decimals));
+    const rangeRatio = volatility > 0 ? (high - low) / volatility : 1;
+    const volume = Math.max(
+      45,
+      Math.round(80 + rangeRatio * 38 + (i % 9 === 0 ? 75 : (Math.sin(i * 1.3 + seedOffset) + 1) * 18))
+    );
     current = close;
 
     candles.push({
+      time: SIM_BASE_TIME + i * M15_SEC,
       timeLabel: labels[i] ?? '',
       open,
       high,
       low,
       close,
       ema200,
+      volume,
     });
   }
 
@@ -108,14 +71,30 @@ export const INITIAL_MARKETS: MarketSymbol[] = [
     decimals: 5,
     pipSize: 0.0001,
     contractSize: 100000,
-    spreadPips: 0.6,
+    spreadPips: 0.8,
     confluenceScore: 7,
     bias: 'Bullish',
     bid: 1.16762,
-    ask: 1.16768,
+    ask: 1.16770,
     dayChange: 0.00142,
     dayChangePct: 0.12,
-    candles: buildGenericCandles(1.1642, 1.16762, 0.00045, 5, 0.0011),
+    candles: buildCandlesWithVolume(120, 1.1635, 1.16762, 0.00045, 5, 0.0011, 1),
+  },
+  {
+    symbol: 'USDJPYm',
+    displayName: 'US Dollar / Japanese Yen',
+    category: 'Forex',
+    decimals: 3,
+    pipSize: 0.01,
+    contractSize: 100000,
+    spreadPips: 1.0,
+    confluenceScore: 6,
+    bias: 'Bullish',
+    bid: 150.425,
+    ask: 150.435,
+    dayChange: 0.385,
+    dayChangePct: 0.26,
+    candles: buildCandlesWithVolume(120, 149.85, 150.425, 0.065, 3, 0.18, 2),
   },
   {
     symbol: 'GBPUSDm',
@@ -124,62 +103,62 @@ export const INITIAL_MARKETS: MarketSymbol[] = [
     decimals: 5,
     pipSize: 0.0001,
     contractSize: 100000,
-    spreadPips: 0.9,
+    spreadPips: 1.0,
     confluenceScore: 8,
     bias: 'Bullish',
     bid: 1.27480,
-    ask: 1.27489,
+    ask: 1.27490,
     dayChange: 0.00290,
     dayChangePct: 0.23,
-    candles: buildGenericCandles(1.2704, 1.2748, 0.00055, 5, 0.0014),
+    candles: buildCandlesWithVolume(120, 1.2698, 1.2748, 0.00055, 5, 0.0014, 3),
+  },
+  {
+    symbol: 'AUDUSDm',
+    displayName: 'Australian Dollar / US Dollar',
+    category: 'Forex',
+    decimals: 5,
+    pipSize: 0.0001,
+    contractSize: 100000,
+    spreadPips: 1.0,
+    confluenceScore: 5,
+    bias: 'Waiting',
+    bid: 0.64285,
+    ask: 0.64295,
+    dayChange: -0.00095,
+    dayChangePct: -0.15,
+    candles: buildCandlesWithVolume(120, 0.6442, 0.64285, 0.00038, 5, -0.0009, 4),
+  },
+  {
+    symbol: 'USDCADm',
+    displayName: 'US Dollar / Canadian Dollar',
+    category: 'Forex',
+    decimals: 5,
+    pipSize: 0.0001,
+    contractSize: 100000,
+    spreadPips: 1.1,
+    confluenceScore: 6,
+    bias: 'Bearish',
+    bid: 1.40840,
+    ask: 1.40851,
+    dayChange: -0.00165,
+    dayChangePct: -0.12,
+    candles: buildCandlesWithVolume(120, 1.4112, 1.4084, 0.00048, 5, -0.0012, 5),
   },
   {
     symbol: 'XAUUSDm',
     displayName: 'Gold / US Dollar',
     category: 'Metals',
     decimals: 2,
-    pipSize: 0.10,
+    pipSize: 0.1,
     contractSize: 100,
     spreadPips: 2.0,
-    confluenceScore: 5,
-    bias: 'Waiting',
-    bid: 2654.87,
-    ask: 2655.07,
-    dayChange: 0.55,
-    dayChangePct: 0.02,
-    candles: buildXauCandles(),
-  },
-  {
-    symbol: 'BTCUSDm',
-    displayName: 'Bitcoin / US Dollar',
-    category: 'Crypto',
-    decimals: 2,
-    pipSize: 1.0,
-    contractSize: 1,
-    spreadPips: 18.0,
     confluenceScore: 6,
     bias: 'Bullish',
-    bid: 99420.50,
-    ask: 99438.50,
-    dayChange: 1245.0,
-    dayChangePct: 1.27,
-    candles: buildGenericCandles(97850, 99420.5, 185, 2, 650),
-  },
-  {
-    symbol: 'ETHUSDm',
-    displayName: 'Ethereum / US Dollar',
-    category: 'Crypto',
-    decimals: 2,
-    pipSize: 0.1,
-    contractSize: 1,
-    spreadPips: 1.8,
-    confluenceScore: 7,
-    bias: 'Bullish',
-    bid: 3982.40,
-    ask: 3984.20,
-    dayChange: 48.6,
-    dayChangePct: 1.24,
-    candles: buildGenericCandles(3910, 3982.4, 9.5, 2, 28),
+    bid: 2654.87,
+    ask: 2655.07,
+    dayChange: 6.45,
+    dayChangePct: 0.24,
+    candles: buildCandlesWithVolume(120, 2641.2, 2654.87, 1.35, 2, 3.6, 6),
   },
 ];
 
@@ -230,7 +209,7 @@ export const INITIAL_LOGS: ActivityLogItem[] = [
     timestamp: '06/12/2026 09:25:10',
     level: 'info',
     iconType: 'chart',
-    message: 'Scanning Markets... 60 symbols',
+    message: 'Scanning 6 approved instruments (EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD)',
   },
   {
     id: 'log-2',
@@ -253,7 +232,7 @@ export const INITIAL_SETTINGS: TradingSettings = {
   timeframe: 'M15',
   strategy: 'Confluence',
   tradingMode: 'Live Trading',
-  symbolScope: 'All Exness Markets',
+  symbolScope: 'Forex & Gold Only',
   maxOpenTrades: 5,
   maxDailyLoss: '-5%',
   enableTakeProfit: true,

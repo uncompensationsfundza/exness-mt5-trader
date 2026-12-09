@@ -23,6 +23,7 @@ import {
   validateFastProfitProtectionConfig,
   validateSlTpSettings,
 } from '../services/riskProtection';
+import { isApprovedInstrumentSymbol } from '../services/instrumentUniverse';
 
 export interface PersistedAppSettings {
   version: 1;
@@ -80,7 +81,7 @@ export const DEFAULT_TRADING_SETTINGS: TradingSettings = {
   timeframe: 'M15',
   strategy: 'Confluence',
   tradingMode: 'Live Trading',
-  symbolScope: 'All Exness Markets',
+  symbolScope: 'Forex & Gold Only',
   maxOpenTrades: 5,
   maxDailyLoss: '-5%',
   enableTakeProfit: true,
@@ -307,7 +308,12 @@ export function validatePersistedSettings(raw: unknown): {
     raw.selectedSymbol.trim().length > 0 &&
     raw.selectedSymbol.trim().length <= 32
   ) {
-    selectedSymbol = raw.selectedSymbol.trim();
+    const candidateSym = raw.selectedSymbol.trim();
+    if (isApprovedInstrumentSymbol(candidateSym)) {
+      selectedSymbol = candidateSym;
+    } else {
+      warnings.push(`Unsupported selectedSymbol (${candidateSym}); using default ${defaults.selectedSymbol}`);
+    }
   } else if (raw.selectedSymbol !== undefined) {
     warnings.push('Invalid selectedSymbol; using default');
   }

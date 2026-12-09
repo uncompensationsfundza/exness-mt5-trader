@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { INITIAL_MARKETS } from '../src/data/initialMarketData';
+import {
+  APPROVED_INSTRUMENT_BASES,
+  buildPrioritySymbolRequests,
+  isApprovedInstrumentSymbol,
+  resolveApprovedInstrumentBase,
+  resolveUniverseFromLiveSymbols,
+  symbolsMatchCanonical,
+} from '../src/services/instrumentUniverse';
+import {
+  DEFAULT_PIVOT_ENGULFING_CONFIG,
+  StrategyBar,
+  evaluatePivotEngulfingForMarket,
+  evaluatePivotEngulfingStrategy,
+  validatePivotEngulfingConfig,
+} from '../src/services/pivotEngulfingStrategy';
+import {
+  DEFAULT_FAST_PROFIT_PROTECTION,
+  evaluatePositionFastProfitProtection,
+} from '../src/services/riskProtection';
+import { MarketSymbol, OpenTrade } from '../src/types/trading';
+
+const M15_SEC = 900;
+const BASE_TS = Date.UTC(2026, 10, 1, 0, 0, 0) / 1000;
+
+function makeLiveSymbol(overrides: Partial<MarketSymbol> & { symbol: string }): MarketSymbol {
+  return {
+    displayName: overrides.symbol,
+    category: overrides.symbol.toUpperCase().includes('XAU') ? 'Metals' : 'Forex',
+    decimals: overrides.symbol.toUpperCase().includes('JPY')
+      ? 3
+      : overrides.symbol.toUpperCase().includes('XAU')
+      ? 2
+      : 5,
+    pipSize: overrides.symbol.toUpperCase().includes('JPY')
+      ? 0.01
+      : overrides.symbol.toUpperCase().includes('XAU')
+      ? 0.1
+      : 0.0001,
+    contractSize: overrides.symbol.toUpperCase().includes('XAU') ? 100 : 100000,
+    spreadPips: 1.0,
+    confluenceScore: 0,
+    bias: 'Waiting',
+    bid: 1.1,
+    ask: 1.1001,
+    dayChange: 0,
+    dayChangePct: 0,
+    candles: [],
+    tradable: true,
+    enabled: true,
+    ...overrides,
+  };
+}
+
+function createRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state += 0x6d2b79f5;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function generateInstrumentM15Bars(
+  totalBars: number,
+  startPrice: number,
+  atrScale: number,
+  decimals: number,
+  seed: number
+): StrategyBar[] {
+  const rng = createRng(seed);
+  const bars: StrategyBar[] = [];
+  const roundP = (v: number) => {
+    const f = Math.pow(10, decimals);
+    return Math.round(v * f) / f;
+  };
+
+  let price = startPrice;
+  for (let i = 0; i < totalBars; i++) {
+    const block = Math.floor(i / 72) % 2;
+    const pos = i % 72;
+    const noise = (rng() - 0.5) * atrScale * 0.85;
+    let barBody = (block === 0 ? 0.24 : -0.24) * atrScale + noise;
+    let volume = Math.round(85 + rng() * 45);
+
+    if (pos === 24 || pos === 48) {
+      barBody = (block === 0 ? -0.75 : 0.75) * atrScale;
+      volume = 95;
+    } else if ((pos === 25 || pos === 49) && i > 0) {
+      const prev = bars[i - 1];
+      const prevBody = Math.abs(prev.close - prev.open);
+      if (block === 0) {
+        const open = roundP(prev.close - atrScale * 0.02);
+        const close = roundP(prev.open + Math.max(prevBody * 1.45, atrScale * 1.05));
+        const high = roundP(close + atrScale * 0.14);
+        const low = roundP(open - atrScale * 0.12);
+        bars.push({
+          time: BASE_TS + i * M15_SEC,
+          open,
+          high,
+          low,
+          close,
+          volume: 215,
+          isClosed: true,
+        });
+        price = close;
+        continue;
+      } else {
+        const open = roundP(prev.close + atrScale * 0.02);
+        const close = roundP(prev.open - Math.max(prevBody * 1.45, atrScale * 1.05));
+        const high = roundP(open + atrScale * 0.12);
+        const low = roundP(close - atrScale * 0.14);
+        bars.push({
+          time: BASE_TS + i * M15_SEC,
+          open,
+          high,
+          low,
+          close,
+          volume: 220,
+          isClosed: true,
+        });
+        price = close;
+        continue;
+      }
+    }
+
+    const open = roundP(price);
+    const close = roundP(Math.max(atrScale * 10, open + barBody));
+    const high = roundP(Math.max(open, close) + (0.12 + rng() * 0.3) * atrScale);
+    const low = roundP(Math.min(open, close) - (0.12 + rng() * 0.3) * atrScale);
+    bars.push({
+      time: BASE_TS + i * M15_SEC,
+      open,
+      high,
+      low,
+      close,
+      volume,
+      isClosed: true,
+    });
+    price = close;
+  }
+  return bars;
+}
+
+test('Task 1: restricts universe strictly to the 6 approved instruments and resolves broker suffixes cleanly without substitution', () => {
+  // INITIAL_MARKETS must hold strictly the 6 approved instruments
+  assert.equal(INITIAL_MARKETS.length, 6);
+  assert.deepEqual(
+    INITIAL_MARKETS.map((m) => resolveApprovedInstrumentBase(m.symbol)),
+    [...APPROVED_INSTRUMENT_BASES]
+  );
+
+  // Suffix matching handles plain, m, c, r, z, .m while rejecting non-approved crosses/crypto/oil
+  assert.equal(resolveApprovedInstrumentBase('EURUSDm'), 'EURUSD');
+  assert.equal(resolveApprovedInstrumentBase('EURUSD'), 'EURUSD');
+  assert.equal(resolveApprovedInstrumentBase('USDJPYc'), 'USDJPY');
+  assert.equal(resolveApprovedInstrumentBase('GBPUSD.r'), 'GBPUSD');
+  assert.equal(resolveApprovedInstrumentBase('XAUUSDz'), 'XAUUSD');
+  assert.equal(isApprovedInstrumentSymbol('BTCUSDm'), false);
+  assert.equal(isApprovedInstrumentSymbol('ETHUSDm'), false);
+  assert.equal(isApprovedInstrumentSymbol('USOILm'), false);
+  assert.equal(isApprovedInstrumentSymbol('EURGBP'), false);
+  assert.equal(isApprovedInstrumentSymbol('EURUSDJPY'), false);
+  assert.equal(symbolsMatchCanonical('EURUSDm', 'EURUSDc'), true);
+  assert.equal(symbolsMatchCanonical('EURUSDm', 'GBPUSDm'), false);
+
+  // Simulated broker feed containing removed symbols + mixed suffixes + missing AUDUSD & USDCAD
+  const mixedFeed: MarketSymbol[] = [
+    makeLiveSymbol({ symbol: 'BTCUSDm', category: 'Crypto', bid: 99000, ask: 99020 }),
+    makeLiveSymbol({ symbol: 'USOILm', bid: 70.1, ask: 70.15 }),
+    makeLiveSymbol({ symbol: 'EURGBPm', bid: 0.85, ask: 0.8502 }),
+    makeLiveSymbol({ symbol: 'EURUSDc', bid: 1.167, ask: 1.1671 }),
+    makeLiveSymbol({ symbol: 'USDJPYc', bid: 150.25, ask: 150.26 }),
+    makeLiveSymbol({ symbol: 'GBPUSD', bid: 1.274, ask: 1.2741 }),
+    makeLiveSymbol({ symbol: 'XAUUSDc', bid: 2652.1, ask: 2652.3 }),
+  ];
+
+  const resolved = resolveUniverseFromLiveSymbols(mixedFeed, { preferredSymbol: 'XAUUSDc' });
+  assert.equal(resolved.markets.length, 6);
+  assert.deepEqual(
+    resolved.markets.map((m) => m.symbol),
+    ['EURUSDc', 'USDJPYc', 'GBPUSD', 'AUDUSD', 'USDCAD', 'XAUUSDc']
+  );
+  assert.deepEqual(resolved.unavailableBases, ['AUDUSD', 'USDCAD']);
+
+  const aud = resolved.markets.find((m) => m.symbol === 'AUDUSD');
+  const cad = resolved.markets.find((m) => m.symbol === 'USDCAD');
+  assert.ok(aud && aud.tradable === false && aud.untradableReason?.includes('Unavailable'));
+  assert.ok(cad && cad.tradable === false && cad.untradableReason?.includes('Unavailable'));
+  // Never includes removed instruments
+  assert.equal(
+    resolved.markets.some((m) => ['BTCUSDm', 'USOILm', 'EURGBPm'].includes(m.symbol)),
+    false
+  );
+
+  // Priority request builder only asks MT5 for the 6 approved pairs
+  const priority = buildPrioritySymbolRequests('BTCUSDm');
+  assert.equal(priority.includes('BTCUSDm'), false);
+  assert.ok(priority.includes('EURUSDm') && priority.includes('USDJPYc') && priority.includes('XAUUSD'));
+});
+
+test('Task 1: unapproved symbols are blocked from new orders while open positions on removed instruments remain protected', () => {
+  // Pivot Engulfing validator rejects lists with no approved instruments
+  const badCfg = validatePivotEngulfingConfig({
+    ...DEFAULT_PIVOT_ENGULFING_CONFIG,
+    tradingSymbols: ['BTCUSDm', 'USOILm'],
+  });
+  assert.equal(badCfg.valid, false);
+  assert.ok(badCfg.errors.tradingSymbols);
+
+  // Strategy evaluation marks unapproved symbol non-executable
+  const btcBars = generateInstrumentM15Bars(160, 99000, 150, 2, 101);
+  const btcEval = evaluatePivotEngulfingStrategy(btcBars, DEFAULT_PIVOT_ENGULFING_CONFIG, undefined, {
+    symbol: 'BTCUSDm',
+  });
+  assert.equal(btcEval.executableSignals.length, 0);
+
+  // Existing open position on a removed instrument (e.g. BTCUSDm) still receives Fast Profit Protection
+  const legacyOpenTrade: OpenTrade = {
+    id: 901,
+    symbol: 'BTCUSDm',
+    type: 'BUY',
+    lots: 0.1,
+    entryPrice: 99000,
+    sl: 98950,
+    tp: 99200,
+    profit: 2.5,
+    swap: 0,
+    commission: 0,
+    netProfit: 2.5,
+    openedAt: '06/12/2026 09:00:00',
+    source: 'AUTO',
+  };
+  const btcMarket = makeLiveSymbol({
+    symbol: 'BTCUSDm',
+    category: 'Crypto',
+    decimals: 2,
+    pipSize: 1.0,
+    point: 0.01,
+    tickSize: 0.01,
+    tickValue: 0.01,
+    tickValueProfit: 0.01,
+    contractSize: 1,
+    bid: 99025,
+    ask: 99035,
+  });
+
+  const protDecision = evaluatePositionFastProfitProtection({
+    trade: legacyOpenTrade,
+    market: btcMarket,
+    config: {
+      ...DEFAULT_FAST_PROFIT_PROTECTION,
+      enableQuickTakeProfit: true,
+      quickProfitPips: 10,
+    },
+  });
+  assert.equal(protDecision.action, 'CLOSE_QUICK_TP');
+});
+
+test('Task 2: Pivot Engulfing generates valid BUY and SELL signals across all 6 approved instruments and varying broker suffixes', () => {
+  const specs: Array<{ symbol: string; start: number; atr: number; dec: number; seed: number }> = [
+    { symbol: 'EURUSDm', start: 1.165, atr: 0.0012, dec: 5, seed: 11 },
+    { symbol: 'USDJPYc', start: 150.2, atr: 0.18, dec: 3, seed: 22 },
+    { symbol: 'GBPUSD', start: 1.274, atr: 0.0014, dec: 5, seed: 33 },
+    { symbol: 'AUDUSDm', start: 0.643, atr: 0.0009, dec: 5, seed: 44 },
+    { symbol: 'USDCAD.r', start: 1.408, atr: 0.0012, dec: 5, seed: 55 },
+    { symbol: 'XAUUSDm', start: 2650.0, atr: 1.4, dec: 2, seed: 66 },
+  ];
+
+  for (const s of specs) {
+    const bars = generateInstrumentM15Bars(600, s.start, s.atr, s.dec, s.seed);
+    const evalRes = evaluatePivotEngulfingStrategy(bars, DEFAULT_PIVOT_ENGULFING_CONFIG, undefined, {
+      symbol: s.symbol,
+    });
+    assert.ok(
+      evalRes.summary.acceptedBuy > 0,
+      `Expected >= 1 BUY signal for ${s.symbol}, got 0 (${JSON.stringify(evalRes.summary)})`
+    );
+    assert.ok(
+      evalRes.summary.acceptedSell > 0,
+      `Expected >= 1 SELL signal for ${s.symbol}, got 0 (${JSON.stringify(evalRes.summary)})`
+    );
+    assert.equal(evalRes.summary.rejectedPermission, 0, `${s.symbol} must pass suffix-aware symbol whitelist`);
+  }
+
+  // Also confirm evaluatePivotEngulfingForMarket computes sane USDJPY & USDCAD lot sizes
+  const jpyBars = generateInstrumentM15Bars(120, 150.2, 0.18, 3, 22);
+  const jpyMarket = makeLiveSymbol({
+    symbol: 'USDJPYm',
+    bid: jpyBars[jpyBars.length - 1].close,
+    ask: jpyBars[jpyBars.length - 1].close + 0.01,
+    candles: jpyBars.map((b, idx) => ({
+      time: b.time,
+      timeLabel: String(idx),
+      open: b.open,
+      high: b.high,
+      low: b.low,
+      close: b.close,
+      ema200: 150.0,
+      volume: b.volume,
+    })),
+  });
+  const jpyAssessment = evaluatePivotEngulfingForMarket(
+    jpyMarket,
+    DEFAULT_PIVOT_ENGULFING_CONFIG,
+    undefined,
+    10000,
+    0.1
+  );
+  assert.ok(jpyAssessment.evaluation !== null);
+  assert.ok(jpyAssessment.lots >= 0.01 && jpyAssessment.lots <= 5);
+});
