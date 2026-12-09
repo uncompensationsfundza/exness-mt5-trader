@@ -1722,7 +1722,13 @@ export function App() {
     if (dataSourceMode !== 'LIVE_MT5' || !bridgeStatus?.mt5Connected) return;
     if (!fastProfitValidation.valid) return;
     if (openTradesRef.current.length === 0) return;
-    void runLiveFastProfitProtection(openTradesRef.current, marketsRef.current);
+    const protectionMarkets = [...positionMarketsRef.current];
+    for (const m of marketsRef.current) {
+      if (!protectionMarkets.some((pm) => pm.symbol.toLowerCase() === m.symbol.toLowerCase())) {
+        protectionMarkets.push(m);
+      }
+    }
+    void runLiveFastProfitProtection(openTradesRef.current, protectionMarkets);
   }, [
     fastProfitProtection,
     fastProfitValidation.valid,
