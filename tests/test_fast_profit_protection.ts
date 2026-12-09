@@ -521,3 +521,45 @@ test('Fast Profit Protection settings validate 1-100 pips and persist across ful
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Disabling any or all Fast Profit Protections never closes positions or removes existing SL/TP', () => {
+  const activeBuy: OpenTrade = {
+    id: 501,
+    symbol: 'XAUUSDm',
+    type: 'BUY',
+    lots: 0.1,
+    entryPrice: 2654.0,
+    sl: 2655.5,
+    tp: 2665.0,
+    profit: 25.0,
+    swap: -0.2,
+    commission: -0.7,
+    netProfit: 24.1,
+    openedAt: '',
+    source: 'MANUAL',
+  };
+
+  // All protections OFF -> NOOP, never closes and never zeroes SL/TP
+  const allOff = evaluatePositionFastProfitProtection({
+    trade: activeBuy,
+    market: GOLD_MARKET,
+    config: DEFAULT_FAST_PROFIT_PROTECTION,
+  });
+  assert.equal(allOff.action, 'NOOP');
+
+  // Disabling Quick TP & Break-Even while Trailing SL would sit behind existing protective SL (2655.70 vs bid 2656.50, 12 pips distance = 2655.30 < 2655.50) -> NOOP
+  const trailDisabledOrBehind = evaluatePositionFastProfitProtection({
+    trade: activeBuy,
+    market: GOLD_MARKET,
+    config: {
+      enableQuickTakeProfit: false,
+      quickProfitPips: 10,
+      enableTrailingProfit: true,
+      trailingActivationPips: 10,
+      trailingDistancePips: 12,
+      enableBreakEven: false,
+      breakEvenActivationPips: 10,
+    },
+  });
+  assert.equal(trailDisabledOrBehind.action, 'NOOP');
+});

@@ -1034,6 +1034,7 @@ export function App() {
   );
 
   const handleManualTrade = (side: OrderSide) => {
+    emergencyStoppedRef.current = false;
     setEmergencyStopped(false);
     void executeOrder(activeMarket.symbol, side, manualLots, 'MANUAL');
   };
@@ -1182,6 +1183,7 @@ export function App() {
       setShowRealConfirmModal(true);
       return;
     }
+    emergencyStoppedRef.current = false;
     setEmergencyStopped(false);
     if (!autoTrade) {
       setAutoTrade(true);
@@ -1200,6 +1202,8 @@ export function App() {
 
   // Requirement §5: Emergency STOP halts automated entries & scanner submissions WITHOUT silently liquidating positions
   const handleEmergencyStop = () => {
+    autoTradeRef.current = false;
+    emergencyStoppedRef.current = true;
     setAutoTrade(false);
     setEmergencyStopped(true);
     appendLog(
