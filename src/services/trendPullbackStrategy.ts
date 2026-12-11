@@ -2,6 +2,7 @@ import {
   Candle,
   MarketBias,
   MarketSymbol,
+  OpenTrade,
   OrderSide,
   PivotTimeframe,
   StopLossMethod,
@@ -139,7 +140,7 @@ export const VALID_LOT_SIZING_MODES: readonly TrendPullbackLotMode[] = [
 export const DEFAULT_TREND_PULLBACK_CONFIG: TrendPullbackConfig = {
   entryTimeframe: 'M15',
   pivotTimeframe: 'H1',
-  enableSessionFilter: true,
+  enableSessionFilter: false,
   startHour: 9,
   endHour: 18,
   enableSpreadFilter: true,
@@ -560,8 +561,30 @@ export function calculateMacdSeries(
 }
 
 /**
+ * Formats MT5 broker server epoch seconds into HH:MM:SS or HH:MM using UTC getters
+ * (because MT5 encodes tick/bar timestamps in Broker Server Time, not local PC timezone).
+ */
+export function formatBrokerServerTime(timestampSec: number, withSeconds = false): string {
+  if (!Number.isFinite(timestampSec) || timestampSec <= 0) return '--:--';
+  const d = new Date(timestampSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const base = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  return withSeconds ? `${base}:${pad(d.getUTCSeconds())}` : base;
+}
+
+export function formatBrokerUtcOffsetLabel(offsetSec?: number): string {
+  if (offsetSec === undefined || !Number.isFinite(offsetSec)) return 'Server Time';
+  const hours = offsetSec / 3600;
+  const sign = hours >= 0 ? '+' : '-';
+  const absH = Math.abs(hours);
+  const label = Number.isInteger(absH) ? String(absH) : absH.toFixed(1);
+  return `GMT${sign}${label}`;
+}
+
+/**
  * Checks whether broker server timestamp falls inside [StartHour, EndHour) in broker server time.
- * MT5 candle & tick timestamps are shifted to broker server epoch seconds, so getUTCHours() gives broker server hour.
+ * MT5 candle & tick timestamps are encoded in Broker Server Time, so getUTCHours() extracts the exact
+ * broker server hour regardless of the local Windows machine's timezone setting.
  */
 export function isWithinBrokerSessionHours(
   timestampSec: number,
@@ -819,7 +842,7 @@ export function evaluateTrendPullbackStrategy(
       continue;
     }
 
-    // Session Filter (09:00–18:00 broker server time by default)
+    // Optional Session Filter (disabled by default: unrestricted whenever market is open)
     if (config.enableSessionFilter && !sessionCheck.inSession) {
       summary.rejectedSession += 1;
       signals.push({
@@ -994,6 +1017,22 @@ export interface TrendPullbackMarketAssessment {
   evaluation: TrendPullbackEvaluationResult | null;
 }
 
+export function resolveMarketBrokerTimestampSec(
+  market: MarketSymbol,
+  bridgeServerTimeSec?: number
+): number {
+  if (market.tickTime && market.tickTime > 1_000_000_000) {
+    return market.tickTime;
+  }
+  if (typeof bridgeServerTimeSec === 'number' && bridgeServerTimeSec > 1_000_000_000) {
+    return bridgeServerTimeSec;
+  }
+  if (market.candles && market.candles.length > 0) {
+    return market.candles[market.candles.length - 1]?.time ?? 0;
+  }
+  return 0;
+}
+
 /**
  * Live & simulation market adapter for the Trend-Pullback Confluence Strategy.
  */
@@ -1001,19 +1040,19 @@ export function evaluateTrendPullbackForMarket(
   market: MarketSymbol,
   config: TrendPullbackConfig,
   accountBalance = 500,
-  fallbackLots = 0.01
+  fallbackLots = 0.01,
+  bridgeServerTimeSec?: number
 ): TrendPullbackMarketAssessment {
   const spreadPoints = computeSymbolSpreadPoints(market);
-  const rawServerTs =
-    market.tickTime && market.tickTime > 0
-      ? market.tickTime
-      : market.candles && market.candles.length > 0
-      ? market.candles[market.candles.length - 1]?.time ?? 0
-      : 0;
-  const sessionInfo =
+  const rawServerTs = resolveMarketBrokerTimestampSec(market, bridgeServerTimeSec);
+  const rawSession =
     rawServerTs > 0
       ? isWithinBrokerSessionHours(rawServerTs, config.startHour, config.endHour)
       : { inSession: !config.enableSessionFilter, serverHour: null as number | null };
+  const sessionInfo = {
+    serverHour: rawSession.serverHour,
+    inSession: !config.enableSessionFilter || rawSession.inSession,
+  };
 
   const computeConfiguredLots = (riskDistPrice: number | null, slPipsVal: number): number => {
     const minVol = market.volumeMin ?? 0.01;
@@ -1239,4 +1278,320 @@ export function evaluateTrendPullbackForMarket(
     inSession: sessionInfo.inSession,
     evaluation,
   };
+}
+
+export type TrendPullbackDiagnosticCode =
+  | 'SIGNAL READY'
+  | 'WAITING FOR CANDLES'
+  | 'OUTSIDE SESSION'
+  | 'SPREAD BLOCKED'
+  | 'NO MACD CROSSOVER'
+  | 'EMA FILTER FAILED'
+  | 'RSI FILTER FAILED'
+  | 'MAX TRADES REACHED'
+  | 'POSITION ALREADY OPEN'
+  | 'MARKET CLOSED'
+  | 'UNAVAILABLE'
+  | 'COST / STRUCTURE FILTER'
+  | 'DISABLED';
+
+export interface TrendPullbackSymbolDiagnostic {
+  base: string;
+  resolvedSymbol: string;
+  decimals: number;
+  statusCode: TrendPullbackDiagnosticCode;
+  signal: OrderSide | null;
+  candleCount: number;
+  requiredCandles: number;
+  indicatorsReady: boolean;
+  serverTimeSec: number | null;
+  serverTimeFormatted: string;
+  serverHour: number | null;
+  sessionStatus: 'UNRESTRICTED' | 'IN SESSION' | 'OUTSIDE SESSION' | 'UNKNOWN';
+  spreadPoints: number;
+  maxSpreadPoints: number;
+  spreadOk: boolean;
+  close1: number | null;
+  ema200_1: number | null;
+  emaStatus: 'ABOVE EMA200' | 'BELOW EMA200' | 'AT EMA200' | 'WARMING';
+  rsi2: number | null;
+  rsiStatus: string;
+  macdMain1: number | null;
+  macdSignal1: number | null;
+  macdMain2: number | null;
+  macdSignal2: number | null;
+  macdStatus: 'BULL CROSS' | 'BEAR CROSS' | 'NO CROSS' | 'WARMING';
+  openPositionCount: number;
+  positionRestriction: string;
+  reason: string;
+}
+
+export interface BuildTrendPullbackDiagnosticsParams {
+  markets: readonly MarketSymbol[];
+  config: TrendPullbackConfig;
+  openTrades: readonly OpenTrade[];
+  maxOpenTrades: number;
+  bridgeServerTimeSec?: number;
+  accountBalance?: number;
+  fallbackLots?: number;
+}
+
+export function buildTrendPullbackDiagnostics({
+  markets,
+  config,
+  openTrades,
+  maxOpenTrades,
+  bridgeServerTimeSec,
+  accountBalance = 500,
+  fallbackLots = 0.01,
+}: BuildTrendPullbackDiagnosticsParams): TrendPullbackSymbolDiagnostic[] {
+  const requiredCandles = Math.max(
+    config.emaPeriod + 2,
+    config.macdSlowPeriod + config.macdSignalPeriod + 2,
+    config.rsiPeriod + 3
+  );
+  const totalOpenCount = openTrades.length;
+  const maxReached = totalOpenCount >= maxOpenTrades;
+
+  return markets.map((market) => {
+    const base = resolveApprovedInstrumentBase(market.symbol) ?? market.symbol;
+    const isUnavailable = Boolean(market.untradableReason?.startsWith('Unavailable:'));
+    const resolvedSymbol = isUnavailable ? 'Unavailable' : market.symbol;
+    const candleCount = market.candles?.length ?? 0;
+    const rawServerTs = resolveMarketBrokerTimestampSec(market, bridgeServerTimeSec);
+    const serverTimeFormatted = rawServerTs > 0 ? formatBrokerServerTime(rawServerTs, false) : '--:--';
+    const sessionCheck =
+      rawServerTs > 0
+        ? isWithinBrokerSessionHours(rawServerTs, config.startHour, config.endHour)
+        : { inSession: !config.enableSessionFilter, serverHour: null as number | null };
+
+    const sessionStatus: TrendPullbackSymbolDiagnostic['sessionStatus'] = !config.enableSessionFilter
+      ? 'UNRESTRICTED'
+      : rawServerTs <= 0
+      ? 'UNKNOWN'
+      : sessionCheck.inSession
+      ? 'IN SESSION'
+      : 'OUTSIDE SESSION';
+
+    const spreadPoints = computeSymbolSpreadPoints(market);
+    const spreadOk = !config.enableSpreadFilter || spreadPoints <= config.maxSpreadPoints;
+
+    const matchingTrades = openTrades.filter((t) => symbolsMatchCanonical(t.symbol, market.symbol));
+    const openPositionCount = matchingTrades.length;
+    const alreadyOpen = openPositionCount > 0;
+    const positionRestriction = alreadyOpen
+      ? `Position Open (${matchingTrades[0].symbol} ${matchingTrades[0].type})`
+      : maxReached
+      ? `Max Trades (${totalOpenCount}/${maxOpenTrades})`
+      : 'None';
+
+    // Always evaluate indicator series whenever sufficient candles are present, even if market is paused/open
+    let indicatorsReady = false;
+    let close1: number | null = null;
+    let ema200_1: number | null = null;
+    let rsi2: number | null = null;
+    let macdMain1: number | null = null;
+    let macdSignal1: number | null = null;
+    let macdMain2: number | null = null;
+    let macdSignal2: number | null = null;
+    let emaStatus: TrendPullbackSymbolDiagnostic['emaStatus'] = 'WARMING';
+    let rsiStatus = 'Warming';
+    let macdStatus: TrendPullbackSymbolDiagnostic['macdStatus'] = 'WARMING';
+
+    const hasBars = candleCount >= requiredCandles;
+    let evalRes: TrendPullbackEvaluationResult | null = null;
+    let idx1 = -1;
+
+    if (hasBars) {
+      const bars = candlesToStrategyBars(
+        market.candles,
+        config.entryTimeframe,
+        config.assumeLatestCandleForming
+      );
+      idx1 = config.assumeLatestCandleForming ? bars.length - 2 : bars.length - 1;
+      const idx2 = idx1 - 1;
+      if (idx1 >= 1 && idx2 >= 0) {
+        const costSpec: TradingCostSpec = {
+          pipSize: market.pipSize,
+          decimals: market.decimals,
+          contractSize: market.contractSize,
+          spreadPips: market.spreadPips,
+          slippagePipsPerSide: market.category === 'Forex' ? 0.2 : 0.3,
+          commissionPerLotRoundTrip: 7.0,
+          referenceLots: fallbackLots,
+        };
+        evalRes = evaluateTrendPullbackStrategy(bars, config, costSpec, {
+          symbol: market.symbol,
+          serverTimeSec: rawServerTs > 0 ? rawServerTs : undefined,
+          currentSpreadPoints: spreadPoints,
+        });
+
+        const c1 = bars[idx1]?.close;
+        const e1 = evalRes.series.ema200Series[idx1];
+        const r2 = evalRes.series.rsiSeries[idx2];
+        const m1 = evalRes.series.macdMainSeries[idx1];
+        const s1 = evalRes.series.macdSignalSeries[idx1];
+        const m2 = evalRes.series.macdMainSeries[idx2];
+        const s2 = evalRes.series.macdSignalSeries[idx2];
+
+        close1 = Number.isFinite(c1) ? c1 : null;
+        ema200_1 = Number.isFinite(e1) ? e1 : null;
+        rsi2 = Number.isFinite(r2) ? r2 : null;
+        macdMain1 = Number.isFinite(m1) ? m1 : null;
+        macdSignal1 = Number.isFinite(s1) ? s1 : null;
+        macdMain2 = Number.isFinite(m2) ? m2 : null;
+        macdSignal2 = Number.isFinite(s2) ? s2 : null;
+
+        indicatorsReady =
+          close1 !== null &&
+          ema200_1 !== null &&
+          rsi2 !== null &&
+          macdMain1 !== null &&
+          macdSignal1 !== null &&
+          macdMain2 !== null &&
+          macdSignal2 !== null;
+
+        if (close1 !== null && ema200_1 !== null) {
+          emaStatus =
+            close1 > ema200_1 ? 'ABOVE EMA200' : close1 < ema200_1 ? 'BELOW EMA200' : 'AT EMA200';
+        }
+        if (rsi2 !== null) {
+          if (rsi2 < config.rsiBuyMax) rsiStatus = `${rsi2.toFixed(1)} (<${config.rsiBuyMax} BUY ok)`;
+          else if (rsi2 > config.rsiSellMin) rsiStatus = `${rsi2.toFixed(1)} (>${config.rsiSellMin} SELL ok)`;
+          else rsiStatus = `${rsi2.toFixed(1)} (Neutral)`;
+        }
+        if (macdMain1 !== null && macdSignal1 !== null && macdMain2 !== null && macdSignal2 !== null) {
+          if (macdMain1 > macdSignal1 && macdMain2 <= macdSignal2) macdStatus = 'BULL CROSS';
+          else if (macdMain1 < macdSignal1 && macdMain2 >= macdSignal2) macdStatus = 'BEAR CROSS';
+          else macdStatus = 'NO CROSS';
+        }
+      }
+    }
+
+    const marketAssess = evaluateTrendPullbackForMarket(
+      market,
+      config,
+      accountBalance,
+      fallbackLots,
+      bridgeServerTimeSec
+    );
+
+    let statusCode: TrendPullbackDiagnosticCode;
+    let reason: string;
+    let signal: OrderSide | null = marketAssess.signal;
+
+    if (isUnavailable) {
+      statusCode = 'UNAVAILABLE';
+      signal = null;
+      reason = market.untradableReason || `${base} unavailable on connected MT5 account`;
+    } else if (market.enabled === false) {
+      statusCode = 'DISABLED';
+      signal = null;
+      reason = 'Symbol auto-scan disabled by user';
+    } else if (!indicatorsReady || !hasBars) {
+      if (market.tradable === false && !market.quotePending && candleCount === 0) {
+        statusCode = 'MARKET CLOSED';
+        reason = market.untradableReason || 'Market closed or no live quote';
+      } else {
+        statusCode = 'WAITING FOR CANDLES';
+        reason = `Waiting for candles (${candleCount}/${requiredCandles} bars loaded for EMA${config.emaPeriod}/RSI${config.rsiPeriod}/MACD)`;
+      }
+      signal = null;
+    } else if (market.tradable === false) {
+      statusCode = 'MARKET CLOSED';
+      signal = null;
+      reason = market.untradableReason || 'Market closed or quote unavailable';
+    } else if (config.enableSessionFilter && rawServerTs > 0 && !sessionCheck.inSession) {
+      statusCode = 'OUTSIDE SESSION';
+      signal = null;
+      reason = `Server ${serverTimeFormatted} outside session ${String(config.startHour).padStart(2, '0')}:00–${String(config.endHour).padStart(2, '0')}:00`;
+    } else if (config.enableSpreadFilter && spreadPoints > config.maxSpreadPoints) {
+      statusCode = 'SPREAD BLOCKED';
+      signal = null;
+      reason = `Spread ${spreadPoints} pts exceeds MaxSpreadPoints (${config.maxSpreadPoints} pts)`;
+    } else if (alreadyOpen) {
+      statusCode = 'POSITION ALREADY OPEN';
+      signal = null;
+      reason = `Blocked: existing open ${matchingTrades[0].type} position on ${matchingTrades[0].symbol}`;
+    } else if (maxReached) {
+      statusCode = 'MAX TRADES REACHED';
+      signal = null;
+      reason = `Max open trades reached (${totalOpenCount}/${maxOpenTrades})${
+        marketAssess.signal ? ` — ${marketAssess.signal} setup waiting` : ''
+      }`;
+    } else if (marketAssess.signal) {
+      statusCode = 'SIGNAL READY';
+      signal = marketAssess.signal;
+      reason = `SIGNAL READY (${marketAssess.signal} @ ${marketAssess.lots.toFixed(2)} lots, SL ${marketAssess.slPips}p / TP ${marketAssess.tpPips}p)`;
+    } else {
+      const latestSignal = evalRes?.signals.find((s) => s.barIndex === idx1);
+      if (macdStatus === 'BULL CROSS' || macdStatus === 'BEAR CROSS') {
+        const isBull = macdStatus === 'BULL CROSS';
+        const trendOk =
+          close1 !== null &&
+          ema200_1 !== null &&
+          (isBull ? close1 > ema200_1 : close1 < ema200_1);
+        const rsiOk =
+          rsi2 !== null && (isBull ? rsi2 < config.rsiBuyMax : rsi2 > config.rsiSellMin);
+        if (!trendOk) {
+          statusCode = 'EMA FILTER FAILED';
+          reason = latestSignal?.reason || `${macdStatus} rejected: Close[1] on wrong side of EMA200[1]`;
+        } else if (!rsiOk) {
+          statusCode = 'RSI FILTER FAILED';
+          reason =
+            latestSignal?.reason ||
+            `${macdStatus} rejected: RSI[2]=${rsi2?.toFixed(1) ?? '—'} outside ${isBull ? `< ${config.rsiBuyMax}` : `> ${config.rsiSellMin}`}`;
+        } else {
+          statusCode = 'COST / STRUCTURE FILTER';
+          reason = latestSignal?.reason || 'Blocked by Pivot SL/TP structure or Net R:R check';
+        }
+      } else {
+        statusCode = 'NO MACD CROSSOVER';
+        if (emaStatus === 'ABOVE EMA200') {
+          reason =
+            rsi2 !== null && rsi2 < config.rsiBuyMax
+              ? `Uptrend & RSI[2]=${rsi2.toFixed(1)} pullback ready — awaiting bullish MACD cross`
+              : `No MACD crossover | Uptrend (Close[1] > EMA200), RSI[2]=${rsi2?.toFixed(1) ?? '—'} (>= ${config.rsiBuyMax})`;
+        } else if (emaStatus === 'BELOW EMA200') {
+          reason =
+            rsi2 !== null && rsi2 > config.rsiSellMin
+              ? `Downtrend & RSI[2]=${rsi2.toFixed(1)} pullback ready — awaiting bearish MACD cross`
+              : `No MACD crossover | Downtrend (Close[1] < EMA200), RSI[2]=${rsi2?.toFixed(1) ?? '—'} (<= ${config.rsiSellMin})`;
+        } else {
+          reason = 'No MACD(12,26,9) crossover on closed bar [1] vs bar [2]';
+        }
+      }
+    }
+
+    return {
+      base,
+      resolvedSymbol,
+      decimals: market.decimals,
+      statusCode,
+      signal,
+      candleCount,
+      requiredCandles,
+      indicatorsReady,
+      serverTimeSec: rawServerTs > 0 ? rawServerTs : null,
+      serverTimeFormatted,
+      serverHour: sessionCheck.serverHour,
+      sessionStatus,
+      spreadPoints,
+      maxSpreadPoints: config.maxSpreadPoints,
+      spreadOk,
+      close1,
+      ema200_1,
+      emaStatus,
+      rsi2,
+      rsiStatus,
+      macdMain1,
+      macdSignal1,
+      macdMain2,
+      macdSignal2,
+      macdStatus,
+      openPositionCount,
+      positionRestriction,
+      reason,
+    };
+  });
 }

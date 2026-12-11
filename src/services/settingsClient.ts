@@ -9,6 +9,7 @@ import {
 export interface PersistedSettingsPayload {
   version?: 1;
   updatedAt?: string;
+  unrestrictedMarketHoursMigrated?: boolean;
   settings: TradingSettings;
   manualLots: number;
   selectedSymbol: string;
@@ -26,6 +27,7 @@ export interface LoadSettingsResponse {
   exists: boolean;
   restoredFromBackup: boolean;
   usedDefaults: boolean;
+  migrated?: boolean;
   warnings: string[];
   settingsPath?: string;
   data: PersistedSettingsPayload;
@@ -86,13 +88,28 @@ export async function loadPersistedSettings(): Promise<LoadSettingsResponse | nu
 
   const fallback = readBrowserFallback();
   if (fallback) {
+    let migrated = false;
+    let normalizedFallback = fallback;
+    if (fallback.unrestrictedMarketHoursMigrated !== true && fallback.trendPullback) {
+      migrated = true;
+      normalizedFallback = {
+        ...fallback,
+        unrestrictedMarketHoursMigrated: true,
+        trendPullback: {
+          ...fallback.trendPullback,
+          enableSessionFilter: false,
+        },
+      };
+      writeBrowserFallback(normalizedFallback);
+    }
     return {
       ok: true,
       exists: true,
       restoredFromBackup: false,
       usedDefaults: false,
+      migrated,
       warnings: ['Loaded from browser cache because desktop server was unreachable'],
-      data: fallback,
+      data: normalizedFallback,
     };
   }
   return null;

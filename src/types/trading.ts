@@ -62,6 +62,7 @@ export interface MarketSymbol {
   tickValueProfit?: number;
   tradeStopsLevel?: number;
   tradable?: boolean;
+  quotePending?: boolean;
   untradableReason?: string | null;
   volumeMin?: number;
   volumeMax?: number;
@@ -172,6 +173,7 @@ export interface BridgeStatus {
   reconnectAttempts: number;
   lastError: string | null;
   serverTime?: number;
+  serverUtcOffsetSec?: number;
 }
 
 export interface PivotEngulfingConfig {

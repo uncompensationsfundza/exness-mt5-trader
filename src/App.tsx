@@ -33,6 +33,7 @@ import { LogsView } from './components/LogsView';
 import { OpenTradesView } from './components/OpenTradesView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
+import { TrendPullbackDiagnosticsPanel } from './components/TrendPullbackDiagnosticsPanel';
 import {
   INITIAL_LOGS,
   INITIAL_MARKETS,
@@ -57,12 +58,19 @@ import {
 import {
   DEFAULT_TREND_PULLBACK_CONFIG,
   evaluateTrendPullbackForMarket,
+  formatBrokerServerTime,
+  formatBrokerUtcOffsetLabel,
   TrendPullbackEvaluationResult,
   validateTrendPullbackConfig,
 } from './services/trendPullbackStrategy';
 import {
+  isMarketEligibleForCandleFetch,
+  selectSymbolsForCandleRefresh,
+} from './services/multiSymbolScanner';
+import {
   buildPrioritySymbolRequests,
   isApprovedInstrumentSymbol,
+  resolveApprovedInstrumentBase,
   resolveUniverseFromLiveSymbols,
   symbolsMatchCanonical,
 } from './services/instrumentUniverse';
@@ -111,14 +119,16 @@ function evaluateSelectedStrategy(
   trendCandlesMap: Record<string, Candle[]>,
   accountBalance: number,
   fallbackLots: number,
-  activeTrendPullback: TrendPullbackConfig = DEFAULT_TREND_PULLBACK_CONFIG
+  activeTrendPullback: TrendPullbackConfig = DEFAULT_TREND_PULLBACK_CONFIG,
+  bridgeServerTimeSec?: number
 ) {
   if (activeSettings.strategy === 'Trend-Pullback Confluence') {
     const tpRes = evaluateTrendPullbackForMarket(
       mkt,
       activeTrendPullback,
       accountBalance,
-      fallbackLots
+      fallbackLots,
+      bridgeServerTimeSec
     );
     return {
       ...tpRes,
@@ -194,7 +204,11 @@ function formatTimestamp(d: Date): string {
 
 function formatClock(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} (GMT+2)`;
+  const offsetMin = -d.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const absHours = Math.abs(offsetMin) / 60;
+  const tzLabel = Number.isInteger(absHours) ? String(absHours) : absHours.toFixed(1);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} (Local GMT${sign}${tzLabel})`;
 }
 
 function calcSimTradeProfit(trade: OpenTrade, market: MarketSymbol): number {
@@ -256,7 +270,9 @@ export function App() {
   const [manualLots, setManualLots] = useState<number>(0.10);
   const [isScanning, setIsScanning] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [clockText, setClockText] = useState<string>('09:29:12 (GMT+2)');
+  const [clockText, setClockText] = useState<string>('--:--:--');
+  const [bridgeServerTimeSec, setBridgeServerTimeSec] = useState<number | undefined>(undefined);
+  const [bridgeUtcOffsetSec, setBridgeUtcOffsetSec] = useState<number | undefined>(undefined);
 
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
@@ -300,6 +316,14 @@ export function App() {
   const lastCandleErrorKeyRef = useRef<string>('');
   const lastUnavailableKeyRef = useRef<string>('');
   const positionMarketsRef = useRef<MarketSymbol[]>(INITIAL_MARKETS);
+  const marketClosedHoldRef = useRef<
+    Map<string, { lastTickTime: number; untilMs: number }>
+  >(new Map());
+  const brokerClockAnchorRef = useRef<{
+    serverTimeSec: number;
+    syncedAtMs: number;
+    offsetSec?: number;
+  } | null>(null);
 
   selectedSymbolRef.current = selectedSymbol;
   settingsRef.current = settings;
@@ -342,9 +366,22 @@ export function App() {
     []
   );
 
-  // Live GMT+2 clock
+  // Live Broker Server Time clock (falls back to Local clock when disconnected)
   useEffect(() => {
-    const updateClock = () => setClockText(formatClock(new Date()));
+    const updateClock = () => {
+      const anchor = brokerClockAnchorRef.current;
+      if (dataSourceModeRef.current === 'LIVE_MT5' && bridgeConnectedRef.current && anchor) {
+        const elapsedSec = Math.max(0, Math.floor((Date.now() - anchor.syncedAtMs) / 1000));
+        const estimatedServerSec = anchor.serverTimeSec + elapsedSec;
+        setClockText(
+          `${formatBrokerServerTime(estimatedServerSec, true)} (Broker ${formatBrokerUtcOffsetLabel(
+            anchor.offsetSec
+          )})`
+        );
+      } else {
+        setClockText(formatClock(new Date()));
+      }
+    };
     updateClock();
     const timer = setInterval(updateClock, 1000);
     return () => clearInterval(timer);
@@ -557,6 +594,18 @@ export function App() {
         setTotalAvailableSymbols(universe.markets.filter((m) => m.tradable !== false).length);
         setBridgeError(null);
 
+        // Clear any closed-market hold immediately once the broker resumes live tradable ticks
+        const nowHoldMs = Date.now();
+        for (const m of universe.markets) {
+          const canon = resolveApprovedInstrumentBase(m.symbol) ?? m.symbol;
+          const hold = marketClosedHoldRef.current.get(canon);
+          if (!hold) continue;
+          const tickAdvanced = Boolean(m.tickTime && m.tickTime > hold.lastTickTime);
+          if ((m.tradable !== false && tickAdvanced) || nowHoldMs >= hold.untilMs) {
+            marketClosedHoldRef.current.delete(canon);
+          }
+        }
+
         const unavailableKey = universe.unavailableBases.join(',');
         if (unavailableKey !== lastUnavailableKeyRef.current) {
           lastUnavailableKeyRef.current = unavailableKey;
@@ -581,100 +630,108 @@ export function App() {
           setSelectedSymbol(targetSymbol);
         }
 
-        let activeCandles: MarketSymbol['candles'] = [];
-        if (matchedSym.tradable !== false || matchedSym.bid > 0) {
-          try {
-            activeCandles = await client.getCandles(targetSymbol, fetchTimeframe, activeCandleLimit);
-            lastCandleErrorKeyRef.current = '';
-          } catch (err) {
-            const errKey = `${targetSymbol}:${fetchTimeframe}`;
-            if (lastCandleErrorKeyRef.current !== errKey) {
-              lastCandleErrorKeyRef.current = errKey;
-              const msg = err instanceof Error ? err.message : 'No historical candles returned';
-              appendLog(`Chart data warning (${targetSymbol} ${fetchTimeframe}): ${msg}`, 'warning', 'chart');
-            }
-            activeCandles = [];
-          }
-        }
-
-        let updatedTrendCandles = pivotTrendCandlesRef.current;
-        if (
-          isPivotStrategy &&
-          activePivot.trendTimeframe !== activePivot.entryTimeframe &&
-          (matchedSym.tradable !== false || matchedSym.bid > 0)
-        ) {
-          try {
-            const trendBars = await client.getCandles(
-              targetSymbol,
-              activePivot.trendTimeframe,
-              trendLimit
-            );
-            if (trendBars.length > 0) {
-              updatedTrendCandles = { ...updatedTrendCandles, [targetSymbol]: trendBars };
-              setPivotTrendCandles((prev) => ({ ...prev, [targetSymbol]: trendBars }));
-            }
-          } catch {
-            // Fall back smoothly to causal resampling of entry candles
-          }
-        }
-
-        // Refresh one secondary Market Scanner symbol's candles per poll so scanner scores stay live
-        const secondaryCandidates = universe.markets.filter(
-          (s) => s.symbol !== targetSymbol && s.tradable !== false
-        );
-        let secondarySymbol: string | null = null;
-        let secondaryCandles: MarketSymbol['candles'] = [];
-        if (secondaryCandidates.length > 0) {
-          const idx = scannerCandleIdxRef.current % secondaryCandidates.length;
-          scannerCandleIdxRef.current = (idx + 1) % secondaryCandidates.length;
-          secondarySymbol = secondaryCandidates[idx].symbol;
-          try {
-            secondaryCandles = await client.getCandles(
-              secondarySymbol,
-              fetchTimeframe,
-              isPivotStrategy
-                ? Math.min(260, entryLimit)
-                : isTrendPullbackStrategy
-                ? entryLimit
-                : 40
-            );
-            if (
-              isPivotStrategy &&
-              activePivot.trendTimeframe !== activePivot.entryTimeframe
-            ) {
-              try {
-                const secTrend = await client.getCandles(
-                  secondarySymbol,
-                  activePivot.trendTimeframe,
-                  trendLimit
-                );
-                if (secTrend.length > 0) {
-                  updatedTrendCandles = { ...updatedTrendCandles, [secondarySymbol]: secTrend };
-                  setPivotTrendCandles((prev) => ({ ...prev, [secondarySymbol!]: secTrend }));
-                }
-              } catch {
-                // Fall back to causal resampling
-              }
-            }
-          } catch {
-            secondaryCandles = [];
-          }
+        const tickTimes = symResp.symbols
+          .map((s) => s.tickTime ?? 0)
+          .filter((t) => t > 1_000_000_000);
+        const brokerNowSec =
+          symResp.serverTime && symResp.serverTime > 1_000_000_000
+            ? symResp.serverTime
+            : status.serverTime && status.serverTime > 1_000_000_000
+            ? status.serverTime
+            : tickTimes.length > 0
+            ? Math.max(...tickTimes)
+            : 0;
+        const resolvedOffsetSec = symResp.serverUtcOffsetSec ?? status.serverUtcOffsetSec;
+        if (brokerNowSec > 1_000_000_000) {
+          brokerClockAnchorRef.current = {
+            serverTimeSec: brokerNowSec,
+            syncedAtMs: Date.now(),
+            offsetSec: resolvedOffsetSec,
+          };
+          setBridgeServerTimeSec(brokerNowSec);
+          setBridgeUtcOffsetSec(resolvedOffsetSec);
         }
 
         const timeframeChanged = lastLoadedTimeframeRef.current !== fetchTimeframe;
-        if (activeCandles.length > 0) {
+        const refreshPlan = selectSymbolsForCandleRefresh({
+          universeMarkets: universe.markets,
+          prevMarkets: marketsRef.current,
+          targetSymbol,
+          timeframe: fetchTimeframe,
+          timeframeChanged,
+          requiredBars: activeCandleLimit,
+          brokerNowSec,
+          roundRobinIdx: scannerCandleIdxRef.current,
+        });
+        scannerCandleIdxRef.current = refreshPlan.nextRoundRobinIdx;
+
+        const fetchedCandlesMap = new Map<string, MarketSymbol['candles']>();
+        let updatedTrendCandles = pivotTrendCandlesRef.current;
+        const newlyFetchedTrendMap: Record<string, Candle[]> = {};
+
+        await Promise.allSettled(
+          refreshPlan.symbolsToFetch.map(async (symName) => {
+            try {
+              const bars = await client.getCandles(symName, fetchTimeframe, activeCandleLimit);
+              if (bars.length > 0) {
+                fetchedCandlesMap.set(symName, bars);
+                if (symName === targetSymbol) {
+                  lastCandleErrorKeyRef.current = '';
+                }
+              }
+            } catch (err) {
+              if (symName === targetSymbol) {
+                const errKey = `${targetSymbol}:${fetchTimeframe}`;
+                if (lastCandleErrorKeyRef.current !== errKey) {
+                  lastCandleErrorKeyRef.current = errKey;
+                  const msg = err instanceof Error ? err.message : 'No historical candles returned';
+                  appendLog(
+                    `Chart data warning (${targetSymbol} ${fetchTimeframe}): ${msg}`,
+                    'warning',
+                    'chart'
+                  );
+                }
+              }
+            }
+
+            if (isPivotStrategy && activePivot.trendTimeframe !== activePivot.entryTimeframe) {
+              try {
+                const trendBars = await client.getCandles(
+                  symName,
+                  activePivot.trendTimeframe,
+                  trendLimit
+                );
+                if (trendBars.length > 0) {
+                  newlyFetchedTrendMap[symName] = trendBars;
+                }
+              } catch {
+                // Fall back smoothly to causal resampling of entry candles
+              }
+            }
+          })
+        );
+
+        if (Object.keys(newlyFetchedTrendMap).length > 0) {
+          updatedTrendCandles = { ...updatedTrendCandles, ...newlyFetchedTrendMap };
+          setPivotTrendCandles((prev) => ({ ...prev, ...newlyFetchedTrendMap }));
+        }
+
+        if (fetchedCandlesMap.size > 0) {
           lastLoadedTimeframeRef.current = fetchTimeframe;
         }
 
         setMarkets((prevMarkets) => {
           return universe.markets.map((sym) => {
             const prevSym = prevMarkets.find((p) => p.symbol === sym.symbol);
+            const freshlyFetched = fetchedCandlesMap.get(sym.symbol);
             let candles: MarketSymbol['candles'];
-            if (sym.symbol === targetSymbol && activeCandles.length > 0) {
-              candles = activeCandles;
-            } else if (sym.symbol === secondarySymbol && secondaryCandles.length > 0) {
-              candles = secondaryCandles;
-            } else if (!timeframeChanged && prevSym?.candles?.length && sym.tradable !== false) {
+            if (freshlyFetched && freshlyFetched.length > 0) {
+              candles = freshlyFetched;
+            } else if (
+              !timeframeChanged &&
+              prevSym?.candles?.length &&
+              isMarketEligibleForCandleFetch(sym)
+            ) {
               candles = [...prevSym.candles];
               if (sym.bid > 0) {
                 const lastBar = candles[candles.length - 1];
@@ -718,7 +775,8 @@ export function App() {
               updatedTrendCandles,
               acct.balance,
               manualLotsRef.current,
-              activeTrendPullback
+              activeTrendPullback,
+              brokerNowSec > 0 ? brokerNowSec : undefined
             );
             return {
               ...enriched,
@@ -857,6 +915,14 @@ export function App() {
             );
           }
 
+          if (loaded.migrated) {
+            appendLog(
+              'Migrated Trend-Pullback Confluence to Allow All Market Hours (preserved all user settings)',
+              'info',
+              'check'
+            );
+          }
+
           if (loaded.restoredFromBackup) {
             appendLog('Recovered saved settings from backup profile', 'warning', 'info');
           } else {
@@ -874,6 +940,7 @@ export function App() {
           }
         } else {
           lastSavedSnapshotRef.current = buildSettingsSnapshotKey({
+            unrestrictedMarketHoursMigrated: true,
             settings: INITIAL_SETTINGS,
             manualLots: 0.1,
             selectedSymbol: 'XAUUSDm',
@@ -1114,6 +1181,13 @@ export function App() {
           await syncFromLiveBridge();
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Broker order rejected';
+          if (/market closed|10018|trading disabled|close-only|10017/i.test(msg)) {
+            const canon = resolveApprovedInstrumentBase(symbolName) ?? symbolName;
+            marketClosedHoldRef.current.set(canon, {
+              lastTickTime: market.tickTime ?? 0,
+              untilMs: Date.now() + 180_000,
+            });
+          }
           appendLog(`Order Rejected (${symbolName} ${side}): ${msg}`, 'error', 'stop');
         } finally {
           inFlightOrderKeysRef.current.delete(dedupeKey);
@@ -1398,6 +1472,7 @@ export function App() {
 
     appendLog(`[SIM] Scanning Markets... ${totalAvailableSymbols} symbols evaluated`, 'info', 'chart');
     const bal = liveAccount?.balance ?? simBalance;
+    const serverTs = brokerClockAnchorRef.current?.serverTimeSec;
     setMarkets((prev) =>
       prev.map((m) => {
         const evalRes = evaluateSelectedStrategy(
@@ -1407,7 +1482,8 @@ export function App() {
           pivotTrendCandles,
           bal,
           manualLots,
-          trendPullback
+          trendPullback,
+          serverTs
         );
         return { ...m, confluenceScore: evalRes.score, bias: evalRes.bias };
       })
@@ -1492,6 +1568,7 @@ export function App() {
   // Immediately re-evaluate scanner scores & biases on settings change (never places any trade)
   useEffect(() => {
     const bal = liveAccountRef.current?.balance ?? simBalance;
+    const serverTs = brokerClockAnchorRef.current?.serverTimeSec;
     setMarkets((prev) =>
       prev.map((m) => {
         const evalRes = evaluateSelectedStrategy(
@@ -1501,7 +1578,8 @@ export function App() {
           pivotTrendCandles,
           bal,
           manualLots,
-          trendPullback
+          trendPullback,
+          serverTs
         );
         return { ...m, confluenceScore: evalRes.score, bias: evalRes.bias };
       })
@@ -1529,6 +1607,7 @@ export function App() {
 
   const currentSettingsPayload = useMemo<PersistedSettingsPayload>(
     () => ({
+      unrestrictedMarketHoursMigrated: true,
       settings,
       manualLots: Number(manualLots.toFixed(2)),
       selectedSymbol,
@@ -1896,7 +1975,7 @@ export function App() {
       : { entryLimit: 80, trendLimit: 80 };
     const candleLimit = entryLimit;
     const targetMarket = marketsRef.current.find((m) => m.symbol === reqSymbol);
-    if (targetMarket && targetMarket.tradable === false && targetMarket.bid === 0) {
+    if (targetMarket && !isMarketEligibleForCandleFetch(targetMarket)) {
       return;
     }
 
@@ -1924,6 +2003,7 @@ export function App() {
 
         lastLoadedTimeframeRef.current = reqTimeframe;
         lastCandleErrorKeyRef.current = '';
+        const serverTs = brokerClockAnchorRef.current?.serverTimeSec;
 
         setMarkets((prevMarkets) =>
           prevMarkets.map((mkt) => {
@@ -1955,7 +2035,8 @@ export function App() {
               nextTrendMap,
               liveAccountRef.current?.balance ?? simBalance,
               manualLotsRef.current,
-              trendPullbackRef.current
+              trendPullbackRef.current,
+              serverTs
             );
             return {
               ...enriched,
@@ -2026,7 +2107,17 @@ export function App() {
             autoTickCounterRef.current % 3 === 0 &&
             currentOpenTrades.length < activeSettings.maxOpenTrades
           ) {
+            const serverTs = brokerClockAnchorRef.current?.serverTimeSec;
+            const nowPollMs = Date.now();
             for (const m of marketsRef.current) {
+              if (m.enabled === false || m.tradable === false) {
+                continue;
+              }
+              const canonSym = resolveApprovedInstrumentBase(m.symbol) ?? m.symbol;
+              const closedHold = marketClosedHoldRef.current.get(canonSym);
+              if (closedHold && nowPollMs < closedHold.untilMs) {
+                continue;
+              }
               const evalRes = evaluateSelectedStrategy(
                 m,
                 activeSettings,
@@ -2034,9 +2125,12 @@ export function App() {
                 pivotTrendCandlesRef.current,
                 liveAccountRef.current?.balance ?? simBalance,
                 manualLotsRef.current,
-                activeTrendPullback
+                activeTrendPullback,
+                serverTs
               );
-              const alreadyOpen = currentOpenTrades.some((t) => t.symbol === m.symbol);
+              const alreadyOpen = currentOpenTrades.some((t) =>
+                symbolsMatchCanonical(t.symbol, m.symbol)
+              );
               if (evalRes.signal && !alreadyOpen) {
                 appendLog(
                   `Signal Detected: ${evalRes.signal} ${m.symbol} (${evalRes.reason})`,
@@ -2366,7 +2460,8 @@ export function App() {
       activeMarket,
       trendPullback,
       liveAccount?.balance ?? simBalance,
-      manualLots
+      manualLots,
+      bridgeServerTimeSec
     ).evaluation;
   }, [
     settings.strategy,
@@ -2375,6 +2470,7 @@ export function App() {
     liveAccount?.balance,
     simBalance,
     manualLots,
+    bridgeServerTimeSec,
   ]);
 
   return (
@@ -3081,6 +3177,30 @@ export function App() {
                   </section>
                 </div>
 
+                {/* LIVE PER-SYMBOL DIAGNOSTICS PANEL (Trend-Pullback Confluence) */}
+                {settings.strategy === 'Trend-Pullback Confluence' && (
+                  <TrendPullbackDiagnosticsPanel
+                    markets={markets}
+                    config={trendPullback}
+                    openTrades={openTrades}
+                    maxOpenTrades={settings.maxOpenTrades}
+                    selectedSymbol={activeMarket.symbol}
+                    onSelectSymbol={setSelectedSymbol}
+                    bridgeServerTimeSec={bridgeServerTimeSec}
+                    bridgeUtcOffsetSec={bridgeUtcOffsetSec}
+                    accountBalance={liveAccount?.balance ?? simBalance}
+                    fallbackLots={manualLots}
+                    onDisableSessionRestriction={() => {
+                      updateTrendPullbackSetting('enableSessionFilter', false);
+                      appendLog(
+                        'Session hour restriction removed: trading allowed across all market-open hours',
+                        'info',
+                        'check'
+                      );
+                    }}
+                  />
+                )}
+
                 {/* BOTTOM ROW: Open Trades | Trading Activity Log */}
                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5">
                   <section className="xl:col-span-7 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
@@ -3310,7 +3430,7 @@ export function App() {
                     tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
                   });
                   appendLog(
-                    'Applied Trend-Pullback Confluence EA preset (0.01 lots · Max 2 trades · Session 09:00–18:00 · MaxSpread 25 pts)',
+                    'Applied Trend-Pullback Confluence EA preset (0.01 lots · Max 2 trades · Market Open–Close (No Session Restriction) · MaxSpread 25 pts)',
                     'info',
                     'check'
                   );

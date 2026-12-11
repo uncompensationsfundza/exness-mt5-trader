@@ -1169,7 +1169,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </label>
             </div>
             <span className="text-[10px] text-slate-400">
-              Allows new trade entries strictly between {String(trendPullback.startHour).padStart(2, '0')}:00 and {String(trendPullback.endHour).padStart(2, '0')}:00 broker server time.
+              {trendPullback.enableSessionFilter
+                ? `Restricted to ${String(trendPullback.startHour).padStart(2, '0')}:00–${String(trendPullback.endHour).padStart(2, '0')}:00 MT5 broker server time.`
+                : 'Unrestricted (Default): allows entries whenever the market is open and closed candles qualify (no session-hour restriction).'}
             </span>
           </div>
 

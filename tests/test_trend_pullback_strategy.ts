@@ -5,14 +5,23 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   DEFAULT_TREND_PULLBACK_CONFIG,
+  buildTrendPullbackDiagnostics,
   calculateMacdSeries,
   calculateRsiSeries,
   computeSymbolSpreadPoints,
   evaluateTrendPullbackForMarket,
   evaluateTrendPullbackStrategy,
+  formatBrokerServerTime,
+  formatBrokerUtcOffsetLabel,
   isWithinBrokerSessionHours,
+  resolveMarketBrokerTimestampSec,
   validateTrendPullbackConfig,
 } from '../src/services/trendPullbackStrategy';
+import {
+  areMarketCandlesStale,
+  isMarketEligibleForCandleFetch,
+  selectSymbolsForCandleRefresh,
+} from '../src/services/multiSymbolScanner';
 import { StrategyBar } from '../src/services/pivotEngulfingStrategy';
 import {
   DEFAULT_TRADING_SETTINGS,
@@ -22,7 +31,7 @@ import {
 } from '../src/server/settingsStore';
 import { evaluateEquityKillSwitch } from '../src/services/riskProtection';
 import { APPROVED_INSTRUMENT_BASES } from '../src/services/instrumentUniverse';
-import { MarketSymbol } from '../src/types/trading';
+import { MarketSymbol, OpenTrade } from '../src/types/trading';
 
 const M15_SEC = 900;
 
@@ -159,9 +168,9 @@ function makeTestMarket(
   const pipSize = isXau ? 0.1 : isJpy ? 0.01 : 0.0001;
   const decimals = isXau ? 2 : isJpy ? 3 : 5;
   const last = bars[bars.length - 1];
-  const bid = last.close;
+  const bid = overrides.bid ?? last?.close ?? 1.1;
   const spreadPoints = overrides.spreadPoints ?? 12;
-  const ask = Number((bid + spreadPoints * point).toFixed(decimals));
+  const ask = overrides.ask ?? Number((bid + spreadPoints * point).toFixed(decimals));
 
   return {
     symbol,
@@ -172,7 +181,7 @@ function makeTestMarket(
     point,
     spreadPips: Number((spreadPoints / 10).toFixed(1)),
     spreadPoints,
-    tickTime: last.time,
+    tickTime: overrides.tickTime ?? last?.time ?? 0,
     dayChange: 0,
     dayChangePct: 0,
     confluenceScore: 5,
@@ -311,15 +320,28 @@ test('Rejects signals when EMA200 trend, RSI[2] pullback, Session Filter, or Max
   }
   assert.equal(emaRes.executableSignals.some((s) => s.barIndex === emaFail.evalClosedBarIdx), false);
 
-  // 2. Outside Session Filter (08:45 and 18:00 broker time) blocks trade even when all indicators match
+  // 2. Default config has session hours removed (unrestricted open-to-close)
+  assert.equal(DEFAULT_TREND_PULLBACK_CONFIG.enableSessionFilter, false);
+
   const outMorning = buildTrendPullbackScenario('BUY', { endHourUtc: 8, endMinuteUtc: 45 });
   const morningMarket = makeTestMarket('EURUSDm', outMorning.bars, {
     spreadPoints: 10,
     tickTime: outMorning.bars[outMorning.bars.length - 1].time,
   });
-  const morningEval = evaluateTrendPullbackForMarket(
+  const unrestrictedMorningEval = evaluateTrendPullbackForMarket(
     morningMarket,
     DEFAULT_TREND_PULLBACK_CONFIG,
+    500,
+    0.01
+  );
+  assert.equal(unrestrictedMorningEval.signal, 'BUY');
+  assert.equal(unrestrictedMorningEval.inSession, true);
+
+  // When Session Filter is explicitly enabled (e.g. 09:00-18:00), 08:45 and 18:00 are blocked
+  const sessionEnabledCfg = { ...DEFAULT_TREND_PULLBACK_CONFIG, enableSessionFilter: true };
+  const morningEval = evaluateTrendPullbackForMarket(
+    morningMarket,
+    sessionEnabledCfg,
     500,
     0.01
   );
@@ -334,7 +356,7 @@ test('Rejects signals when EMA200 trend, RSI[2] pullback, Session Filter, or Max
   });
   const eveningEval = evaluateTrendPullbackForMarket(
     eveningMarket,
-    DEFAULT_TREND_PULLBACK_CONFIG,
+    sessionEnabledCfg,
     500,
     0.01
   );
@@ -347,7 +369,7 @@ test('Rejects signals when EMA200 trend, RSI[2] pullback, Session Filter, or Max
     spreadPoints: 25,
     tickTime: validSession.bars[validSession.bars.length - 1].time,
   });
-  const eval25 = evaluateTrendPullbackForMarket(market25, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
+  const eval25 = evaluateTrendPullbackForMarket(market25, sessionEnabledCfg, 500, 0.01);
   assert.equal(eval25.signal, 'BUY');
   assert.equal(eval25.lots, 0.01);
   assert.equal(computeSymbolSpreadPoints(market25), 25);
@@ -356,12 +378,17 @@ test('Rejects signals when EMA200 trend, RSI[2] pullback, Session Filter, or Max
     spreadPoints: 26,
     tickTime: validSession.bars[validSession.bars.length - 1].time,
   });
-  const eval26 = evaluateTrendPullbackForMarket(market26, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
+  const eval26 = evaluateTrendPullbackForMarket(market26, sessionEnabledCfg, 500, 0.01);
   assert.equal(eval26.signal, null);
   assert.match(eval26.reason, /MaxSpreadPoints/i);
 
   // 4. Configurable Session hours allow 08:45 when startHour = 8
-  const customCfg = { ...DEFAULT_TREND_PULLBACK_CONFIG, startHour: 8, endHour: 17 };
+  const customCfg = {
+    ...DEFAULT_TREND_PULLBACK_CONFIG,
+    enableSessionFilter: true,
+    startHour: 8,
+    endHour: 17,
+  };
   const customEval = evaluateTrendPullbackForMarket(morningMarket, customCfg, 500, 0.01);
   assert.equal(customEval.inSession, true);
   assert.equal(customEval.signal, 'BUY');
@@ -480,3 +507,372 @@ test('Settings validation & persistence preserve Trend-Pullback Confluence EA co
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function buildScaledInstrumentScenario(
+  symbol: string,
+  direction: 'BUY' | 'SELL',
+  opts: { scale: number; startPrice: number; decimals: number; hour?: number }
+): StrategyBar[] {
+  const totalBars = 260;
+  const evalIdx = totalBars - 2;
+  const latestTs = makeServerTimestamp(opts.hour ?? 12, 0, 4);
+  const s = opts.scale;
+
+  const closes: number[] = [];
+  for (let i = 0; i < totalBars; i++) {
+    if (direction === 'BUY') {
+      if (i < evalIdx - 12) {
+        closes.push(opts.startPrice + i * 0.38 * s);
+      } else if (i < evalIdx - 2) {
+        const step = i - (evalIdx - 12);
+        closes.push(closes[i - 1] + (step === 0 ? -1.0 * s : -1.45 * s));
+      } else if (i <= evalIdx) {
+        closes.push(closes[i - 1] + 0.2 * s);
+      } else {
+        closes.push(closes[i - 1] + 0.15 * s);
+      }
+    } else {
+      if (i < evalIdx - 12) {
+        closes.push(opts.startPrice - i * 0.38 * s);
+      } else if (i < evalIdx - 2) {
+        const step = i - (evalIdx - 12);
+        closes.push(closes[i - 1] + (step === 0 ? 1.0 * s : 1.45 * s));
+      } else if (i <= evalIdx) {
+        closes.push(closes[i - 1] - 0.2 * s);
+      } else {
+        closes.push(closes[i - 1] - 0.15 * s);
+      }
+    }
+  }
+
+  for (let step = 0; step < 30; step++) {
+    const pre = calculateMacdSeries(closes.slice(0, evalIdx + 1), 12, 26, 9);
+    if (direction === 'BUY' && pre.main[evalIdx - 1] > pre.signal[evalIdx - 1]) {
+      closes[evalIdx - 1] -= 0.5 * s;
+    } else if (direction === 'SELL' && pre.main[evalIdx - 1] < pre.signal[evalIdx - 1]) {
+      closes[evalIdx - 1] += 0.5 * s;
+    } else {
+      break;
+    }
+  }
+
+  for (let step = 0; step < 60; step++) {
+    const nowM = calculateMacdSeries(closes.slice(0, evalIdx + 1), 12, 26, 9);
+    if (direction === 'BUY' && nowM.main[evalIdx] <= nowM.signal[evalIdx]) {
+      closes[evalIdx] += 1.2 * s;
+    } else if (direction === 'SELL' && nowM.main[evalIdx] >= nowM.signal[evalIdx]) {
+      closes[evalIdx] -= 1.2 * s;
+    } else {
+      break;
+    }
+  }
+  closes[totalBars - 1] = closes[evalIdx] + (direction === 'BUY' ? 0.15 * s : -0.15 * s);
+
+  const pow = Math.pow(10, opts.decimals);
+  const roundP = (v: number) => Math.round(v * pow) / pow;
+  const bars: StrategyBar[] = [];
+  for (let i = 0; i < totalBars; i++) {
+    const time = latestTs - (totalBars - 1 - i) * M15_SEC;
+    const open = i > 0 ? bars[i - 1].close : roundP(closes[0]);
+    const close = roundP(closes[i]);
+    bars.push({
+      time,
+      open,
+      high: roundP(Math.max(open, close) + 0.6 * s),
+      low: roundP(Math.min(open, close) - 0.6 * s),
+      close,
+      volume: 140,
+      isClosed: i < totalBars - 1,
+    });
+  }
+  return bars;
+}
+
+test('Independently evaluates BUY and SELL signals & valid EMA200/RSI14/MACD across all 6 approved instruments and Exness suffixes', () => {
+  const instruments: Array<{ symbol: string; startBuy: number; startSell: number; scale: number; decimals: number }> = [
+    { symbol: 'EURUSDm', startBuy: 1.08, startSell: 1.25, scale: 0.001, decimals: 5 },
+    { symbol: 'USDJPY.m', startBuy: 142.0, startSell: 162.0, scale: 0.1, decimals: 3 },
+    { symbol: 'GBPUSD_m', startBuy: 1.22, startSell: 1.38, scale: 0.001, decimals: 5 },
+    { symbol: 'AUDUSDpro', startBuy: 0.62, startSell: 0.72, scale: 0.0008, decimals: 5 },
+    { symbol: 'USDCADc', startBuy: 1.32, startSell: 1.48, scale: 0.001, decimals: 5 },
+    { symbol: 'XAUUSDraw', startBuy: 2450.0, startSell: 2950.0, scale: 1.0, decimals: 2 },
+  ];
+
+  for (const inst of instruments) {
+    const buyBars = buildScaledInstrumentScenario(inst.symbol, 'BUY', {
+      scale: inst.scale,
+      startPrice: inst.startBuy,
+      decimals: inst.decimals,
+      hour: 2,
+    });
+    const buyMkt = makeTestMarket(inst.symbol, buyBars, { spreadPoints: 14 });
+    const buyEval = evaluateTrendPullbackForMarket(buyMkt, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
+    assert.equal(buyEval.signal, 'BUY', `Expected BUY signal on ${inst.symbol}, got reason: ${buyEval.reason}`);
+    assert.equal(buyEval.lots, 0.01);
+    assert.ok(buyEval.slPips >= 1 && buyEval.tpPips >= buyEval.slPips);
+
+    const sellBars = buildScaledInstrumentScenario(inst.symbol, 'SELL', {
+      scale: inst.scale,
+      startPrice: inst.startSell,
+      decimals: inst.decimals,
+      hour: 22,
+    });
+    const sellMkt = makeTestMarket(inst.symbol, sellBars, { spreadPoints: 14 });
+    const sellEval = evaluateTrendPullbackForMarket(sellMkt, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
+    assert.equal(sellEval.signal, 'SELL', `Expected SELL signal on ${inst.symbol}, got reason: ${sellEval.reason}`);
+    assert.equal(sellEval.lots, 0.01);
+  }
+});
+
+test('Broker server time handles UTC+0 (Exness) vs GMT+2/+3 offsets cleanly and resolves stale tick fallback via bridge clock', () => {
+  // Real UTC 07:30 -> GMT+2 broker server timestamp encodes 09:30 -> inside 09:00-18:00 broker session
+  const gmt2BrokerTick = makeServerTimestamp(9, 30);
+  const sessionCheck = isWithinBrokerSessionHours(gmt2BrokerTick, 9, 18);
+  assert.equal(sessionCheck.serverHour, 9);
+  assert.equal(sessionCheck.inSession, true);
+  assert.equal(formatBrokerServerTime(gmt2BrokerTick, false), '09:30');
+  assert.equal(formatBrokerUtcOffsetLabel(7200), 'GMT+2');
+  assert.equal(formatBrokerUtcOffsetLabel(0), 'GMT+0');
+
+  // If symbol tick_time is missing/0 transiently, resolveMarketBrokerTimestampSec prefers live bridgeServerTimeSec
+  // over stale candle bar time
+  const staleBarTs = makeServerTimestamp(8, 15);
+  const liveBridgeTs = makeServerTimestamp(10, 45);
+  const mkt = makeTestMarket('EURUSDm', buildScaledInstrumentScenario('EURUSDm', 'BUY', { scale: 0.001, startPrice: 1.08, decimals: 5 }), {
+    tickTime: 0,
+  });
+  mkt.candles[mkt.candles.length - 1].time = staleBarTs;
+  assert.equal(resolveMarketBrokerTimestampSec(mkt, liveBridgeTs), liveBridgeTs);
+});
+
+test('Multi-symbol scanner fetches all 6 symbols on startup, honors quotePending activation, and refreshes on bar rollover', () => {
+  const bases = ['EURUSDm', 'USDJPYm', 'GBPUSDm', 'AUDUSDm', 'USDCADm', 'XAUUSDm'];
+  const fullBars = buildScaledInstrumentScenario('EURUSDm', 'BUY', { scale: 0.001, startPrice: 1.08, decimals: 5 });
+  const barNow = fullBars[fullBars.length - 1].time;
+
+  // Startup: only EURUSDm has candles, other 5 symbols (including quotePending GBPUSDm) have 0 bars
+  const universeStartup: MarketSymbol[] = bases.map((sym, idx) =>
+    makeTestMarket(sym, idx === 0 ? fullBars : [], {
+      tradable: sym !== 'GBPUSDm',
+      quotePending: sym === 'GBPUSDm',
+      untradableReason: sym === 'GBPUSDm' ? 'Waiting for initial quote after MarketWatch activation' : null,
+      candles: [],
+    })
+  );
+  assert.equal(isMarketEligibleForCandleFetch(universeStartup[2]), true);
+
+  const startupPlan = selectSymbolsForCandleRefresh({
+    universeMarkets: universeStartup,
+    prevMarkets: [],
+    targetSymbol: 'EURUSDm',
+    timeframe: 'M15',
+    timeframeChanged: false,
+    requiredBars: 302,
+    brokerNowSec: barNow,
+    roundRobinIdx: 0,
+  });
+  // All 6 symbols must be queued immediately — zero round-robin starvation
+  assert.deepEqual(startupPlan.symbolsToFetch.sort(), [...bases].sort());
+
+  // Next poll within SAME M15 bucket when all 6 symbols already hold >= 302 bars:
+  // fetches selected symbol + 1 safety-net rotating symbol (no redundant 6x fetches mid-bar)
+  const paddedBars = Array.from({ length: 302 }, (_, i) => ({
+    time: barNow - (301 - i) * M15_SEC,
+    timeLabel: '',
+    open: 1.1,
+    high: 1.101,
+    low: 1.099,
+    close: 1.1005,
+    ema200: 1.09,
+  }));
+  const hydratedUniverse = bases.map((sym) =>
+    makeTestMarket(sym, [], {
+      candles: paddedBars,
+      tickTime: barNow + 60,
+    })
+  );
+  const midBarPlan = selectSymbolsForCandleRefresh({
+    universeMarkets: hydratedUniverse,
+    prevMarkets: hydratedUniverse,
+    targetSymbol: 'EURUSDm',
+    timeframe: 'M15',
+    timeframeChanged: false,
+    requiredBars: 302,
+    brokerNowSec: barNow + 60,
+    roundRobinIdx: 0,
+  });
+  assert.equal(midBarPlan.symbolsToFetch.includes('EURUSDm'), true);
+  assert.equal(midBarPlan.symbolsToFetch.length, 2);
+
+  // As soon as M15 bar closes and broker enters next bucket (+900s), ALL stale symbols refresh together
+  assert.equal(areMarketCandlesStale(paddedBars, 'M15', 302, barNow + M15_SEC + 1, false), true);
+  const rolloverUniverse = bases.map((sym) =>
+    makeTestMarket(sym, [], {
+      candles: paddedBars,
+      tickTime: barNow + M15_SEC + 2,
+    })
+  );
+  const rolloverPlan = selectSymbolsForCandleRefresh({
+    universeMarkets: rolloverUniverse,
+    prevMarkets: hydratedUniverse,
+    targetSymbol: 'EURUSDm',
+    timeframe: 'M15',
+    timeframeChanged: false,
+    requiredBars: 302,
+    brokerNowSec: barNow + M15_SEC + 2,
+    roundRobinIdx: 0,
+  });
+  assert.deepEqual(rolloverPlan.symbolsToFetch.sort(), [...bases].sort());
+});
+
+test('Live Diagnostic Builder reports exact status codes across all rejection & readiness gates', () => {
+  const buyBars = buildScaledInstrumentScenario('EURUSDm', 'BUY', { scale: 0.001, startPrice: 1.08, decimals: 5, hour: 8 });
+  // Shift early historical bars (0..195) higher so EMA200[1] sits above Close[1] while recent bars keep exact BULL MACD cross
+  const emaFailBars = buyBars.map((b, idx) =>
+    idx <= 195
+      ? {
+          ...b,
+          open: b.open + 0.25,
+          high: b.high + 0.25,
+          low: b.low + 0.25,
+          close: b.close + 0.25,
+        }
+      : b
+  );
+  const flatNoCross = Array.from({ length: 260 }, (_, i) => ({
+    time: makeServerTimestamp(12, 0, 4) - (259 - i) * M15_SEC,
+    open: 1.15,
+    high: 1.151,
+    low: 1.149,
+    close: 1.15,
+    volume: 100,
+    isClosed: i < 259,
+  }));
+
+  const mReady = makeTestMarket('EURUSDm', buyBars, { spreadPoints: 10 });
+  const mWaiting = makeTestMarket('USDJPYm', [], { candles: [], tradable: true });
+  const mSpread = makeTestMarket('GBPUSDm', buyBars, { spreadPoints: 32 });
+  const mNoCross = makeTestMarket('AUDUSDm', flatNoCross, { spreadPoints: 10 });
+  const mEmaFail = makeTestMarket('USDCADm', emaFailBars, { spreadPoints: 10 });
+
+  // Verify SIGNAL READY, WAITING FOR CANDLES, SPREAD BLOCKED, NO MACD CROSSOVER, and EMA FILTER FAILED
+  const diags = buildTrendPullbackDiagnostics({
+    markets: [mReady, mWaiting, mSpread, mNoCross, mEmaFail],
+    config: DEFAULT_TREND_PULLBACK_CONFIG,
+    openTrades: [],
+    maxOpenTrades: 2,
+    bridgeServerTimeSec: buyBars[buyBars.length - 1].time,
+  });
+
+  assert.equal(diags[0].statusCode, 'SIGNAL READY');
+  assert.equal(diags[1].statusCode, 'WAITING FOR CANDLES');
+  assert.equal(diags[2].statusCode, 'SPREAD BLOCKED');
+  assert.equal(diags[3].statusCode, 'NO MACD CROSSOVER');
+  assert.equal(diags[4].statusCode, 'EMA FILTER FAILED');
+
+  // Verify RSI FILTER FAILED when MACD crosses & EMA passes but RSI[2] is outside pullback limit
+  const diagsRsiBlocked = buildTrendPullbackDiagnostics({
+    markets: [mReady],
+    config: { ...DEFAULT_TREND_PULLBACK_CONFIG, rsiBuyMax: 5 },
+    openTrades: [],
+    maxOpenTrades: 2,
+    bridgeServerTimeSec: buyBars[buyBars.length - 1].time,
+  });
+  assert.equal(diagsRsiBlocked[0].statusCode, 'RSI FILTER FAILED');
+
+  // Verify OUTSIDE SESSION when session filter enabled, POSITION ALREADY OPEN, and MAX TRADES REACHED
+  const diagsSessionBlocked = buildTrendPullbackDiagnostics({
+    markets: [mReady],
+    config: { ...DEFAULT_TREND_PULLBACK_CONFIG, enableSessionFilter: true, startHour: 9, endHour: 18 },
+    openTrades: [],
+    maxOpenTrades: 2,
+    bridgeServerTimeSec: makeServerTimestamp(8, 30, 4),
+  });
+  assert.equal(diagsSessionBlocked[0].statusCode, 'OUTSIDE SESSION');
+
+  const openTrades: OpenTrade[] = [
+    {
+      id: 1,
+      symbol: 'EURUSDm',
+      type: 'BUY',
+      lots: 0.01,
+      entryPrice: 1.15,
+      sl: 1.14,
+      tp: 1.17,
+      profit: 0.5,
+      openedAt: '',
+      source: 'AUTO',
+    },
+    {
+      id: 2,
+      symbol: 'USDJPYm',
+      type: 'SELL',
+      lots: 0.01,
+      entryPrice: 150.0,
+      sl: 150.5,
+      tp: 149.0,
+      profit: 0.2,
+      openedAt: '',
+      source: 'AUTO',
+    },
+  ];
+  const mOtherReady = makeTestMarket('GBPUSDm', buyBars, { spreadPoints: 10 });
+  const diagsPositionGated = buildTrendPullbackDiagnostics({
+    markets: [mReady, mOtherReady],
+    config: DEFAULT_TREND_PULLBACK_CONFIG,
+    openTrades,
+    maxOpenTrades: 2,
+    bridgeServerTimeSec: buyBars[buyBars.length - 1].time,
+  });
+  assert.equal(diagsPositionGated[0].statusCode, 'POSITION ALREADY OPEN');
+  assert.equal(diagsPositionGated[1].statusCode, 'MAX TRADES REACHED');
+});
+
+test('Trades all open market hours outside 09:00-18:00 and automatically stops entries when market closes', () => {
+  // Verify signal fires across hours outside the old 09:00-18:00 window whenever market is open
+  for (const hour of [0, 3, 8, 19, 23]) {
+    const bars = buildScaledInstrumentScenario('EURUSDm', 'BUY', {
+      scale: 0.001,
+      startPrice: 1.08,
+      decimals: 5,
+      hour,
+    });
+    const openMkt = makeTestMarket('EURUSDm', bars, { spreadPoints: 11, tradable: true });
+    const evalOpen = evaluateTrendPullbackForMarket(
+      openMkt,
+      DEFAULT_TREND_PULLBACK_CONFIG,
+      500,
+      0.01
+    );
+    assert.equal(evalOpen.inSession, true);
+    assert.equal(evalOpen.signal, 'BUY', `Expected BUY allowed at hour ${hour}:00`);
+
+    // When market closes on that symbol (tradable: false), entries stop immediately and diagnostics show MARKET CLOSED
+    const closedMkt = makeTestMarket('EURUSDm', bars, {
+      spreadPoints: 11,
+      tradable: false,
+      untradableReason: 'Market closed or no live quote',
+    });
+    assert.equal(isMarketEligibleForCandleFetch(closedMkt), false);
+    const evalClosed = evaluateTrendPullbackForMarket(
+      closedMkt,
+      DEFAULT_TREND_PULLBACK_CONFIG,
+      500,
+      0.01
+    );
+    assert.equal(evalClosed.signal, null);
+    assert.match(evalClosed.reason, /market closed/i);
+
+    const closedDiag = buildTrendPullbackDiagnostics({
+      markets: [closedMkt],
+      config: DEFAULT_TREND_PULLBACK_CONFIG,
+      openTrades: [],
+      maxOpenTrades: 2,
+      bridgeServerTimeSec: bars[bars.length - 1].time,
+    });
+    assert.equal(closedDiag[0].statusCode, 'MARKET CLOSED');
+    assert.equal(closedDiag[0].signal, null);
+    assert.equal(closedDiag[0].sessionStatus, 'UNRESTRICTED');
+  }
+});
+

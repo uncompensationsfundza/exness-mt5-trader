@@ -1004,6 +1004,168 @@ class TestMT5Bridge(unittest.TestCase):
         self.assertEqual(code_cls, 200)
         self.assertEqual(res_cls["status"], "closed")
 
+    def test_exness_suffix_discovery_quote_pending_and_broker_clock(self) -> None:
+        # Simulate broker account with non-default Exness suffixes hidden outside first 80 MarketWatch symbols
+        for idx in range(90):
+            dummy_name = f"DUMMY{idx:02d}"
+            self.mock_mt5.symbols[dummy_name] = SimpleNamespace(
+                name=dummy_name,
+                description=dummy_name,
+                path=f"Exotics\\{dummy_name}",
+                digits=5,
+                point=0.00001,
+                trade_tick_size=0.00001,
+                volume_min=0.01,
+                volume_max=10.0,
+                volume_step=0.01,
+                trade_contract_size=100000.0,
+                trade_stops_level=0,
+                filling_mode=br.SYMBOL_FILLING_IOC,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=True,
+                bid=1.0,
+                ask=1.0001,
+            )
+
+        hidden_pairs = {
+            "USDJPY.m": (151.200, 151.215, 3, 0.001),
+            "GBPUSD_m": (1.27400, 1.27412, 5, 0.00001),
+            "AUDUSDpro": (0.65200, 0.65210, 5, 0.00001),
+            "USDCADraw": (1.38400, 1.38411, 5, 0.00001),
+        }
+        for sym_name, (bid, ask, digits, point) in hidden_pairs.items():
+            self.mock_mt5.symbols[sym_name] = SimpleNamespace(
+                name=sym_name,
+                description=sym_name,
+                path=f"Forex\\{sym_name}",
+                digits=digits,
+                point=point,
+                trade_tick_size=point,
+                volume_min=0.01,
+                volume_max=100.0,
+                volume_step=0.01,
+                trade_contract_size=100000.0,
+                trade_stops_level=5,
+                filling_mode=br.SYMBOL_FILLING_IOC,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=False,
+                bid=bid,
+                ask=ask,
+            )
+
+        # Simulate GMT+2 broker server clock on ticks and verify quote warmup for newly selected GBPUSD_m
+        utc_now = int(time.time())
+        gmt2_server_now = utc_now + 7200
+        tick_calls: Dict[str, int] = {}
+        orig_tick = self.mock_mt5.symbol_info_tick
+
+        def timed_tick(symbol: str) -> Any:
+            sym = self.mock_mt5.symbols.get(symbol)
+            if not sym:
+                return None
+            if symbol == "GBPUSD_m":
+                tick_calls[symbol] = tick_calls.get(symbol, 0) + 1
+                # First tick immediately after symbol_select returns 0.0; subsequent retry returns live quote
+                if tick_calls[symbol] == 1:
+                    return SimpleNamespace(bid=0.0, ask=0.0, time=0)
+            return SimpleNamespace(bid=sym.bid, ask=sym.ask, time=gmt2_server_now)
+
+        orig_gbp_bid = self.mock_mt5.symbols["GBPUSD_m"].bid
+        orig_gbp_ask = self.mock_mt5.symbols["GBPUSD_m"].ask
+        self.mock_mt5.symbols["GBPUSD_m"].bid = 0.0
+        self.mock_mt5.symbols["GBPUSD_m"].ask = 0.0
+
+        def restore_after_first(symbol: str) -> Any:
+            if symbol == "GBPUSD_m" and tick_calls.get("GBPUSD_m", 0) >= 1:
+                self.mock_mt5.symbols["GBPUSD_m"].bid = orig_gbp_bid
+                self.mock_mt5.symbols["GBPUSD_m"].ask = orig_gbp_ask
+            return timed_tick(symbol)
+
+        self.mock_mt5.symbol_info_tick = restore_after_first  # type: ignore[method-assign]
+        try:
+            code, sym_resp = self._req(
+                "/api/mt5/symbols?limit=20&symbols=EURUSDm,USDJPYm,GBPUSDm,AUDUSDm,USDCADm,XAUUSDm"
+            )
+            self.assertEqual(code, 200)
+            returned_names = {s["symbol"]: s for s in sym_resp["symbols"]}
+            for expected in ("EURUSDm", "USDJPY.m", "GBPUSD_m", "AUDUSDpro", "USDCADraw", "XAUUSDm"):
+                self.assertIn(expected, returned_names)
+                self.assertTrue(returned_names[expected]["tradable"], f"{expected} should be tradable after activation retry")
+
+            self.assertGreaterEqual(sym_resp["server_time"], gmt2_server_now - 5)
+            self.assertEqual(sym_resp["server_utc_offset_sec"], 7200)
+
+            # Candles endpoint also resolves custom suffixes (.m, pro, raw) without cross-instrument substitution
+            for expected in ("USDJPY.m", "AUDUSDpro", "USDCADraw"):
+                c_code, c_resp = self._req(f"/api/mt5/candles?symbol={expected}&timeframe=M15&count=40")
+                self.assertEqual(c_code, 200)
+                self.assertEqual(c_resp["symbol"], expected)
+                self.assertEqual(len(c_resp["candles"]), 40)
+
+            # Missing approved instrument never substitutes another symbol
+            missing_code, _ = self._req("/api/mt5/candles?symbol=NONEXIST&timeframe=M15&count=40")
+            self.assertEqual(missing_code, 404)
+        finally:
+            self.mock_mt5.symbol_info_tick = orig_tick  # type: ignore[method-assign]
+
+    def test_market_closed_detection_and_reopen_tick_recovery(self) -> None:
+        utc_now = int(time.time())
+        orig_tick = self.mock_mt5.symbol_info_tick
+        gold_tick_ts = [utc_now - 10]
+        xau_stale_lag = [0]
+
+        def dynamic_tick(symbol: str) -> Any:
+            sym = self.mock_mt5.symbols.get(symbol)
+            if not sym:
+                return None
+            if symbol == "XAUUSDm":
+                return SimpleNamespace(bid=sym.bid, ask=sym.ask, time=gold_tick_ts[0] - xau_stale_lag[0])
+            return SimpleNamespace(bid=sym.bid, ask=sym.ask, time=utc_now)
+
+        self.mock_mt5.symbol_info_tick = dynamic_tick  # type: ignore[method-assign]
+        try:
+            # 1. Broker rejects order with TRADE_RETCODE_MARKET_CLOSED (10018)
+            self.mock_mt5.force_retcode = br.TRADE_RETCODE_MARKET_CLOSED
+            code_closed, _ = self._req(
+                "/api/mt5/order",
+                method="POST",
+                body={
+                    "symbol": "XAUUSDm",
+                    "side": "BUY",
+                    "lots": 0.01,
+                    "sl_pips": 25,
+                    "tp_pips": 50,
+                    "expected_mode": "DEMO",
+                    "client_order_id": "xau-closed-10018",
+                },
+            )
+            self.assertEqual(code_closed, 422)
+
+            # Bridge now reports XAUUSDm untradable ("Market closed (broker 10018)") while EURUSDm stays open
+            _, sym_resp = self._req("/api/mt5/symbols?symbols=EURUSDm,XAUUSDm")
+            by_name = {s["symbol"]: s for s in sym_resp["symbols"]}
+            self.assertTrue(by_name["EURUSDm"]["tradable"])
+            self.assertFalse(by_name["XAUUSDm"]["tradable"])
+            self.assertIn("Market closed", by_name["XAUUSDm"]["untradable_reason"])
+
+            # 2. As soon as live reopen tick advances tick_time, XAUUSDm becomes tradable automatically
+            gold_tick_ts[0] = utc_now + 5
+            _, sym_reopen = self._req("/api/mt5/symbols?symbols=EURUSDm,XAUUSDm")
+            by_reopen = {s["symbol"]: s for s in sym_reopen["symbols"]}
+            self.assertTrue(by_reopen["XAUUSDm"]["tradable"])
+            self.assertIsNone(by_reopen["XAUUSDm"]["untradable_reason"])
+
+            # 3. Frozen quote (>3600s behind active streaming FX ticks) marks closed-break symbol untradable
+            xau_stale_lag[0] = 5400
+            _, sym_frozen = self._req("/api/mt5/symbols?symbols=EURUSDm,XAUUSDm")
+            by_frozen = {s["symbol"]: s for s in sym_frozen["symbols"]}
+            self.assertTrue(by_frozen["EURUSDm"]["tradable"])
+            self.assertFalse(by_frozen["XAUUSDm"]["tradable"])
+            self.assertIn("Market closed", by_frozen["XAUUSDm"]["untradable_reason"])
+        finally:
+            self.mock_mt5.force_retcode = None
+            self.mock_mt5.symbol_info_tick = orig_tick  # type: ignore[method-assign]
+
 
 if __name__ == "__main__":
     unittest.main()

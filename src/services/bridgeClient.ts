@@ -77,6 +77,11 @@ export class MT5BridgeClient {
       company: String(raw.company || ''),
       reconnectAttempts: Number(raw.reconnect_attempts || 0),
       lastError: raw.last_error ? String(raw.last_error) : null,
+      serverTime: raw.server_time ? Number(raw.server_time) : undefined,
+      serverUtcOffsetSec:
+        raw.server_utc_offset_sec !== undefined && Number.isFinite(Number(raw.server_utc_offset_sec))
+          ? Number(raw.server_utc_offset_sec)
+          : undefined,
     };
   }
 
@@ -101,14 +106,22 @@ export class MT5BridgeClient {
     limit = 60,
     search = '',
     prioritySymbols: string[] = []
-  ): Promise<{ totalAvailable: number; symbols: MarketSymbol[] }> {
+  ): Promise<{
+    totalAvailable: number;
+    serverTime?: number;
+    serverUtcOffsetSec?: number;
+    symbols: MarketSymbol[];
+  }> {
     const qs = new URLSearchParams({ limit: String(limit), search });
     if (prioritySymbols.length > 0) {
       qs.set('symbols', prioritySymbols.join(','));
     }
-    const raw = await this.request<{ total_available: number; symbols: Array<Record<string, unknown>> }>(
-      `/api/mt5/symbols?${qs.toString()}`
-    );
+    const raw = await this.request<{
+      total_available: number;
+      server_time?: number;
+      server_utc_offset_sec?: number;
+      symbols: Array<Record<string, unknown>>;
+    }>(`/api/mt5/symbols?${qs.toString()}`);
 
     const symbols: MarketSymbol[] = (Array.isArray(raw.symbols) ? raw.symbols : []).map((s) => {
       const sym = String(s.symbol || '');
@@ -155,6 +168,7 @@ export class MT5BridgeClient {
         tickValueProfit: Number(s.tick_value_profit ?? s.tick_value ?? 0),
         tradeStopsLevel: Number(s.trade_stops_level ?? 0),
         tradable: Boolean(s.tradable),
+        quotePending: Boolean(s.quote_pending),
         untradableReason: s.untradable_reason ? String(s.untradable_reason) : null,
         volumeMin: Number(s.volume_min ?? 0.01),
         volumeMax: Number(s.volume_max ?? 100),
@@ -163,7 +177,15 @@ export class MT5BridgeClient {
       };
     });
 
-    return { totalAvailable: Number(raw.total_available || symbols.length), symbols };
+    return {
+      totalAvailable: Number(raw.total_available || symbols.length),
+      serverTime: raw.server_time ? Number(raw.server_time) : undefined,
+      serverUtcOffsetSec:
+        raw.server_utc_offset_sec !== undefined && Number.isFinite(Number(raw.server_utc_offset_sec))
+          ? Number(raw.server_utc_offset_sec)
+          : undefined,
+      symbols,
+    };
   }
 
   async getCandles(symbol: string, timeframe: Timeframe, count = 80): Promise<Candle[]> {

@@ -154,18 +154,25 @@ test('Task 1: restricts universe strictly to the 6 approved instruments and reso
     [...APPROVED_INSTRUMENT_BASES]
   );
 
-  // Suffix matching handles plain, m, c, r, z, .m while rejecting non-approved crosses/crypto/oil
+  // Suffix matching handles plain, m, c, r, z, .m, _m, pro, raw, ecn, + while rejecting non-approved crosses/crypto/oil
   assert.equal(resolveApprovedInstrumentBase('EURUSDm'), 'EURUSD');
+  assert.equal(resolveApprovedInstrumentBase('EURUSD.m'), 'EURUSD');
   assert.equal(resolveApprovedInstrumentBase('EURUSD'), 'EURUSD');
   assert.equal(resolveApprovedInstrumentBase('USDJPYc'), 'USDJPY');
+  assert.equal(resolveApprovedInstrumentBase('USDJPY_m'), 'USDJPY');
   assert.equal(resolveApprovedInstrumentBase('GBPUSD.r'), 'GBPUSD');
+  assert.equal(resolveApprovedInstrumentBase('GBPUSDpro'), 'GBPUSD');
+  assert.equal(resolveApprovedInstrumentBase('AUDUSDraw'), 'AUDUSD');
+  assert.equal(resolveApprovedInstrumentBase('USDCADecn'), 'USDCAD');
   assert.equal(resolveApprovedInstrumentBase('XAUUSDz'), 'XAUUSD');
+  assert.equal(resolveApprovedInstrumentBase('XAUUSD+'), 'XAUUSD');
   assert.equal(isApprovedInstrumentSymbol('BTCUSDm'), false);
   assert.equal(isApprovedInstrumentSymbol('ETHUSDm'), false);
   assert.equal(isApprovedInstrumentSymbol('USOILm'), false);
   assert.equal(isApprovedInstrumentSymbol('EURGBP'), false);
   assert.equal(isApprovedInstrumentSymbol('EURUSDJPY'), false);
   assert.equal(symbolsMatchCanonical('EURUSDm', 'EURUSDc'), true);
+  assert.equal(symbolsMatchCanonical('EURUSDm', 'EURUSDpro'), true);
   assert.equal(symbolsMatchCanonical('EURUSDm', 'GBPUSDm'), false);
 
   // Simulated broker feed containing removed symbols + mixed suffixes + missing AUDUSD & USDCAD

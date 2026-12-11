@@ -492,3 +492,120 @@ test('persists custom Pivot Engulfing strategy parameters and rejects invalid co
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('migrates legacy saved settings (enableSessionFilter: true -> false) without resetting other user settings and persists across restarts', () => {
+  const tempDir = makeTempDir('exness-tp-legacy-migrate-');
+  const filePath = path.join(tempDir, 'settings.json');
+  try {
+    // Write a legacy settings.json created before unrestricted market-hours migration (no unrestrictedMarketHoursMigrated flag)
+    const legacyPayload = {
+      version: 1,
+      updatedAt: '2026-12-01T10:00:00.000Z',
+      settings: {
+        ...DEFAULT_TRADING_SETTINGS,
+        strategy: 'Trend-Pullback Confluence',
+        timeframe: 'M15',
+        maxOpenTrades: 2,
+        riskPerTrade: '2%',
+        takeProfitPips: 55,
+        stopLossPips: 22,
+      },
+      manualLots: 0.05,
+      selectedSymbol: 'GBPUSDm',
+      scannerEnabled: true,
+      disabledSymbols: ['AUDUSDm'],
+      preferredAccountMode: 'DEMO',
+      trendPullback: {
+        entryTimeframe: 'M15',
+        pivotTimeframe: 'H1',
+        enableSessionFilter: true,
+        startHour: 9,
+        endHour: 18,
+        enableSpreadFilter: true,
+        maxSpreadPoints: 25,
+        emaPeriod: 200,
+        rsiPeriod: 14,
+        rsiBuyMax: 42,
+        rsiSellMin: 58,
+        macdFastPeriod: 12,
+        macdSlowPeriod: 26,
+        macdSignalPeriod: 9,
+        atrPeriod: 14,
+        stopLossMethod: 'PIVOT_LEVEL',
+        fixedStopLossPips: 25,
+        slAtrBuffer: 0.25,
+        slAtrMultiplier: 1.5,
+        minSlAtr: 1.0,
+        takeProfitMethod: 'PIVOT_RR',
+        fixedTakeProfitPips: 50,
+        rewardRiskRatio: 2.0,
+        minNetRewardRisk: 1.25,
+        lotSizingMode: 'FIXED_LOTS',
+        fixedLots: 0.01,
+        riskPerTradePct: 1.0,
+        tradingSymbols: ['EURUSDm', 'USDJPYm', 'GBPUSDm', 'AUDUSDm', 'USDCADm', 'XAUUSDm'],
+        allowBuy: true,
+        allowSell: true,
+        assumeLatestCandleForming: true,
+      },
+      equityKillSwitch: {
+        enabled: true,
+        targetType: 'PROFIT_TARGET',
+        targetAmount: 250,
+        baselineEquity: 1000,
+        triggered: false,
+        triggeredAt: null,
+        triggeredEquity: null,
+        triggeredReason: null,
+      },
+    };
+    fs.writeFileSync(filePath, JSON.stringify(legacyPayload, null, 2), 'utf8');
+
+    // First boot after update migrates enableSessionFilter -> false and writes migrated flag to disk
+    const firstBoot = loadPersistedSettings(filePath);
+    assert.equal(firstBoot.exists, true);
+    assert.equal(firstBoot.migrated, true);
+    assert.equal(firstBoot.data.unrestrictedMarketHoursMigrated, true);
+    assert.equal(firstBoot.data.trendPullback.enableSessionFilter, false);
+
+    // Verify ALL other user settings were preserved intact without reset
+    assert.equal(firstBoot.data.manualLots, 0.05);
+    assert.equal(firstBoot.data.selectedSymbol, 'GBPUSDm');
+    assert.equal(firstBoot.data.settings.strategy, 'Trend-Pullback Confluence');
+    assert.equal(firstBoot.data.settings.maxOpenTrades, 2);
+    assert.equal(firstBoot.data.settings.riskPerTrade, '2%');
+    assert.equal(firstBoot.data.settings.takeProfitPips, 55);
+    assert.equal(firstBoot.data.settings.stopLossPips, 22);
+    assert.deepEqual(firstBoot.data.disabledSymbols, ['AUDUSDm']);
+    assert.equal(firstBoot.data.trendPullback.rsiBuyMax, 42);
+    assert.equal(firstBoot.data.trendPullback.rsiSellMin, 58);
+    assert.equal(firstBoot.data.trendPullback.maxSpreadPoints, 25);
+    assert.equal(firstBoot.data.equityKillSwitch.enabled, true);
+    assert.equal(firstBoot.data.equityKillSwitch.targetAmount, 250);
+    assert.equal(firstBoot.data.equityKillSwitch.baselineEquity, 1000);
+
+    // Simulated Windows/app restart reloads cleanly and keeps Allow All Market Hours active
+    const secondBoot = loadPersistedSettings(filePath);
+    assert.equal(secondBoot.migrated, false);
+    assert.equal(secondBoot.data.unrestrictedMarketHoursMigrated, true);
+    assert.equal(secondBoot.data.trendPullback.enableSessionFilter, false);
+
+    // If user later intentionally turns Session Filter ON via UI/API, that manual choice persists across restarts
+    savePersistedSettings(
+      {
+        ...secondBoot.data,
+        trendPullback: {
+          ...secondBoot.data.trendPullback,
+          enableSessionFilter: true,
+        },
+      },
+      filePath
+    );
+    const manualEnableReload = loadPersistedSettings(filePath);
+    assert.equal(manualEnableReload.migrated, false);
+    assert.equal(manualEnableReload.data.trendPullback.enableSessionFilter, true);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+

@@ -33,6 +33,7 @@ import { isApprovedInstrumentSymbol } from '../services/instrumentUniverse';
 export interface PersistedAppSettings {
   version: 1;
   updatedAt: string;
+  unrestrictedMarketHoursMigrated?: boolean;
   settings: TradingSettings;
   manualLots: number;
   selectedSymbol: string;
@@ -49,6 +50,7 @@ export interface LoadSettingsResult {
   exists: boolean;
   restoredFromBackup: boolean;
   usedDefaults: boolean;
+  migrated?: boolean;
   warnings: string[];
   settingsPath: string;
   data: PersistedAppSettings;
@@ -103,6 +105,7 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
   return {
     version: 1,
     updatedAt: '',
+    unrestrictedMarketHoursMigrated: true,
     settings: { ...DEFAULT_TRADING_SETTINGS },
     manualLots: 0.1,
     selectedSymbol: 'XAUUSDm',
@@ -150,6 +153,7 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
 
 export function validatePersistedSettings(raw: unknown): {
   valid: boolean;
+  migrated: boolean;
   warnings: string[];
   errors: string[];
   data: PersistedAppSettings;
@@ -161,6 +165,7 @@ export function validatePersistedSettings(raw: unknown): {
   if (!isPlainObject(raw)) {
     return {
       valid: false,
+      migrated: false,
       warnings: ['Settings root payload must be a JSON object'],
       errors: ['Settings payload must be a JSON object'],
       data: defaults,
@@ -418,6 +423,21 @@ export function validatePersistedSettings(raw: unknown): {
     }
   }
 
+  const alreadyMigratedUnrestricted = raw.unrestrictedMarketHoursMigrated === true;
+  let migrated = false;
+  if (!alreadyMigratedUnrestricted && isPlainObject(raw.trendPullback)) {
+    if (trendPullback.enableSessionFilter) {
+      trendPullback = {
+        ...trendPullback,
+        enableSessionFilter: false,
+      };
+      warnings.push(
+        'Migrated Trend-Pullback Confluence Session Filter to Allow All Market Hours while preserving all other settings'
+      );
+    }
+    migrated = true;
+  }
+
   // Recognize whether the object actually held recognizable settings data
   const hasAnyRecognizedField =
     isPlainObject(raw.settings) ||
@@ -436,11 +456,13 @@ export function validatePersistedSettings(raw: unknown): {
 
   return {
     valid: hasAnyRecognizedField && errors.length === 0,
+    migrated,
     warnings,
     errors,
     data: {
       version: 1,
       updatedAt,
+      unrestrictedMarketHoursMigrated: true,
       settings: normalizedSettings,
       manualLots,
       selectedSymbol,
@@ -457,6 +479,7 @@ export function validatePersistedSettings(raw: unknown): {
 
 function tryReadAndValidate(filePath: string): {
   ok: boolean;
+  migrated: boolean;
   warnings: string[];
   data: PersistedAppSettings;
 } {
@@ -465,6 +488,7 @@ function tryReadAndValidate(filePath: string): {
   const validated = validatePersistedSettings(parsed);
   return {
     ok: validated.valid,
+    migrated: validated.migrated,
     warnings: validated.warnings,
     data: validated.data,
   };
@@ -484,6 +508,7 @@ export function loadPersistedSettings(customPath?: string): LoadSettingsResult {
             exists: true,
             restoredFromBackup: true,
             usedDefaults: false,
+            migrated: bak.migrated,
             warnings: ['Primary settings.json missing; restored from backup', ...bak.warnings],
             settingsPath,
             data: bak.data,
@@ -497,6 +522,7 @@ export function loadPersistedSettings(customPath?: string): LoadSettingsResult {
       exists: false,
       restoredFromBackup: false,
       usedDefaults: true,
+      migrated: false,
       warnings: [],
       settingsPath,
       data: defaults,
@@ -506,13 +532,23 @@ export function loadPersistedSettings(customPath?: string): LoadSettingsResult {
   try {
     const primary = tryReadAndValidate(settingsPath);
     if (primary.ok) {
+      let persistedData = primary.data;
+      if (primary.migrated) {
+        try {
+          const savedMigrated = savePersistedSettings(primary.data, settingsPath);
+          persistedData = savedMigrated.data;
+        } catch {
+          // Keep migrated in-memory payload even if filesystem write fails
+        }
+      }
       return {
         exists: true,
         restoredFromBackup: false,
         usedDefaults: false,
+        migrated: primary.migrated,
         warnings: primary.warnings,
         settingsPath,
-        data: primary.data,
+        data: persistedData,
       };
     }
   } catch {
@@ -523,16 +559,26 @@ export function loadPersistedSettings(customPath?: string): LoadSettingsResult {
     try {
       const bak = tryReadAndValidate(backupPath);
       if (bak.ok) {
+        let persistedData = bak.data;
+        if (bak.migrated) {
+          try {
+            const savedMigrated = savePersistedSettings(bak.data, settingsPath);
+            persistedData = savedMigrated.data;
+          } catch {
+            // Keep migrated in-memory payload even if filesystem write fails
+          }
+        }
         return {
           exists: true,
           restoredFromBackup: true,
           usedDefaults: false,
+          migrated: bak.migrated,
           warnings: [
             'Primary settings.json was invalid or corrupted; restored from settings.json.bak',
             ...bak.warnings,
           ],
           settingsPath,
-          data: bak.data,
+          data: persistedData,
         };
       }
     } catch {
@@ -544,6 +590,7 @@ export function loadPersistedSettings(customPath?: string): LoadSettingsResult {
     exists: false,
     restoredFromBackup: false,
     usedDefaults: true,
+    migrated: false,
     warnings: ['Stored settings file was invalid; loaded default application settings'],
     settingsPath,
     data: defaults,
@@ -563,7 +610,12 @@ export function savePersistedSettings(
   const dir = path.dirname(settingsPath);
   fs.mkdirSync(dir, { recursive: true });
 
-  const validated = validatePersistedSettings(input);
+  // Deliberate writes through the current app/API preserve intentional Trend-Pullback settings
+  const inputWithMigrationFlag =
+    input.unrestrictedMarketHoursMigrated === undefined
+      ? { ...input, unrestrictedMarketHoursMigrated: true }
+      : input;
+  const validated = validatePersistedSettings(inputWithMigrationFlag);
   if (validated.errors.length > 0) {
     throw new Error(validated.errors.join('; '));
   }
@@ -572,6 +624,7 @@ export function savePersistedSettings(
     ...validated.data,
     version: 1,
     updatedAt: savedAt,
+    unrestrictedMarketHoursMigrated: true,
   };
 
   // Back up existing valid settings.json before replacing

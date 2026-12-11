@@ -105,7 +105,7 @@ export function canonicalInstrumentBase(rawSymbol: string): string {
   for (const base of APPROVED_INSTRUMENT_BASES) {
     if (cleaned.startsWith(base)) {
       const rest = cleaned.slice(base.length);
-      if (/^([._-]?(M|C|R|Z|PRO|RAW|ECN|STD|CENT|MINI|MICRO|#|\d+))$/i.test(rest)) {
+      if (/^([._-]?(M|C|R|Z|PRO|RAW|ECN|STD|CENT|MINI|MICRO|#|\+|\d+))$/i.test(rest)) {
         return base;
       }
     }
@@ -152,12 +152,10 @@ export function normalizeApprovedSymbolList(symbols: readonly string[]): string[
 function suffixRank(symbolName: string, base: ApprovedInstrumentBase, preferredSuffix?: string): number {
   const rest = symbolName.toUpperCase().slice(base.length);
   if (preferredSuffix && rest.toLowerCase() === preferredSuffix.toLowerCase()) return 0;
-  if (rest === 'M') return 1;
-  if (rest === '') return 2;
-  if (rest === 'C') return 3;
-  if (rest === 'R') return 4;
-  if (rest === 'Z') return 5;
-  return 10 + rest.length;
+  const order = ['.M', '_M', 'M', '', 'C', 'R', 'Z', 'PRO', '.PRO', '_PRO', 'RAW', '.RAW', 'ECN', '.ECN', 'STD'];
+  const idx = order.indexOf(rest);
+  if (idx !== -1) return idx + 1;
+  return 25 + rest.length;
 }
 
 export function inferPreferredSuffix(liveSymbols: readonly MarketSymbol[], preferredSymbol?: string): string {
@@ -267,7 +265,18 @@ export function buildPrioritySymbolRequests(preferredSymbol?: string): string[] 
     list.push(preferredSymbol.trim());
   }
   for (const base of APPROVED_INSTRUMENT_BASES) {
-    list.push(`${base}m`, base, `${base}c`, `${base}r`, `${base}z`);
+    list.push(
+      `${base}m`,
+      `${base}.m`,
+      `${base}_m`,
+      base,
+      `${base}c`,
+      `${base}r`,
+      `${base}z`,
+      `${base}pro`,
+      `${base}raw`,
+      `${base}ecn`
+    );
   }
   return Array.from(new Set(list));
 }
