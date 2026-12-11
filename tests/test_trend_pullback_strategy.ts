@@ -165,6 +165,7 @@ function makeTestMarket(
 
   return {
     symbol,
+    displayName: symbol,
     category: isXau ? 'Metals' : 'Forex',
     bid,
     ask,
@@ -401,6 +402,7 @@ test('Preserves 0.01 fixed lots, Nearest Pivot SL / Pivot-RR TP, 6-symbol whitel
       triggered: false,
       triggeredAt: null,
       triggeredEquity: null,
+      triggeredReason: null,
     },
     {
       equity: 555,
