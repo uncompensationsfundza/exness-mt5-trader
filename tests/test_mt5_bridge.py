@@ -112,6 +112,7 @@ class MockMT5:
         }
         self.positions: List[Any] = []
         self.deals: List[Any] = []
+        self.sent_requests: List[Dict[str, Any]] = []
         self._last_err = (1, "Success")
 
     def initialize(self) -> bool:
@@ -191,6 +192,7 @@ class MockMT5:
         return list(self.deals)
 
     def order_send(self, request: Dict[str, Any]) -> Any:
+        self.sent_requests.append(dict(request))
         if self.force_retcode is not None:
             return SimpleNamespace(
                 retcode=self.force_retcode,
@@ -402,6 +404,11 @@ class TestMT5Bridge(unittest.TestCase):
         hist_code, hist_data = self._req("/api/mt5/history?days=7")
         self.assertEqual(hist_code, 200)
         self.assertEqual(len(hist_data["history"]), 1)
+
+        # Ensure no magic number is attached to any open, modify, or close request
+        self.assertGreaterEqual(len(self.mock_mt5.sent_requests), 4)
+        for sent_req in self.mock_mt5.sent_requests:
+            self.assertNotIn("magic", sent_req)
 
     def test_06_invalid_volume_and_insufficient_margin(self) -> None:
         bad_vol_code, bad_vol = self._req(
