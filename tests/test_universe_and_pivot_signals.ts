@@ -20,6 +20,7 @@ import {
   DEFAULT_FAST_PROFIT_PROTECTION,
   evaluatePositionFastProfitProtection,
 } from '../src/services/riskProtection';
+import { calculateCompliantLotSize } from '../src/services/strategyEngine';
 import { MarketSymbol, OpenTrade } from '../src/types/trading';
 
 const M15_SEC = 900;
@@ -321,3 +322,53 @@ test('Task 2: Pivot Engulfing generates valid BUY and SELL signals across all 6 
   assert.ok(jpyAssessment.evaluation !== null);
   assert.ok(jpyAssessment.lots >= 0.01 && jpyAssessment.lots <= 5);
 });
+
+test('Universal multi-broker suffixes and non-USD account currency tickValueProfit sizing', () => {
+  // IC Markets (.a), Pepperstone (-raw), XM (micro / #), Tickmill (.e / .i / -ecn), generic (+ / mini)
+  for (const [sym, expected] of [
+    ['EURUSD.a', 'EURUSD'],
+    ['USDJPY-raw', 'USDJPY'],
+    ['GBPUSD_pro', 'GBPUSD'],
+    ['AUDUSDmicro', 'AUDUSD'],
+    ['USDCADmini', 'USDCAD'],
+    ['XAUUSD#', 'XAUUSD'],
+    ['XAUUSD.i', 'XAUUSD'],
+    ['EURUSD.s', 'EURUSD'],
+    ['GBPUSD-ecn', 'GBPUSD'],
+  ] as const) {
+    assert.equal(resolveApprovedInstrumentBase(sym), expected, `Expected ${sym} -> ${expected}`);
+  }
+
+  // Simulated EUR-denominated IC Markets account (tickValueProfit = 0.92 EUR per point = 9.20 EUR per pip/lot)
+  const eurAcctMarket = makeLiveSymbol({
+    symbol: 'EURUSD.a',
+    decimals: 5,
+    point: 0.00001,
+    tickSize: 0.00001,
+    tickValueProfit: 0.92,
+    pipSize: 0.0001,
+    volumeMin: 0.01,
+    volumeMax: 100,
+    volumeStep: 0.01,
+  });
+  // Risk 2% of 2,300 EUR = 46 EUR; 25 pip SL * 9.20 EUR = 230 EUR/lot -> 46 / 230 = 0.20 lots
+  const lotsEur = calculateCompliantLotSize(2300, '2%', 25, eurAcctMarket, 0.01);
+  assert.equal(lotsEur, 0.2);
+
+  // Micro contract sizing obeying broker volumeMin/volumeStep (e.g. XM micro 0.10 step)
+  const microMarket = makeLiveSymbol({
+    symbol: 'USDJPYmicro',
+    decimals: 3,
+    point: 0.001,
+    tickSize: 0.001,
+    tickValueProfit: 0.0065,
+    pipSize: 0.01,
+    volumeMin: 0.1,
+    volumeMax: 100,
+    volumeStep: 0.1,
+  });
+  const lotsMicro = calculateCompliantLotSize(500, '1%', 25, microMarket, 0.1);
+  assert.ok(lotsMicro >= 0.1);
+  assert.equal(Math.round((lotsMicro / 0.1) * 1e6) % 1e6, 0);
+});
+

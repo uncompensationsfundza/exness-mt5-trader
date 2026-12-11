@@ -4,6 +4,8 @@ import { ClosedTrade, DataSourceMode, MarketSymbol, OpenTrade, OrderSide } from 
 
 interface OpenTradesViewProps {
   dataSourceMode: DataSourceMode;
+  accountCurrency?: string;
+  marginMode?: string;
   openTrades: OpenTrade[];
   closedTrades: ClosedTrade[];
   markets: MarketSymbol[];
@@ -18,6 +20,8 @@ interface OpenTradesViewProps {
 
 export const OpenTradesView: React.FC<OpenTradesViewProps> = ({
   dataSourceMode,
+  accountCurrency = 'USD',
+  marginMode,
   openTrades,
   closedTrades,
   markets,
@@ -47,7 +51,8 @@ export const OpenTradesView: React.FC<OpenTradesViewProps> = ({
           <div className="flex items-center gap-2">
             <Briefcase className="w-4 h-4 text-emerald-400" />
             <h2 className="text-sm font-semibold text-white">
-              Position Manager ({dataSourceMode === 'LIVE_MT5' ? 'Live MT5' : 'Simulation'})
+              Position Manager ({dataSourceMode === 'LIVE_MT5' ? 'Live MT5' : 'Simulation'}
+              {marginMode && marginMode !== 'UNKNOWN' ? ` · ${marginMode}` : ''})
             </h2>
           </div>
           {activeMarket && (
@@ -118,7 +123,7 @@ export const OpenTradesView: React.FC<OpenTradesViewProps> = ({
             Floating P&amp;L:{' '}
             <span className={totalFloating >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
               {totalFloating >= 0 ? '+' : ''}
-              {totalFloating.toFixed(2)} USD
+              {totalFloating.toFixed(2)} {accountCurrency}
             </span>
           </span>
         </div>
@@ -217,7 +222,7 @@ export const OpenTradesView: React.FC<OpenTradesViewProps> = ({
             Realized:{' '}
             <span className={totalClosed >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
               {totalClosed >= 0 ? '+' : ''}
-              {totalClosed.toFixed(2)} USD
+              {totalClosed.toFixed(2)} {accountCurrency}
             </span>
           </span>
         </div>

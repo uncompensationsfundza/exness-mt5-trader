@@ -4,7 +4,10 @@ import {
   CandlestickChart as ChartIcon,
   Check,
   CheckCircle2,
+  FolderOpen,
+  Link2,
   OctagonAlert,
+  Play,
   RotateCcw,
   Save,
   ShieldAlert,
@@ -14,6 +17,8 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  EmergencyEquityStopConfig,
+  EquityGoalTargetAction,
   EquityKillSwitchConfig,
   EquityKillSwitchTargetType,
   FastProfitProtectionConfig,
@@ -38,6 +43,8 @@ import {
 } from '../services/pivotEngulfingStrategy';
 import { VALID_LOT_SIZING_MODES } from '../services/trendPullbackStrategy';
 import {
+  EMERGENCY_EQUITY_STOP_BANNER_TEXT,
+  EmergencyEquityStopEvaluation,
   EquityKillSwitchEvaluation,
   PROFIT_TARGET_BANNER_TEXT,
   SL_TP_MAX_PIPS,
@@ -59,7 +66,10 @@ interface SettingsViewProps {
   slTpValidationErrors: { takeProfitPips?: string; stopLossPips?: string };
   equityKillSwitch: EquityKillSwitchConfig;
   killSwitchEvaluation: EquityKillSwitchEvaluation;
-  killSwitchValidationErrors: { targetType?: string; targetAmount?: string };
+  killSwitchValidationErrors: { targetType?: string; targetAmount?: string; targetAction?: string };
+  emergencyEquityStop: EmergencyEquityStopConfig;
+  emergencyEquityStopEvaluation: EmergencyEquityStopEvaluation;
+  emergencyEquityStopValidationErrors: { stopBelowEquity?: string };
   fastProfitProtection: FastProfitProtectionConfig;
   fastProfitValidationErrors: {
     quickProfitPips?: string;
@@ -67,6 +77,11 @@ interface SettingsViewProps {
     trailingDistancePips?: string;
     breakEvenActivationPips?: string;
   };
+  mt5TerminalPath: string;
+  bridgeConnected: boolean;
+  connectedBrokerCompany?: string;
+  connectedBrokerServer?: string;
+  marginMode?: string;
   accountCurrency: string;
   manualLots: number;
   selectedSymbol: string;
@@ -90,11 +105,26 @@ interface SettingsViewProps {
     key: K,
     value: EquityKillSwitchConfig[K]
   ) => void;
+  onUpdateKillSwitchAndRearm: (
+    patch: Partial<Pick<EquityKillSwitchConfig, 'enabled' | 'targetType' | 'targetAmount' | 'targetAction'>> & {
+      rearm?: boolean;
+      resetBaseline?: boolean;
+    },
+    resumeAutoTrade?: boolean
+  ) => void;
+  onUpdateEmergencyEquityStop: <K extends keyof EmergencyEquityStopConfig>(
+    key: K,
+    value: EmergencyEquityStopConfig[K]
+  ) => void;
+  onResetEmergencyEquityStop: () => void;
   onUpdateFastProfitProtection: <K extends keyof FastProfitProtectionConfig>(
     key: K,
     value: FastProfitProtectionConfig[K]
   ) => void;
   onConfirmResetKillSwitch: () => void;
+  onUpdateMt5TerminalPath: (path: string) => void;
+  onBrowseTerminalPath: () => void;
+  onOpenBrokerWizard: () => void;
   onResetPivotDefaults: () => void;
   onResetTrendPullbackDefaults: () => void;
   onApplyTrendPullbackEaPreset: () => void;
@@ -138,8 +168,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   equityKillSwitch,
   killSwitchEvaluation,
   killSwitchValidationErrors,
+  emergencyEquityStop,
+  emergencyEquityStopEvaluation,
+  emergencyEquityStopValidationErrors,
   fastProfitProtection,
   fastProfitValidationErrors,
+  mt5TerminalPath,
+  bridgeConnected,
+  connectedBrokerCompany,
+  connectedBrokerServer,
+  marginMode,
   accountCurrency,
   manualLots,
   selectedSymbol,
@@ -154,8 +192,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdatePivotEngulfing,
   onUpdateTrendPullback,
   onUpdateKillSwitch,
+  onUpdateKillSwitchAndRearm,
+  onUpdateEmergencyEquityStop,
+  onResetEmergencyEquityStop,
   onUpdateFastProfitProtection,
   onConfirmResetKillSwitch,
+  onUpdateMt5TerminalPath,
+  onBrowseTerminalPath,
+  onOpenBrokerWizard,
   onResetPivotDefaults,
   onResetTrendPullbackDefaults,
   onApplyTrendPullbackEaPreset,
@@ -172,6 +216,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const validationErrorList = [
     ...Object.values(slTpValidationErrors).filter((v): v is string => Boolean(v)),
     ...Object.values(killSwitchValidationErrors).filter((v): v is string => Boolean(v)),
+    ...Object.values(emergencyEquityStopValidationErrors).filter((v): v is string => Boolean(v)),
     ...Object.values(fastProfitValidationErrors).filter((v): v is string => Boolean(v)),
     ...Object.values(pivotValidationErrors).filter((v): v is string => Boolean(v)),
     ...Object.values(trendPullbackValidationErrors).filter((v): v is string => Boolean(v)),
@@ -291,6 +336,69 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span>{isSaving ? 'Saving...' : 'Save Settings'}</span>
           </button>
         </div>
+      </div>
+
+      {/* Universal MT5 Broker & Terminal Connection Configuration */}
+      <div className="bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-4 flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#253145] pb-2.5">
+          <div className="flex items-center gap-2.5">
+            <Link2 className={`w-4 h-4 ${bridgeConnected ? 'text-emerald-400' : 'text-amber-400'}`} />
+            <h2 className="text-sm font-semibold text-white">
+              Universal MT5 Broker &amp; Terminal Connection
+            </h2>
+            <span className="text-[11px] font-mono-num text-slate-300">
+              {bridgeConnected
+                ? `${connectedBrokerCompany || 'MT5 Broker'} · ${connectedBrokerServer || 'Live'} (${accountCurrency}${marginMode && marginMode !== 'UNKNOWN' ? ` · ${marginMode}` : ''})`
+                : 'Auto-Detect / Manual Terminal Path'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenBrokerWizard}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Link2 className="w-3.5 h-3.5" />
+            <span>Open Terminal Selector</span>
+          </button>
+        </div>
+
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 text-xs">
+          <label className="flex-1 flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Selected MetaTrader 5 Terminal Executable (<code className="text-amber-300">terminal64.exe</code>)
+            </span>
+            <input
+              type="text"
+              aria-label="Selected MT5 Terminal Executable Path"
+              value={mt5TerminalPath}
+              onChange={(e) => onUpdateMt5TerminalPath(e.target.value)}
+              placeholder="Auto-detect installed MT5 (Exness, IC Markets, Pepperstone, XM, Tickmill, etc.)"
+              className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-2 text-white font-mono-num focus:outline-none focus:border-amber-400"
+            />
+          </label>
+          <div className="flex items-end gap-2 pt-4">
+            <button
+              type="button"
+              onClick={onBrowseTerminalPath}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded bg-[#232e42] hover:bg-[#2d3b54] border border-[#3a4a66] text-xs font-medium text-slate-200 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
+              <span>Browse...</span>
+            </button>
+            {mt5TerminalPath && (
+              <button
+                type="button"
+                onClick={() => onUpdateMt5TerminalPath('')}
+                className="px-3 py-2 rounded bg-[#151d2b] hover:bg-[#232e42] border border-[#32425c] text-xs text-slate-300 cursor-pointer"
+              >
+                Auto-Detect
+              </button>
+            )}
+          </div>
+        </div>
+        <p className="text-[11px] text-slate-400">
+          Works with any Windows MetaTrader 5 terminal (Exness, IC Markets, Pepperstone, XM, Tickmill, etc.), any DEMO or REAL balance, any account currency, and Hedging or Netting accounts. Symbol suffixes, digits, filling modes, and tick values are read automatically from your connected broker.
+        </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -625,33 +733,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </div>
 
-      {/* Feature 1: Account Equity Goal / Profit Target Kill-Switch (Strategy-Independent) */}
+      {/* Feature 1: Configurable Equity Goal & Profit Target Management (Never permanently locks trading) */}
       <div className="bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-4 flex flex-col gap-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#253145] pb-2.5">
           <div className="flex items-center gap-2.5">
             <ShieldAlert
               className={`w-4 h-4 ${
                 equityKillSwitch.triggered
-                  ? 'text-rose-400'
+                  ? 'text-amber-400'
                   : equityKillSwitch.enabled
                   ? 'text-emerald-400'
                   : 'text-slate-400'
               }`}
             />
             <h2 className="text-sm font-semibold text-white">
-              Account Equity Goal / Profit Target Kill-Switch
+              Account Equity Goal &amp; Profit Target Management
             </h2>
             <span
               className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
                 equityKillSwitch.triggered
-                  ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                  ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
                   : equityKillSwitch.enabled
                   ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                   : 'bg-[#0e141e] border-[#32425c] text-slate-400'
               }`}
             >
               {equityKillSwitch.triggered
-                ? 'TRIGGERED – TRADING STOPPED'
+                ? 'TARGET REACHED – READY TO UPDATE / RESUME'
                 : equityKillSwitch.enabled
                 ? 'ARMED & MONITORING'
                 : 'DISABLED'}
@@ -661,62 +769,92 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <button
             type="button"
             aria-label="Enable Equity Kill-Switch Toggle"
-            disabled={equityKillSwitch.triggered}
             onClick={() => onUpdateKillSwitch('enabled', !equityKillSwitch.enabled)}
-            className={`px-3 py-1 rounded border text-xs font-semibold transition-colors ${
-              equityKillSwitch.triggered
-                ? 'bg-[#1b2433] border-[#2b374d] text-slate-500 cursor-not-allowed'
-                : equityKillSwitch.enabled
-                ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300 cursor-pointer'
-                : 'bg-[#0e141e] border-[#32425c] text-slate-300 hover:text-white cursor-pointer'
+            className={`px-3 py-1 rounded border text-xs font-semibold transition-colors cursor-pointer ${
+              equityKillSwitch.enabled
+                ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                : 'bg-[#0e141e] border-[#32425c] text-slate-300 hover:text-white'
             }`}
           >
-            Kill-Switch: {equityKillSwitch.enabled ? 'ON' : 'OFF'}
+            Equity Goal: {equityKillSwitch.enabled ? 'ON' : 'OFF'}
           </button>
         </div>
 
         {equityKillSwitch.triggered && (
           <div
             role="alert"
-            className="bg-rose-950/70 border border-rose-500/60 rounded p-3 flex flex-col gap-2 text-xs text-rose-100"
+            className="bg-amber-950/60 border border-amber-500/60 rounded p-3 flex flex-col gap-2.5 text-xs text-amber-100"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 font-bold text-rose-300">
-                <OctagonAlert className="w-4 h-4 text-rose-400 shrink-0" />
+              <div className="flex items-center gap-2 font-bold text-amber-300">
+                <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
                 <span>{PROFIT_TARGET_BANNER_TEXT}</span>
               </div>
-              {!confirmKillResetOpen && (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setConfirmKillResetOpen(true)}
-                  className="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+                  onClick={() => {
+                    const currentEq = killSwitchEvaluation.currentEquity;
+                    const bumpAmount =
+                      equityKillSwitch.targetType === 'ACCOUNT_EQUITY' &&
+                      currentEq !== null &&
+                      equityKillSwitch.targetAmount <= currentEq
+                        ? Number((currentEq + 100).toFixed(2))
+                        : equityKillSwitch.targetAmount;
+                    onUpdateKillSwitchAndRearm(
+                      {
+                        enabled: true,
+                        targetAmount: bumpAmount,
+                        rearm: true,
+                        resetBaseline: true,
+                      },
+                      true
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
                 >
-                  Manual Reset Kill-Switch...
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Set New Target &amp; Resume Auto Trade</span>
                 </button>
-              )}
+                {!confirmKillResetOpen && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmKillResetOpen(true)}
+                    className="px-3 py-1 rounded bg-[#232e42] hover:bg-[#2d3b54] border border-[#3a4a66] text-slate-100 font-semibold cursor-pointer"
+                  >
+                    Reset Target Only...
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="text-[11px] text-rose-200 flex flex-wrap gap-4 font-mono-num">
+            <div className="text-[11px] text-amber-200 flex flex-wrap gap-4 font-mono-num">
               <span>
-                Activated At:{' '}
+                Reached At:{' '}
                 {equityKillSwitch.triggeredAt
                   ? new Date(equityKillSwitch.triggeredAt).toLocaleString()
                   : 'Recorded'}
               </span>
               <span>
-                Equity at Trigger:{' '}
+                Equity at Target:{' '}
                 {equityKillSwitch.triggeredEquity !== null
                   ? `${equityKillSwitch.triggeredEquity.toFixed(2)} ${accountCurrency}`
                   : '—'}
               </span>
+              <span>
+                Action Executed:{' '}
+                {equityKillSwitch.targetAction === 'CLOSE_BOT_POSITIONS'
+                  ? 'Closed bot-managed positions & paused Auto Trade'
+                  : 'Paused new Auto Trade entries'}
+              </span>
             </div>
-            <p className="text-[11px] text-rose-200/90">
-              Auto-Trade is disarmed and all new automatic BUY/SELL orders are blocked. Existing open positions remain under normal SL/TP management.
+            <p className="text-[11px] text-amber-200/90">
+              You can edit the target amount below (raise or lower it), change the target type or action, disable the Equity Goal, or click <strong>Set New Target &amp; Resume Auto Trade</strong> at any time without reinstalling.
             </p>
 
             {confirmKillResetOpen && (
-              <div className="mt-1 p-2.5 rounded bg-[#0e141e] border border-rose-500/50 flex flex-wrap items-center justify-between gap-2">
+              <div className="mt-1 p-2.5 rounded bg-[#0e141e] border border-amber-500/50 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] text-slate-200">
-                  Confirm manual reset? This clears the stop state and resets the profit baseline to current equity without placing orders or enabling Auto-Trade.
+                  Reset the profit baseline to current equity and clear the reached state while keeping Auto-Trade OFF?
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -734,7 +872,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     }}
                     className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
                   >
-                    Confirm Manual Reset
+                    Confirm Reset Baseline
                   </button>
                 </div>
               </div>
@@ -742,12 +880,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
           <label className="flex flex-col gap-1">
             <span className="text-slate-300 font-medium">Target Type</span>
             <select
               aria-label="Kill-Switch Target Type"
-              disabled={equityKillSwitch.triggered}
               value={equityKillSwitch.targetType}
               onChange={(e) =>
                 onUpdateKillSwitch('targetType', e.target.value as EquityKillSwitchTargetType)
@@ -759,7 +896,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               }`}
             >
               <option value="ACCOUNT_EQUITY">Account Equity Target</option>
-              <option value="PROFIT_TARGET">Profit Target</option>
+              <option value="PROFIT_TARGET">Profit Target (Above Baseline)</option>
             </select>
           </label>
 
@@ -774,7 +911,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="number"
               min={0.01}
               step="0.01"
-              disabled={equityKillSwitch.triggered}
               value={equityKillSwitch.targetAmount}
               onChange={(e) =>
                 onUpdateKillSwitch('targetAmount', numValue(e.target.value, 0))
@@ -792,17 +928,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </label>
 
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">When Target Is Reached</span>
+            <select
+              aria-label="Equity Goal Target Action"
+              value={equityKillSwitch.targetAction ?? 'PAUSE_NEW_ENTRIES'}
+              onChange={(e) =>
+                onUpdateKillSwitch('targetAction', e.target.value as EquityGoalTargetAction)
+              }
+              className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-2 text-white focus:outline-none focus:border-amber-400"
+            >
+              <option value="PAUSE_NEW_ENTRIES">Pause New Entries Only</option>
+              <option value="CLOSE_BOT_POSITIONS">Close Bot Positions &amp; Pause</option>
+            </select>
+          </label>
+
           <div className="grid grid-cols-3 gap-2 bg-[#0e141e]/80 border border-[#253145] rounded px-3 py-2">
             <div className="flex flex-col justify-center">
-              <span className="text-[10px] text-slate-400">Current Equity</span>
+              <span className="text-[10px] text-slate-400">Current Eq</span>
               <span className="font-mono-num font-bold text-white">
                 {formatMoney(killSwitchEvaluation.currentEquity)}
               </span>
             </div>
             <div className="flex flex-col justify-center">
-              <span className="text-[10px] text-slate-400">
-                {equityKillSwitch.targetType === 'ACCOUNT_EQUITY' ? 'Target Equity' : 'Target Profit'}
-              </span>
+              <span className="text-[10px] text-slate-400">Target</span>
               <span className="font-mono-num font-bold text-amber-300">
                 {equityKillSwitch.targetType === 'ACCOUNT_EQUITY'
                   ? formatMoney(equityKillSwitch.targetAmount)
@@ -816,9 +965,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     : equityKillSwitch.enabled
                     ? 'Pending'
                     : 'On Arm'}
-                  {killSwitchEvaluation.targetEquityEquivalent !== null
-                    ? ` · Eq ≥ ${killSwitchEvaluation.targetEquityEquivalent.toFixed(2)}`
-                    : ''}
                 </span>
               )}
             </div>
@@ -831,7 +977,120 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
         <p className="text-[11px] text-slate-400">
-          Operates across all strategies. When reached, Auto-Trade stops immediately and remains latched across restarts until manually confirmed for reset.
+          Supports arbitrary targets in any broker currency. Reaching a target executes your selected action, notifies you clearly, and always allows entering another target or resuming Auto Trade immediately.
+        </p>
+      </div>
+
+      {/* Separate Risk Feature: Configurable Emergency Equity Stop (Drawdown Floor) */}
+      <div className="bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-4 flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#253145] pb-2.5">
+          <div className="flex items-center gap-2.5">
+            <OctagonAlert
+              className={`w-4 h-4 ${
+                emergencyEquityStop.triggered
+                  ? 'text-rose-400'
+                  : emergencyEquityStop.enabled
+                  ? 'text-amber-400'
+                  : 'text-slate-400'
+              }`}
+            />
+            <h2 className="text-sm font-semibold text-white">
+              Emergency Equity Stop (Account Protection Floor)
+            </h2>
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                emergencyEquityStop.triggered
+                  ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                  : emergencyEquityStop.enabled
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-[#0e141e] border-[#32425c] text-slate-400'
+              }`}
+            >
+              {emergencyEquityStop.triggered
+                ? 'TRIGGERED – AUTO TRADE HALTED'
+                : emergencyEquityStop.enabled
+                ? 'ARMED & MONITORING'
+                : 'DISABLED'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {emergencyEquityStop.triggered && (
+              <button
+                type="button"
+                onClick={onResetEmergencyEquityStop}
+                className="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white cursor-pointer"
+              >
+                Reset Emergency Stop
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="Enable Emergency Equity Stop Toggle"
+              onClick={() => onUpdateEmergencyEquityStop('enabled', !emergencyEquityStop.enabled)}
+              className={`px-3 py-1 rounded border text-xs font-semibold cursor-pointer transition-colors ${
+                emergencyEquityStop.enabled
+                  ? 'bg-rose-500/20 border-rose-400/60 text-rose-200'
+                  : 'bg-[#0e141e] border-[#32425c] text-slate-300 hover:text-white'
+              }`}
+            >
+              Emergency Floor: {emergencyEquityStop.enabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+
+        {emergencyEquityStop.triggered && (
+          <div className="bg-rose-950/70 border border-rose-500/50 rounded p-2.5 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold">
+              {emergencyEquityStop.triggeredReason || EMERGENCY_EQUITY_STOP_BANNER_TEXT}
+            </span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Stop Auto Trade If Equity Falls To / Below ({accountCurrency})
+            </span>
+            <input
+              aria-label="Emergency Equity Stop Floor"
+              type="number"
+              min={0}
+              step="0.01"
+              value={emergencyEquityStop.stopBelowEquity}
+              onChange={(e) =>
+                onUpdateEmergencyEquityStop('stopBelowEquity', numValue(e.target.value, 0))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-2 text-white font-mono-num focus:outline-none ${
+                emergencyEquityStopValidationErrors.stopBelowEquity
+                  ? 'border-rose-500 focus:border-rose-400'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {emergencyEquityStopValidationErrors.stopBelowEquity && (
+              <span className="text-[10px] text-rose-400">
+                {emergencyEquityStopValidationErrors.stopBelowEquity}
+              </span>
+            )}
+          </label>
+
+          <div className="md:col-span-2 grid grid-cols-2 gap-3 bg-[#0e141e]/80 border border-[#253145] rounded px-3 py-2">
+            <div className="flex flex-col justify-center">
+              <span className="text-[10px] text-slate-400">Current Monitored Equity</span>
+              <span className="font-mono-num font-bold text-white">
+                {formatMoney(emergencyEquityStopEvaluation.currentEquity)}
+              </span>
+            </div>
+            <div className="flex flex-col justify-center">
+              <span className="text-[10px] text-slate-400">Emergency Equity Floor</span>
+              <span className="font-mono-num font-bold text-rose-300">
+                {emergencyEquityStop.stopBelowEquity.toFixed(2)} {accountCurrency}
+              </span>
+            </div>
+          </div>
+        </div>
+        <p className="text-[11px] text-slate-400">
+          Separate from your profit Equity Goal: halts Auto Trade immediately if live equity drops at or below your drawdown safety floor.
         </p>
       </div>
 

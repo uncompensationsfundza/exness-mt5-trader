@@ -1,4 +1,5 @@
 import express from 'express';
+import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -17,6 +18,8 @@ const BRIDGE_ORIGIN = `http://127.0.0.1:${BRIDGE_PORT}`;
 const ALLOWED_BRIDGE_PATHS = new Set([
   '/health',
   '/api/mt5/status',
+  '/api/mt5/terminals',
+  '/api/mt5/terminal',
   '/api/mt5/account',
   '/api/mt5/symbols',
   '/api/mt5/candles',
@@ -151,6 +154,40 @@ const handleSaveSettingsRequest = (req: express.Request, res: express.Response) 
 app.put('/api/settings', handleSaveSettingsRequest);
 app.post('/api/settings', handleSaveSettingsRequest);
 
+// Native Windows file picker for selecting any broker's MetaTrader 5 terminal64.exe
+app.post('/api/system/browse-terminal', (_req, res) => {
+  if (process.platform !== 'win32') {
+    res.status(200).json({ ok: true, canceled: true, unsupported: true });
+    return;
+  }
+  const psScript = [
+    'Add-Type -AssemblyName System.Windows.Forms;',
+    '$dlg = New-Object System.Windows.Forms.OpenFileDialog;',
+    '$dlg.Title = "Select MetaTrader 5 Terminal (terminal64.exe)";',
+    '$dlg.Filter = "MetaTrader 5 Terminal (terminal64.exe)|terminal64.exe|Executable Files (*.exe)|*.exe";',
+    '$dlg.CheckFileExists = $true;',
+    'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }',
+  ].join(' ');
+
+  execFile(
+    'powershell.exe',
+    ['-NoProfile', '-STA', '-Command', psScript],
+    { timeout: 60000 },
+    (err, stdout) => {
+      if (err) {
+        res.status(200).json({ ok: true, canceled: true, unsupported: true });
+        return;
+      }
+      const picked = String(stdout || '').trim();
+      if (!picked) {
+        res.status(200).json({ ok: true, canceled: true });
+        return;
+      }
+      res.status(200).json({ ok: true, canceled: false, path: picked });
+    }
+  );
+});
+
 // Authenticated local proxy strictly pinned to 127.0.0.1:<BRIDGE_PORT> and allowlisted endpoints
 app.use('/api/bridge', async (req, res) => {
   const targetPath = req.path;
@@ -196,7 +233,7 @@ if (distReady) {
   writeLog('ERROR', `Frontend bundle missing at ${indexHtmlPath} (appRoot=${appRoot}, cwd=${process.cwd()})`);
   app.get('*', (_req, res) => {
     res.status(500).send(
-      `Exness MT5 Trader frontend assets were not found at "${distDir}". Reinstall Exness MT5 Trader or verify the dist directory.`
+      `MT5 Trader frontend assets were not found at "${distDir}". Reinstall the application or verify the dist directory.`
     );
   });
 }
@@ -213,7 +250,7 @@ process.on('unhandledRejection', (reason) => {
 const server = app.listen(PORT, HOST, () => {
   writeLog(
     'INFO',
-    `Exness MT5 Trader Desktop UI listening on http://${HOST}:${PORT} (bridge=${BRIDGE_ORIGIN}, appRoot=${appRoot}, distReady=${distReady})`
+    `MT5 Multi-Broker Trader Desktop UI listening on http://${HOST}:${PORT} (bridge=${BRIDGE_ORIGIN}, appRoot=${appRoot}, distReady=${distReady})`
   );
 });
 

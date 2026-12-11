@@ -1,9 +1,12 @@
 import {
   AccountInfo,
+  AccountMarginMode,
   BridgeStatus,
   Candle,
   ClosedTrade,
   MarketSymbol,
+  MT5TerminalInfo,
+  MT5TerminalsResponse,
   OpenTrade,
   OrderSide,
   Timeframe,
@@ -36,6 +39,7 @@ export interface BridgeOrderResponse {
   sl: number;
   tp: number;
   account_mode: 'DEMO' | 'REAL' | 'CONTEST' | 'UNKNOWN';
+  margin_mode?: AccountMarginMode;
 }
 
 export class MT5BridgeClient {
@@ -73,8 +77,10 @@ export class MT5BridgeClient {
       mt5Connected: Boolean(raw.mt5_connected),
       tradeAllowed: Boolean(raw.trade_allowed),
       accountMode: (raw.account_mode as BridgeStatus['accountMode']) || 'UNKNOWN',
+      marginMode: (raw.margin_mode as AccountMarginMode) || 'UNKNOWN',
       server: String(raw.server || ''),
       company: String(raw.company || ''),
+      terminalPath: raw.terminal_path ? String(raw.terminal_path) : undefined,
       reconnectAttempts: Number(raw.reconnect_attempts || 0),
       lastError: raw.last_error ? String(raw.last_error) : null,
       serverTime: raw.server_time ? Number(raw.server_time) : undefined,
@@ -82,6 +88,56 @@ export class MT5BridgeClient {
         raw.server_utc_offset_sec !== undefined && Number.isFinite(Number(raw.server_utc_offset_sec))
           ? Number(raw.server_utc_offset_sec)
           : undefined,
+    };
+  }
+
+  async getTerminals(): Promise<MT5TerminalsResponse> {
+    const raw = await this.request<Record<string, unknown>>('/api/mt5/terminals');
+    const detected = Array.isArray(raw.detected)
+      ? (raw.detected as Array<Record<string, unknown>>).map((item) => ({
+          path: String(item.path || ''),
+          name: String(item.name || 'MetaTrader 5'),
+          source: String(item.source || 'detected'),
+        }))
+      : ([] as MT5TerminalInfo[]);
+    return {
+      detected,
+      selectedPath: String(raw.selected_path || ''),
+      activePath: String(raw.active_path || ''),
+      mt5Installed: Boolean(raw.mt5_installed),
+    };
+  }
+
+  async selectTerminal(terminalPath: string): Promise<{
+    ok: boolean;
+    connected: boolean;
+    selectedPath: string;
+    activePath: string;
+    status: BridgeStatus;
+  }> {
+    const raw = await this.request<Record<string, unknown>>('/api/mt5/terminal', {
+      method: 'POST',
+      body: JSON.stringify({ path: terminalPath }),
+    });
+    const stRaw = (raw.status as Record<string, unknown>) || {};
+    return {
+      ok: Boolean(raw.ok),
+      connected: Boolean(raw.connected),
+      selectedPath: String(raw.selected_path || ''),
+      activePath: String(raw.active_path || ''),
+      status: {
+        bridgeRunning: Boolean(stRaw.bridge_running),
+        mt5Installed: Boolean(stRaw.mt5_installed),
+        mt5Connected: Boolean(stRaw.mt5_connected),
+        tradeAllowed: Boolean(stRaw.trade_allowed),
+        accountMode: (stRaw.account_mode as BridgeStatus['accountMode']) || 'UNKNOWN',
+        marginMode: (stRaw.margin_mode as AccountMarginMode) || 'UNKNOWN',
+        server: String(stRaw.server || ''),
+        company: String(stRaw.company || ''),
+        terminalPath: stRaw.terminal_path ? String(stRaw.terminal_path) : undefined,
+        reconnectAttempts: Number(stRaw.reconnect_attempts || 0),
+        lastError: stRaw.last_error ? String(stRaw.last_error) : null,
+      },
     };
   }
 
@@ -96,8 +152,10 @@ export class MT5BridgeClient {
       leverage: Number(raw.leverage || 0),
       currency: String(raw.currency || 'USD'),
       server: String(raw.server || ''),
-      company: String(raw.company || 'Exness'),
+      company: String(raw.company || 'MT5 Broker'),
       tradeMode: (raw.trade_mode as AccountInfo['tradeMode']) || 'UNKNOWN',
+      marginMode: (raw.margin_mode as AccountMarginMode) || 'UNKNOWN',
+      terminalPath: raw.terminal_path ? String(raw.terminal_path) : undefined,
       tradeAllowed: Boolean(raw.trade_allowed),
     };
   }
@@ -173,6 +231,10 @@ export class MT5BridgeClient {
         volumeMin: Number(s.volume_min ?? 0.01),
         volumeMax: Number(s.volume_max ?? 100),
         volumeStep: Number(s.volume_step ?? 0.01),
+        fillingModes: Array.isArray(s.filling_modes)
+          ? (s.filling_modes as unknown[]).map((m) => String(m))
+          : undefined,
+        tradeModeLabel: s.trade_mode_label ? String(s.trade_mode_label) : undefined,
         enabled: true,
       };
     });

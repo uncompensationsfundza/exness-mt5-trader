@@ -1062,13 +1062,32 @@ export function evaluateTrendPullbackForMarket(
       const target = Math.min(maxVol, Math.max(minVol, config.fixedLots));
       return Number(Math.max(minVol, Math.round(target / step) * step).toFixed(2));
     }
-    const riskBudgetUsd = Math.max(0.5, (accountBalance * config.riskPerTradePct) / 100);
-    const base = resolveApprovedInstrumentBase(market.symbol);
-    const isUsdBase = (base === 'USDJPY' || base === 'USDCAD') && market.bid > 0;
+    const riskBudgetAcct = Math.max(0.5, (accountBalance * config.riskPerTradePct) / 100);
     const effectiveDist = riskDistPrice ?? slPipsVal * market.pipSize;
-    const rawDollarRiskPerLot = effectiveDist * market.contractSize;
-    const dollarRiskPerLot = isUsdBase ? rawDollarRiskPerLot / market.bid : rawDollarRiskPerLot;
-    const rawLots = dollarRiskPerLot > 0 ? riskBudgetUsd / dollarRiskPerLot : fallbackLots;
+    const tickVal =
+      market.tickValueProfit && market.tickValueProfit > 0
+        ? market.tickValueProfit
+        : market.tickValue && market.tickValue > 0
+        ? market.tickValue
+        : 0;
+    const tickSize =
+      market.tickSize && market.tickSize > 0
+        ? market.tickSize
+        : market.point && market.point > 0
+        ? market.point
+        : market.pipSize / 10;
+
+    let riskPerLot = 0;
+    if (tickVal > 0 && tickSize > 0) {
+      riskPerLot = (effectiveDist / tickSize) * tickVal;
+    } else {
+      const base = resolveApprovedInstrumentBase(market.symbol);
+      const isUsdBase = (base === 'USDJPY' || base === 'USDCAD') && market.bid > 0;
+      const rawDollarRiskPerLot = effectiveDist * market.contractSize;
+      riskPerLot = isUsdBase ? rawDollarRiskPerLot / market.bid : rawDollarRiskPerLot;
+    }
+
+    const rawLots = riskPerLot > 0 ? riskBudgetAcct / riskPerLot : fallbackLots;
     const clamped = Math.min(maxVol, Math.max(minVol, rawLots));
     return Number(Math.max(minVol, Math.round(clamped / step) * step).toFixed(2));
   };

@@ -15,6 +15,7 @@ import {
   Minimize2,
   Minus,
   OctagonAlert,
+  Play,
   RefreshCw,
   Rocket,
   Search,
@@ -27,8 +28,9 @@ import {
   X,
 } from 'lucide-react';
 import { AboutView } from './components/AboutView';
+import { BrokerConnectionModal } from './components/BrokerConnectionModal';
 import { CandlestickChart } from './components/CandlestickChart';
-import { ExnessMark } from './components/ExnessLogo';
+import { PlatformMark } from './components/ExnessLogo';
 import { LogsView } from './components/LogsView';
 import { OpenTradesView } from './components/OpenTradesView';
 import { SettingsView } from './components/SettingsView';
@@ -42,6 +44,7 @@ import {
 } from './data/initialMarketData';
 import { MT5BridgeClient } from './services/bridgeClient';
 import {
+  browseForTerminalPath,
   buildSettingsSnapshotKey,
   flushPersistedSettingsOnUnload,
   loadPersistedSettings,
@@ -77,15 +80,23 @@ import {
 import {
   calculateOrderStopsFromPips,
   captureKillSwitchBaselineIfMissing,
+  DEFAULT_EMERGENCY_EQUITY_STOP,
   DEFAULT_EQUITY_KILL_SWITCH,
   DEFAULT_FAST_PROFIT_PROTECTION,
+  EMERGENCY_EQUITY_STOP_BANNER_TEXT,
+  evaluateEmergencyEquityStop,
   evaluateEquityKillSwitch,
   evaluatePositionFastProfitProtection,
+  isBotManagedTrade,
   PROFIT_TARGET_BANNER_TEXT,
+  resetEmergencyEquityStopState,
   resetEquityKillSwitchState,
   SL_TP_MAX_PIPS,
   SL_TP_MIN_PIPS,
+  triggerEmergencyEquityStopState,
   triggerEquityKillSwitchState,
+  updateEquityGoalAndRearm,
+  validateEmergencyEquityStopConfig,
   validateEquityKillSwitchConfig,
   validateFastProfitProtectionConfig,
   validateSlTpSettings,
@@ -98,9 +109,11 @@ import {
   Candle,
   ClosedTrade,
   DataSourceMode,
+  EmergencyEquityStopConfig,
   EquityKillSwitchConfig,
   FastProfitProtectionConfig,
   MarketSymbol,
+  MT5TerminalInfo,
   NavTab,
   OpenTrade,
   OrderSide,
@@ -230,6 +243,9 @@ export function App() {
   const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
   const [bridgeConnecting, setBridgeConnecting] = useState(false);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
+  const [mt5TerminalPath, setMt5TerminalPath] = useState<string>('');
+  const [detectedTerminals, setDetectedTerminals] = useState<MT5TerminalInfo[]>([]);
+  const [loadingTerminals, setLoadingTerminals] = useState<boolean>(false);
 
   const [scannerEnabled, setScannerEnabled] = useState(true);
   const [autoTrade, setAutoTrade] = useState(false);
@@ -262,6 +278,12 @@ export function App() {
   const [equityKillSwitch, setEquityKillSwitch] = useState<EquityKillSwitchConfig>(() => ({
     ...DEFAULT_EQUITY_KILL_SWITCH,
   }));
+  const [emergencyEquityStop, setEmergencyEquityStop] = useState<EmergencyEquityStopConfig>(() => ({
+    ...DEFAULT_EMERGENCY_EQUITY_STOP,
+  }));
+  const [inlineNextTarget, setInlineNextTarget] = useState<string>(
+    String(DEFAULT_EQUITY_KILL_SWITCH.targetAmount)
+  );
   const [fastProfitProtection, setFastProfitProtection] = useState<FastProfitProtectionConfig>(() => ({
     ...DEFAULT_FAST_PROFIT_PROTECTION,
   }));
@@ -286,6 +308,9 @@ export function App() {
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
   const inFlightProtectionTicketsRef = useRef<Set<number>>(new Set());
   const protectionCooldownRef = useRef<Map<string, number>>(new Map());
+  const executeEquityGoalTargetActionRef = useRef<
+    ((cfg: EquityKillSwitchConfig, equityAtTrigger: number) => Promise<void>) | null
+  >(null);
 
   const hasHydratedSettingsRef = useRef<boolean>(false);
   const lastSavedSnapshotRef = useRef<string>('');
@@ -293,10 +318,12 @@ export function App() {
   const latestPayloadRef = useRef<PersistedSettingsPayload | null>(null);
   const pendingUnsavedRef = useRef<boolean>(false);
   const selectedSymbolRef = useRef<string>(selectedSymbol);
+  const mt5TerminalPathRef = useRef<string>(mt5TerminalPath);
   const settingsRef = useRef<TradingSettings>(settings);
   const pivotEngulfingRef = useRef<PivotEngulfingConfig>(pivotEngulfing);
   const trendPullbackRef = useRef<TrendPullbackConfig>(trendPullback);
   const equityKillSwitchRef = useRef<EquityKillSwitchConfig>(equityKillSwitch);
+  const emergencyEquityStopRef = useRef<EmergencyEquityStopConfig>(emergencyEquityStop);
   const fastProfitProtectionRef = useRef<FastProfitProtectionConfig>(fastProfitProtection);
   const pivotTrendCandlesRef = useRef<Record<string, Candle[]>>(pivotTrendCandles);
   const marketsRef = useRef<MarketSymbol[]>(markets);
@@ -326,10 +353,12 @@ export function App() {
   } | null>(null);
 
   selectedSymbolRef.current = selectedSymbol;
+  mt5TerminalPathRef.current = mt5TerminalPath;
   settingsRef.current = settings;
   pivotEngulfingRef.current = pivotEngulfing;
   trendPullbackRef.current = trendPullback;
   equityKillSwitchRef.current = equityKillSwitch;
+  emergencyEquityStopRef.current = emergencyEquityStop;
   fastProfitProtectionRef.current = fastProfitProtection;
   pivotTrendCandlesRef.current = pivotTrendCandles;
   marketsRef.current = markets;
@@ -444,7 +473,7 @@ export function App() {
             const res = await bridgeClientRef.current.closePosition(trade.id, {
               expectedMode: accountModeRef.current,
               confirmReal: realConfirmedRef.current,
-              comment: 'ExnessMT5-QuickTP',
+              comment: 'MT5Trader-QuickTP',
             });
             appendLog(
               `Quick Take Profit Closed ${trade.type} #${trade.id} (${trade.symbol}) @ ${res.close_price} — ${decision.reason}`,
@@ -815,6 +844,8 @@ export function App() {
           }
         | undefined;
 
+      let hydratedTerminalPath = '';
+
       try {
         const loaded = await loadPersistedSettings();
         if (cancelled) return;
@@ -822,6 +853,9 @@ export function App() {
         if (loaded?.exists && loaded.data) {
           const restored = loaded.data;
           const disabledSet = new Set(restored.disabledSymbols);
+          const restoredTerminalPath =
+            typeof restored.mt5TerminalPath === 'string' ? restored.mt5TerminalPath.trim() : '';
+          hydratedTerminalPath = restoredTerminalPath;
           const restoredPivot = restored.pivotEngulfing
             ? validatePivotEngulfingConfig(restored.pivotEngulfing).normalized
             : {
@@ -837,15 +871,20 @@ export function App() {
           const restoredKillSwitch = restored.equityKillSwitch
             ? validateEquityKillSwitchConfig(restored.equityKillSwitch).normalized
             : { ...DEFAULT_EQUITY_KILL_SWITCH };
+          const restoredEmergencyStop = restored.emergencyEquityStop
+            ? validateEmergencyEquityStopConfig(restored.emergencyEquityStop).normalized
+            : { ...DEFAULT_EMERGENCY_EQUITY_STOP };
           const restoredFastProfit = restored.fastProfitProtection
             ? validateFastProfitProtectionConfig(restored.fastProfitProtection).normalized
             : { ...DEFAULT_FAST_PROFIT_PROTECTION };
 
           selectedSymbolRef.current = restored.selectedSymbol;
+          mt5TerminalPathRef.current = restoredTerminalPath;
           settingsRef.current = restored.settings;
           pivotEngulfingRef.current = restoredPivot;
           trendPullbackRef.current = restoredTrendPullback;
           equityKillSwitchRef.current = restoredKillSwitch;
+          emergencyEquityStopRef.current = restoredEmergencyStop;
           fastProfitProtectionRef.current = restoredFastProfit;
           hydratedOverrides = {
             selectedSymbol: restored.selectedSymbol,
@@ -856,6 +895,7 @@ export function App() {
           };
 
           const restoredSnapshotKey = buildSettingsSnapshotKey({
+            mt5TerminalPath: restoredTerminalPath,
             settings: restored.settings,
             manualLots: restored.manualLots,
             selectedSymbol: restored.selectedSymbol,
@@ -865,22 +905,28 @@ export function App() {
             pivotEngulfing: restoredPivot,
             trendPullback: restoredTrendPullback,
             equityKillSwitch: restoredKillSwitch,
+            emergencyEquityStop: restoredEmergencyStop,
             fastProfitProtection: restoredFastProfit,
           });
           lastSavedSnapshotRef.current = restoredSnapshotKey;
           latestPayloadRef.current = {
             ...restored,
+            mt5TerminalPath: restoredTerminalPath,
             pivotEngulfing: restoredPivot,
             trendPullback: restoredTrendPullback,
             equityKillSwitch: restoredKillSwitch,
+            emergencyEquityStop: restoredEmergencyStop,
             fastProfitProtection: restoredFastProfit,
           };
           pendingUnsavedRef.current = false;
 
+          setMt5TerminalPath(restoredTerminalPath);
           setSettings(restored.settings);
           setPivotEngulfing(restoredPivot);
           setTrendPullback(restoredTrendPullback);
           setEquityKillSwitch(restoredKillSwitch);
+          setEmergencyEquityStop(restoredEmergencyStop);
+          setInlineNextTarget(String(restoredKillSwitch.targetAmount));
           setFastProfitProtection(restoredFastProfit);
           setManualLots(restored.manualLots);
           setSelectedSymbol(restored.selectedSymbol);
@@ -909,7 +955,14 @@ export function App() {
 
           if (restoredKillSwitch.triggered) {
             appendLog(
-              `${PROFIT_TARGET_BANNER_TEXT} (Latched from previous session — manual confirmation required to reset)`,
+              `${PROFIT_TARGET_BANNER_TEXT} (Adjust Equity Goal, set a new target, or turn off to resume Auto Trade)`,
+              'warning',
+              'stop'
+            );
+          }
+          if (restoredEmergencyStop.triggered) {
+            appendLog(
+              `${EMERGENCY_EQUITY_STOP_BANNER_TEXT} (Reset Emergency Equity Floor when ready)`,
               'error',
               'stop'
             );
@@ -941,6 +994,7 @@ export function App() {
         } else {
           lastSavedSnapshotRef.current = buildSettingsSnapshotKey({
             unrestrictedMarketHoursMigrated: true,
+            mt5TerminalPath: '',
             settings: INITIAL_SETTINGS,
             manualLots: 0.1,
             selectedSymbol: 'XAUUSDm',
@@ -950,6 +1004,7 @@ export function App() {
             pivotEngulfing: DEFAULT_PIVOT_ENGULFING_CONFIG,
             trendPullback: DEFAULT_TREND_PULLBACK_CONFIG,
             equityKillSwitch: DEFAULT_EQUITY_KILL_SWITCH,
+            emergencyEquityStop: DEFAULT_EMERGENCY_EQUITY_STOP,
             fastProfitProtection: DEFAULT_FAST_PROFIT_PROTECTION,
           });
         }
@@ -964,6 +1019,19 @@ export function App() {
       if (cancelled) return;
 
       try {
+        const terminalsResp = await bridgeClientRef.current.getTerminals().catch(() => null);
+        if (!cancelled && terminalsResp) {
+          setDetectedTerminals(terminalsResp.detected);
+        }
+        if (
+          !cancelled &&
+          hydratedTerminalPath &&
+          terminalsResp &&
+          terminalsResp.activePath.toLowerCase() !== hydratedTerminalPath.toLowerCase()
+        ) {
+          await bridgeClientRef.current.selectTerminal(hydratedTerminalPath).catch(() => null);
+        }
+
         const health = await bridgeClientRef.current.checkHealth();
         if (cancelled || !health.ok) return;
         if (health.mt5_connected) {
@@ -977,7 +1045,7 @@ export function App() {
               setBridgeStatus(status);
               const detail =
                 status.lastError ||
-                'Exness MetaTrader 5 terminal is not running or not signed in.';
+                'MetaTrader 5 terminal is not running or not signed in to a broker account.';
               setBridgeError(detail);
               appendLog(
                 `Local MT5 Bridge active on 127.0.0.1:18765 — ${detail} Running in Simulated Preview until MT5 is signed in.`,
@@ -999,12 +1067,84 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const refreshDetectedTerminals = useCallback(async () => {
+    setLoadingTerminals(true);
+    try {
+      const resp = await bridgeClientRef.current.getTerminals();
+      setDetectedTerminals(resp.detected);
+      setBridgeStatus((prev) =>
+        prev ? { ...prev, mt5Installed: resp.mt5Installed } : prev
+      );
+    } catch {
+      // Bridge offline — keep previous detected list
+    } finally {
+      setLoadingTerminals(false);
+    }
+  }, []);
+
+  const handleSelectTerminalPath = useCallback(
+    async (targetPath: string) => {
+      const cleaned = targetPath.trim();
+      setMt5TerminalPath(cleaned);
+      mt5TerminalPathRef.current = cleaned;
+      setBridgeError(null);
+
+      try {
+        const res = await bridgeClientRef.current.selectTerminal(cleaned);
+        setBridgeStatus(res.status);
+        if (res.connected) {
+          setDataSourceMode('LIVE_MT5');
+          setAutoTrade(false);
+          setRealConfirmed(false);
+          await syncFromLiveBridge();
+          await refreshDetectedTerminals();
+          appendLog(
+            `Connected MT5 Bridge to ${res.status.company || 'Broker'} (${res.status.server || 'Live'})`,
+            'success',
+            'check'
+          );
+        } else {
+          setBridgeError(
+            res.status.lastError ||
+              'Terminal selected. Ensure MetaTrader 5 is open, signed into your broker account, and Algo Trading is enabled.'
+          );
+          appendLog(
+            res.status.lastError || `Selected MT5 terminal path (${cleaned || 'Auto-Detect'})`,
+            'warning',
+            'info'
+          );
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Saved terminal path locally (start the Windows MT5 Bridge to connect).';
+        setBridgeError(msg);
+        appendLog(msg, 'warning', 'info');
+      }
+    },
+    [appendLog, refreshDetectedTerminals, syncFromLiveBridge]
+  );
+
+  const handleBrowseTerminalPath = useCallback(async (): Promise<string | null> => {
+    const res = await browseForTerminalPath();
+    if (!res.canceled && res.path) {
+      await handleSelectTerminalPath(res.path);
+      return res.path;
+    }
+    if (res.unsupported) {
+      return null;
+    }
+    return '';
+  }, [handleSelectTerminalPath]);
+
   const handleConnectBridge = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setBridgeConnecting(true);
     setBridgeError(null);
 
     try {
+      await refreshDetectedTerminals();
       const status = await bridgeClientRef.current.getStatus();
       setBridgeStatus(status);
       if (!status.mt5Connected) {
@@ -1016,7 +1156,11 @@ export function App() {
         setRealConfirmed(false);
         await syncFromLiveBridge();
         setBridgeModalOpen(false);
-        appendLog(`Live MT5 Bridge Active (${status.server})`, 'success', 'check');
+        appendLog(
+          `Live MT5 Bridge Active (${status.company ? `${status.company} · ` : ''}${status.server})`,
+          'success',
+          'check'
+        );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to reach local MT5 bridge';
@@ -1065,6 +1209,35 @@ export function App() {
                   openTradesRef.current.reduce((sum, t) => sum + t.profit, 0)
                 ).toFixed(2)
               );
+        const emergencyCheck = evaluateEmergencyEquityStop(emergencyEquityStopRef.current, {
+          dataSourceMode: dataSourceModeRef.current,
+          mt5Connected: bridgeConnectedRef.current,
+          equity: liveEq,
+        });
+        if (!emergencyCheck.canExecuteAutoTrade) {
+          if (
+            emergencyCheck.reachedNow &&
+            !emergencyEquityStopRef.current.triggered &&
+            liveEq !== null
+          ) {
+            const nextStop = triggerEmergencyEquityStopState(
+              emergencyEquityStopRef.current,
+              liveEq
+            );
+            emergencyEquityStopRef.current = nextStop;
+            setEmergencyEquityStop(nextStop);
+            setAutoTrade(false);
+            appendLog(nextStop.triggeredReason || EMERGENCY_EQUITY_STOP_BANNER_TEXT, 'error', 'stop');
+          } else if (autoTradeRef.current) {
+            setAutoTrade(false);
+            appendLog(
+              `Auto order blocked: ${emergencyCheck.statusMessage || EMERGENCY_EQUITY_STOP_BANNER_TEXT}`,
+              'error',
+              'stop'
+            );
+          }
+          return;
+        }
         const killCheck = evaluateEquityKillSwitch(equityKillSwitchRef.current, {
           dataSourceMode: dataSourceModeRef.current,
           mt5Connected: bridgeConnectedRef.current,
@@ -1072,11 +1245,15 @@ export function App() {
         });
         if (!killCheck.canExecuteAutoTrade) {
           if (killCheck.reachedNow && !equityKillSwitchRef.current.triggered && liveEq !== null) {
-            const nextKill = triggerEquityKillSwitchState(equityKillSwitchRef.current, liveEq);
-            equityKillSwitchRef.current = nextKill;
-            setEquityKillSwitch(nextKill);
-            setAutoTrade(false);
-            appendLog(nextKill.triggeredReason || PROFIT_TARGET_BANNER_TEXT, 'error', 'stop');
+            if (executeEquityGoalTargetActionRef.current) {
+              await executeEquityGoalTargetActionRef.current(equityKillSwitchRef.current, liveEq);
+            } else {
+              const nextKill = triggerEquityKillSwitchState(equityKillSwitchRef.current, liveEq);
+              equityKillSwitchRef.current = nextKill;
+              setEquityKillSwitch(nextKill);
+              setAutoTrade(false);
+              appendLog(nextKill.triggeredReason || PROFIT_TARGET_BANNER_TEXT, 'error', 'stop');
+            }
           } else if (autoTradeRef.current) {
             setAutoTrade(false);
             appendLog(
@@ -1117,6 +1294,33 @@ export function App() {
           'stop'
         );
         return;
+      }
+
+      const activeMarginMode =
+        dataSourceMode === 'LIVE_MT5'
+          ? liveAccountRef.current?.marginMode ?? bridgeStatus?.marginMode
+          : 'HEDGING';
+      if (activeMarginMode === 'NETTING') {
+        const existingOnSymbol = openTradesRef.current.find((t) =>
+          symbolsMatchCanonical(t.symbol, symbolName)
+        );
+        if (existingOnSymbol) {
+          if (source === 'AUTO') {
+            appendLog(
+              `Netting Account Check (${symbolName}): Position #${existingOnSymbol.id} already open — skipping overlapping auto entry`,
+              'info',
+              'info'
+            );
+            return;
+          }
+          if (existingOnSymbol.type !== side) {
+            appendLog(
+              `Netting Account Notice: Manual ${side} ${symbolName} will net/reduce existing ${existingOnSymbol.type} #${existingOnSymbol.id}`,
+              'warning',
+              'info'
+            );
+          }
+        }
       }
 
       if (accountMode === 'REAL' && !realConfirmed) {
@@ -1318,10 +1522,11 @@ export function App() {
           ...hist,
         ]);
 
+        const simCurrency = liveAccountRef.current?.currency || 'USD';
         appendLog(
           `[SIM] Closed #${target.id} ${target.symbol} ${target.type} (${
             target.profit >= 0 ? '+' : ''
-          }${target.profit.toFixed(2)} USD)`,
+          }${target.profit.toFixed(2)} ${simCurrency})`,
           target.profit >= 0 ? 'success' : 'warning',
           'order'
         );
@@ -1353,10 +1558,11 @@ export function App() {
     setSimBalance((b) => Number((b + totalRealized).toFixed(2)));
     setClosedTrades((hist) => [...closedBatch, ...hist]);
     setOpenTrades([]);
+    const simCurrency = liveAccountRef.current?.currency || 'USD';
     appendLog(
       `[SIM] Closed all ${closedBatch.length} positions (${totalRealized >= 0 ? '+' : ''}${totalRealized.toFixed(
         2
-      )} USD)`,
+      )} ${simCurrency})`,
       'info',
       'stop'
     );
@@ -1402,11 +1608,34 @@ export function App() {
     [equityKillSwitch, dataSourceMode, bridgeStatus?.mt5Connected, monitoredEquity]
   );
 
+  const emergencyEquityStopValidation = useMemo(
+    () => validateEmergencyEquityStopConfig(emergencyEquityStop),
+    [emergencyEquityStop]
+  );
+
+  const emergencyEquityStopEvaluation = useMemo(
+    () =>
+      evaluateEmergencyEquityStop(emergencyEquityStop, {
+        dataSourceMode,
+        mt5Connected: Boolean(bridgeStatus?.mt5Connected),
+        equity: monitoredEquity,
+      }),
+    [emergencyEquityStop, dataSourceMode, bridgeStatus?.mt5Connected, monitoredEquity]
+  );
+
   const handleAutoTradeOn = () => {
+    if (emergencyEquityStopEvaluation.triggered || emergencyEquityStopEvaluation.reachedNow) {
+      appendLog(
+        `Cannot start Auto Trade: ${EMERGENCY_EQUITY_STOP_BANNER_TEXT} (reset Emergency Equity Floor in Settings or banner first)`,
+        'error',
+        'stop'
+      );
+      return;
+    }
     if (killSwitchEvaluation.triggered || killSwitchEvaluation.reachedNow) {
       appendLog(
-        `Cannot start Auto Trade: ${PROFIT_TARGET_BANNER_TEXT} (manual confirmation reset required)`,
-        'error',
+        `Cannot start Auto Trade: ${PROFIT_TARGET_BANNER_TEXT} — enter a new Equity Goal target, reset, or turn off Equity Goal to resume Auto Trade`,
+        'warning',
         'stop'
       );
       return;
@@ -1464,7 +1693,7 @@ export function App() {
   const handleRefreshScanner = async () => {
     setIsScanning(true);
     if (dataSourceMode === 'LIVE_MT5') {
-      appendLog('Refreshing live Exness MarketWatch symbols...', 'info', 'chart');
+      appendLog('Refreshing live MarketWatch symbols...', 'info', 'chart');
       await syncFromLiveBridge();
       setIsScanning(false);
       return;
@@ -1520,25 +1749,19 @@ export function App() {
     value: EquityKillSwitchConfig[K]
   ) => {
     setEquityKillSwitch((prev) => {
-      if (prev.triggered && (key === 'enabled' || key === 'targetType' || key === 'targetAmount')) {
-        return prev;
-      }
-      const next: EquityKillSwitchConfig = { ...prev, [key]: value };
-      if (key === 'enabled') {
-        if (value === true) {
-          next.baselineEquity =
-            monitoredEquity !== null && Number.isFinite(monitoredEquity)
-              ? Number(monitoredEquity.toFixed(2))
-              : null;
-        } else if (!prev.triggered) {
-          next.baselineEquity = null;
-        }
-      } else if (key === 'targetType' && value === 'PROFIT_TARGET') {
-        next.baselineEquity =
-          next.enabled && monitoredEquity !== null && Number.isFinite(monitoredEquity)
-            ? Number(monitoredEquity.toFixed(2))
-            : null;
-      }
+      const next = updateEquityGoalAndRearm(prev, { [key]: value }, monitoredEquity);
+      equityKillSwitchRef.current = next;
+      return next;
+    });
+  };
+
+  const handleUpdateEmergencyEquityStop = <K extends keyof EmergencyEquityStopConfig>(
+    key: K,
+    value: EmergencyEquityStopConfig[K]
+  ) => {
+    setEmergencyEquityStop((prev) => {
+      const next: EmergencyEquityStopConfig = { ...prev, [key]: value };
+      emergencyEquityStopRef.current = next;
       return next;
     });
   };
@@ -1608,6 +1831,7 @@ export function App() {
   const currentSettingsPayload = useMemo<PersistedSettingsPayload>(
     () => ({
       unrestrictedMarketHoursMigrated: true,
+      mt5TerminalPath: mt5TerminalPath.trim(),
       settings,
       manualLots: Number(manualLots.toFixed(2)),
       selectedSymbol,
@@ -1617,9 +1841,11 @@ export function App() {
       pivotEngulfing,
       trendPullback,
       equityKillSwitch,
+      emergencyEquityStop,
       fastProfitProtection,
     }),
     [
+      mt5TerminalPath,
       settings,
       manualLots,
       selectedSymbol,
@@ -1629,6 +1855,7 @@ export function App() {
       pivotEngulfing,
       trendPullback,
       equityKillSwitch,
+      emergencyEquityStop,
       fastProfitProtection,
     ]
   );
@@ -1667,7 +1894,21 @@ export function App() {
         if (!killCheck.valid) {
           const firstErr =
             Object.values(killCheck.errors)[0] ||
-            'Fix invalid Equity Kill-Switch target before saving';
+            'Fix invalid Equity Goal target before saving';
+          setSaveSettingsError(firstErr);
+          if (source === 'manual') {
+            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
+          }
+          return;
+        }
+      }
+
+      if (payload.emergencyEquityStop) {
+        const stopCheck = validateEmergencyEquityStopConfig(payload.emergencyEquityStop);
+        if (!stopCheck.valid) {
+          const firstErr =
+            Object.values(stopCheck.errors)[0] ||
+            'Fix invalid Emergency Equity Floor before saving';
           setSaveSettingsError(firstErr);
           if (source === 'manual') {
             appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
@@ -1759,7 +2000,7 @@ export function App() {
     setAutoTrade(false);
     setShowKillSwitchResetModal(false);
     appendLog(
-      'Equity Kill-Switch manually reset by user (Auto-Trade remains OFF; existing positions preserved)',
+      'Equity Goal target reset & baseline updated (you can edit target or enable Auto Trade anytime)',
       'info',
       'check'
     );
@@ -1770,9 +2011,188 @@ export function App() {
     void performSaveSettings(nextPayload, 'auto');
   }, [monitoredEquity, currentSettingsPayload, performSaveSettings, appendLog]);
 
-  // Monitor actual account equity, capture missing activation baseline, & disarm Auto-Trade on target hit
+  const handleUpdateKillSwitchAndRearm = useCallback(
+    (
+      patch: Partial<Pick<EquityKillSwitchConfig, 'enabled' | 'targetType' | 'targetAmount' | 'targetAction'>> & {
+        rearm?: boolean;
+        resetBaseline?: boolean;
+      },
+      resumeAutoTrade = false
+    ) => {
+      const nextKill = updateEquityGoalAndRearm(
+        equityKillSwitchRef.current,
+        patch,
+        monitoredEquity
+      );
+      equityKillSwitchRef.current = nextKill;
+      setEquityKillSwitch(nextKill);
+      setInlineNextTarget(String(nextKill.targetAmount));
+
+      const nextPayload: PersistedSettingsPayload = {
+        ...currentSettingsPayload,
+        equityKillSwitch: nextKill,
+      };
+      void performSaveSettings(nextPayload, 'auto');
+
+      if (resumeAutoTrade) {
+        if (emergencyEquityStopRef.current.triggered || emergencyEquityStopEvaluation.reachedNow) {
+          appendLog(
+            'Equity Goal updated, but Emergency Equity Floor stop is active — reset floor stop before resuming Auto Trade',
+            'warning',
+            'stop'
+          );
+          return;
+        }
+        const recheck = evaluateEquityKillSwitch(nextKill, {
+          dataSourceMode: dataSourceModeRef.current,
+          mt5Connected: bridgeConnectedRef.current,
+          equity: monitoredEquity,
+        });
+        if (!recheck.canExecuteAutoTrade) {
+          appendLog(
+            `Equity Goal updated, but Auto Trade stays paused: ${recheck.statusMessage || 'Current equity already meets this target'}`,
+            'warning',
+            'stop'
+          );
+          return;
+        }
+        if (dataSourceModeRef.current === 'LIVE_MT5' && !bridgeConnectedRef.current) {
+          appendLog('Equity Goal updated; connect MT5 terminal before resuming Auto Trade', 'warning', 'info');
+          return;
+        }
+        if (accountModeRef.current === 'REAL' && !realConfirmedRef.current) {
+          setShowRealConfirmModal(true);
+          return;
+        }
+        emergencyStoppedRef.current = false;
+        setEmergencyStopped(false);
+        setAutoTrade(true);
+        appendLog(
+          `Equity Goal updated (${nextKill.enabled ? `${nextKill.targetType === 'PROFIT_TARGET' ? '+' : ''}${nextKill.targetAmount}` : 'Disabled'}) — Auto Trade resumed`,
+          'success',
+          'rocket'
+        );
+      } else {
+        appendLog(
+          `Equity Goal updated (${nextKill.enabled ? `${nextKill.targetType === 'PROFIT_TARGET' ? '+' : ''}${nextKill.targetAmount}` : 'Disabled'})`,
+          'info',
+          'check'
+        );
+      }
+    },
+    [
+      monitoredEquity,
+      currentSettingsPayload,
+      performSaveSettings,
+      appendLog,
+      emergencyEquityStopEvaluation.reachedNow,
+    ]
+  );
+
+  const handleResetEmergencyEquityStop = useCallback(() => {
+    const nextStop = resetEmergencyEquityStopState(emergencyEquityStopRef.current);
+    emergencyEquityStopRef.current = nextStop;
+    setEmergencyEquityStop(nextStop);
+    setAutoTrade(false);
+    appendLog(
+      'Emergency Equity Floor Stop reset (Auto Trade stays OFF until you turn it ON)',
+      'info',
+      'check'
+    );
+    void performSaveSettings(
+      {
+        ...currentSettingsPayload,
+        emergencyEquityStop: nextStop,
+      },
+      'auto'
+    );
+  }, [currentSettingsPayload, performSaveSettings, appendLog]);
+
+  const executeEquityGoalTargetAction = useCallback(
+    async (killCfg: EquityKillSwitchConfig, equityAtTrigger: number) => {
+      const nextKill = triggerEquityKillSwitchState(killCfg, equityAtTrigger);
+      equityKillSwitchRef.current = nextKill;
+      setEquityKillSwitch(nextKill);
+      setAutoTrade(false);
+      appendLog(nextKill.triggeredReason || PROFIT_TARGET_BANNER_TEXT, 'success', 'check');
+
+      const actionMode = killCfg.targetAction ?? 'PAUSE_NEW_ENTRIES';
+      if (actionMode === 'CLOSE_BOT_POSITIONS') {
+        const botPositions = openTradesRef.current.filter((t) => isBotManagedTrade(t));
+        if (botPositions.length > 0) {
+          if (dataSourceModeRef.current === 'LIVE_MT5' && bridgeConnectedRef.current) {
+            let closedCount = 0;
+            for (const pos of botPositions) {
+              try {
+                await bridgeClientRef.current.closePosition(pos.id, {
+                  expectedMode: accountModeRef.current,
+                  confirmReal: realConfirmedRef.current,
+                  comment: 'EquityGoalTarget',
+                });
+                closedCount += 1;
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : 'Close failed';
+                appendLog(
+                  `Equity Goal: Failed closing bot position #${pos.id} (${pos.symbol}): ${msg}`,
+                  'warning',
+                  'stop'
+                );
+              }
+            }
+            appendLog(
+              `Equity Goal Action: Closed ${closedCount}/${botPositions.length} bot-managed MT5 position(s)`,
+              'success',
+              'order'
+            );
+            await syncFromLiveBridge();
+          } else {
+            for (const pos of botPositions) {
+              await handleCloseTrade(pos.id, 'Equity Goal Target');
+            }
+          }
+        }
+      }
+
+      void performSaveSettings(
+        {
+          ...currentSettingsPayload,
+          equityKillSwitch: nextKill,
+        },
+        'auto'
+      );
+    },
+    [appendLog, currentSettingsPayload, handleCloseTrade, performSaveSettings, syncFromLiveBridge]
+  );
+
+  executeEquityGoalTargetActionRef.current = executeEquityGoalTargetAction;
+
+  useEffect(() => {
+    setInlineNextTarget(String(equityKillSwitch.targetAmount));
+  }, [equityKillSwitch.targetAmount, equityKillSwitch.triggered]);
+
+  // Monitor actual account equity, capture missing activation baseline, & disarm Auto-Trade on target or emergency floor hit
   useEffect(() => {
     if (!hasHydratedSettingsRef.current) return;
+
+    if (
+      emergencyEquityStopEvaluation.reachedNow &&
+      !emergencyEquityStop.triggered &&
+      monitoredEquity !== null
+    ) {
+      const nextStop = triggerEmergencyEquityStopState(emergencyEquityStop, monitoredEquity);
+      emergencyEquityStopRef.current = nextStop;
+      setEmergencyEquityStop(nextStop);
+      setAutoTrade(false);
+      appendLog(nextStop.triggeredReason || EMERGENCY_EQUITY_STOP_BANNER_TEXT, 'error', 'stop');
+      void performSaveSettings(
+        {
+          ...currentSettingsPayload,
+          emergencyEquityStop: nextStop,
+        },
+        'auto'
+      );
+      return;
+    }
 
     if (
       equityKillSwitch.enabled &&
@@ -1786,7 +2206,7 @@ export function App() {
         equityKillSwitchRef.current = nextWithBaseline;
         setEquityKillSwitch(nextWithBaseline);
         appendLog(
-          `Kill-Switch activation baseline recorded (${nextWithBaseline.baselineEquity.toFixed(2)})`,
+          `Equity Goal activation baseline recorded (${nextWithBaseline.baselineEquity.toFixed(2)})`,
           'info',
           'check'
         );
@@ -1805,27 +2225,18 @@ export function App() {
       setAutoTrade(false);
       appendLog(
         killSwitchEvaluation.statusMessage ||
-          'Auto-Trade paused: MT5 account equity unavailable for Kill-Switch protection',
+          'Auto-Trade paused: MT5 account equity unavailable for Equity Goal protection',
         'warning',
         'stop'
       );
       return;
     }
     if (killSwitchEvaluation.reachedNow && !equityKillSwitch.triggered && monitoredEquity !== null) {
-      const nextKill = triggerEquityKillSwitchState(equityKillSwitch, monitoredEquity);
-      equityKillSwitchRef.current = nextKill;
-      setEquityKillSwitch(nextKill);
-      setAutoTrade(false);
-      appendLog(nextKill.triggeredReason || PROFIT_TARGET_BANNER_TEXT, 'error', 'stop');
-      void performSaveSettings(
-        {
-          ...currentSettingsPayload,
-          equityKillSwitch: nextKill,
-        },
-        'auto'
-      );
+      void executeEquityGoalTargetAction(equityKillSwitch, monitoredEquity);
     }
   }, [
+    emergencyEquityStopEvaluation.reachedNow,
+    emergencyEquityStop,
     killSwitchEvaluation.reachedNow,
     killSwitchEvaluation.failSafeBlocked,
     killSwitchEvaluation.statusMessage,
@@ -1834,6 +2245,7 @@ export function App() {
     autoTrade,
     currentSettingsPayload,
     performSaveSettings,
+    executeEquityGoalTargetAction,
     appendLog,
   ]);
 
@@ -1861,6 +2273,7 @@ export function App() {
       !trendPullbackValidation.valid ||
       !slTpValidation.valid ||
       !killSwitchValidation.valid ||
+      !emergencyEquityStopValidation.valid ||
       !fastProfitValidation.valid
     ) {
       if (autoSaveTimerRef.current) {
@@ -1891,6 +2304,7 @@ export function App() {
     trendPullbackValidation.valid,
     slTpValidation.valid,
     killSwitchValidation.valid,
+    emergencyEquityStopValidation.valid,
     fastProfitValidation.valid,
     performSaveSettings,
   ]);
@@ -1929,6 +2343,9 @@ export function App() {
         ).valid &&
         validateEquityKillSwitchConfig(
           latestPayloadRef.current.equityKillSwitch ?? DEFAULT_EQUITY_KILL_SWITCH
+        ).valid &&
+        validateEmergencyEquityStopConfig(
+          latestPayloadRef.current.emergencyEquityStop ?? DEFAULT_EMERGENCY_EQUITY_STOP
         ).valid &&
         validateFastProfitProtectionConfig(
           latestPayloadRef.current.fastProfitProtection ?? DEFAULT_FAST_PROFIT_PROTECTION
@@ -2393,20 +2810,26 @@ export function App() {
         leverage: `1:${liveAccount.leverage}`,
         currency: liveAccount.currency,
         tradeMode: liveAccount.tradeMode,
+        company: liveAccount.company || bridgeStatus?.company || 'MT5 Broker',
+        server: liveAccount.server || bridgeStatus?.server || 'Live',
+        marginMode: liveAccount.marginMode || bridgeStatus?.marginMode || 'UNKNOWN',
       };
     }
     const eq = Number((simBalance + totalFloatingPnL).toFixed(2));
     const used = Number(openTrades.reduce((s, t) => s + t.lots * 37.6, 0).toFixed(2));
     return {
-      login: '477760915',
+      login: 'SIM-DEMO',
       balance: simBalance,
       equity: eq,
       freeMargin: Number(Math.max(0, eq - used).toFixed(2)),
       leverage: '1:200',
       currency: 'USD',
       tradeMode: accountMode,
+      company: 'Preview Simulation',
+      server: 'Local Simulator',
+      marginMode: 'HEDGING' as const,
     };
-  }, [dataSourceMode, liveAccount, simBalance, totalFloatingPnL, openTrades, accountMode]);
+  }, [dataSourceMode, liveAccount, bridgeStatus?.company, bridgeStatus?.server, bridgeStatus?.marginMode, simBalance, totalFloatingPnL, openTrades, accountMode]);
 
   const formatSymbolPrice = (sym: string, val: number) => {
     const m =
@@ -2480,11 +2903,11 @@ export function App() {
         {/* Top Window Title Bar */}
         <header className="h-[58px] px-4 bg-gradient-to-b from-[#1a2230] to-[#111824] border-b border-[#28354a] flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <ExnessMark className="w-10 h-7 shrink-0" />
+            <PlatformMark className="w-10 h-7 shrink-0" />
             <div className="leading-tight">
               <div className="flex items-center gap-2.5">
                 <h1 className="text-[20px] font-bold italic tracking-tight text-white whitespace-nowrap">
-                  Exness MT5 Trader
+                  MT5 Multi-Broker Trader
                 </h1>
                 <span
                   className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${
@@ -2493,11 +2916,13 @@ export function App() {
                       : 'bg-amber-500/15 border-amber-400/50 text-amber-300'
                   }`}
                 >
-                  {isLiveConnected ? 'LIVE MT5 DATA' : 'SIMULATED PREVIEW'}
+                  {isLiveConnected
+                    ? `${displayedAccount.company} · ${displayedAccount.server}`
+                    : 'SIMULATED PREVIEW'}
                 </span>
               </div>
               <p className="text-[11px] italic text-slate-300 tracking-wide whitespace-nowrap">
-                Smart • Automatic • Profitable
+                Universal MetaTrader 5 Platform • Smart • Automatic
               </p>
             </div>
           </div>
@@ -2505,7 +2930,10 @@ export function App() {
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
-              onClick={() => setBridgeModalOpen(true)}
+              onClick={() => {
+                setBridgeModalOpen(true);
+                void refreshDetectedTerminals();
+              }}
               className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md border text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                 isLiveConnected
                   ? 'bg-gradient-to-b from-[#175031] to-[#0f3822] border-emerald-500/60 text-emerald-100 hover:brightness-110 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
@@ -2520,7 +2948,7 @@ export function App() {
                 }`}
               />
               <span>
-                {isLiveConnected ? 'Connected to MT5' : 'Connect MT5 Bridge'}
+                {isLiveConnected ? `Connected: ${displayedAccount.company}` : 'Connect MT5 Broker'}
               </span>
             </button>
 
@@ -2570,18 +2998,18 @@ export function App() {
           </div>
         )}
 
-        {/* Prominent Equity Kill-Switch Stop Banner */}
+        {/* Equity Goal Target Reached Notification Banner (non-locking: edit/raise/lower/resume anytime) */}
         {equityKillSwitch.triggered && (
           <div
             role="alert"
-            className="px-4 py-2 bg-rose-950/95 border-b border-rose-500/70 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-100"
+            className="px-4 py-2 bg-amber-950/90 border-b border-amber-500/70 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100"
           >
             <div className="flex items-center gap-2.5 font-semibold">
-              <OctagonAlert className="w-4 h-4 text-rose-400 shrink-0" />
-              <span className="text-rose-200 font-bold tracking-wide">
+              <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="text-amber-200 font-bold tracking-wide">
                 {PROFIT_TARGET_BANNER_TEXT}
               </span>
-              <span className="text-rose-200/90 font-mono-num text-[11px]">
+              <span className="text-amber-100/90 font-mono-num text-[11px]">
                 (Equity:{' '}
                 {equityKillSwitch.triggeredEquity !== null
                   ? `${equityKillSwitch.triggeredEquity.toFixed(2)} ${displayedAccount.currency}`
@@ -2592,12 +3020,81 @@ export function App() {
                 )
               </span>
             </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5 bg-[#0e141e] border border-amber-500/40 rounded px-2 py-0.5">
+                <span className="text-[11px] text-amber-200">Next Target ({displayedAccount.currency}):</span>
+                <input
+                  type="number"
+                  aria-label="Next Equity Goal Target Amount"
+                  min={0.01}
+                  step="any"
+                  value={inlineNextTarget}
+                  onChange={(e) => setInlineNextTarget(e.target.value)}
+                  className="w-24 bg-transparent text-xs font-mono-num text-white focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const parsed = Number(inlineNextTarget);
+                  const nextAmt =
+                    Number.isFinite(parsed) && parsed > 0
+                      ? parsed
+                      : Number((equityKillSwitch.targetAmount + 100).toFixed(2));
+                  handleUpdateKillSwitchAndRearm(
+                    {
+                      enabled: true,
+                      targetAmount: nextAmt,
+                      rearm: true,
+                      resetBaseline: equityKillSwitch.targetType === 'PROFIT_TARGET',
+                    },
+                    true
+                  );
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+              >
+                <Play className="w-3 h-3" />
+                <span>Set New Target &amp; Resume Auto Trade</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowKillSwitchResetModal(true)}
+                className="px-2.5 py-1 rounded bg-[#232e42] hover:bg-[#2d3b54] border border-[#3a4a66] text-slate-200 font-medium cursor-pointer"
+              >
+                Reset Target
+              </button>
+              <button
+                type="button"
+                onClick={() => handleUpdateKillSwitchAndRearm({ enabled: false }, false)}
+                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-medium cursor-pointer"
+              >
+                Turn Off Goal
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Separate Emergency Equity Stop Floor Banner */}
+        {emergencyEquityStop.triggered && (
+          <div
+            role="alert"
+            className="px-4 py-2 bg-rose-950/95 border-b border-rose-500/70 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-100"
+          >
+            <div className="flex items-center gap-2.5 font-semibold">
+              <OctagonAlert className="w-4 h-4 text-rose-400 shrink-0" />
+              <span className="text-rose-200 font-bold tracking-wide">
+                {EMERGENCY_EQUITY_STOP_BANNER_TEXT}
+              </span>
+              <span className="text-rose-200/90 font-mono-num text-[11px]">
+                (Floor {emergencyEquityStop.stopBelowEquity.toFixed(2)} {displayedAccount.currency})
+              </span>
+            </div>
             <button
               type="button"
-              onClick={() => setShowKillSwitchResetModal(true)}
+              onClick={handleResetEmergencyEquityStop}
               className="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer"
             >
-              Reset Kill-Switch...
+              Reset Emergency Floor
             </button>
           </div>
         )}
@@ -2628,6 +3125,13 @@ export function App() {
                     </div>
 
                     <div className="flex flex-col gap-1.5 text-[12px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Broker:</span>
+                        <span className="font-semibold text-amber-300 truncate max-w-[175px]" title={`${displayedAccount.company} (${displayedAccount.server})`}>
+                          {displayedAccount.company}
+                        </span>
+                      </div>
+
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-slate-300">Account #:</span>
                         <div className="flex items-center gap-1.5">
@@ -2679,9 +3183,12 @@ export function App() {
                       </div>
 
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Leverage:</span>
+                        <span className="text-slate-300">Leverage / Mode:</span>
                         <span className="font-mono-num font-bold text-white">
                           {displayedAccount.leverage}
+                          {displayedAccount.marginMode && displayedAccount.marginMode !== 'UNKNOWN'
+                            ? ` · ${displayedAccount.marginMode}`
+                            : ''}
                         </span>
                       </div>
                     </div>
@@ -3366,6 +3873,8 @@ export function App() {
                 closedTrades={closedTrades}
                 markets={markets}
                 selectedSymbol={activeMarket.symbol}
+                accountCurrency={displayedAccount.currency}
+                marginMode={displayedAccount.marginMode}
                 onSelectSymbol={setSelectedSymbol}
                 manualLots={manualLots}
                 onChangeLots={setManualLots}
@@ -3386,8 +3895,16 @@ export function App() {
                 equityKillSwitch={equityKillSwitch}
                 killSwitchEvaluation={killSwitchEvaluation}
                 killSwitchValidationErrors={killSwitchValidation.errors}
+                emergencyEquityStop={emergencyEquityStop}
+                emergencyEquityStopEvaluation={emergencyEquityStopEvaluation}
+                emergencyEquityStopValidationErrors={emergencyEquityStopValidation.errors}
                 fastProfitProtection={fastProfitProtection}
                 fastProfitValidationErrors={fastProfitValidation.errors}
+                mt5TerminalPath={mt5TerminalPath}
+                bridgeConnected={isLiveConnected}
+                connectedBrokerCompany={displayedAccount.company}
+                connectedBrokerServer={displayedAccount.server}
+                marginMode={displayedAccount.marginMode}
                 accountCurrency={displayedAccount.currency}
                 manualLots={manualLots}
                 selectedSymbol={selectedSymbol}
@@ -3402,8 +3919,17 @@ export function App() {
                 onUpdatePivotEngulfing={updatePivotSetting}
                 onUpdateTrendPullback={updateTrendPullbackSetting}
                 onUpdateKillSwitch={updateKillSwitchSetting}
+                onUpdateKillSwitchAndRearm={handleUpdateKillSwitchAndRearm}
+                onUpdateEmergencyEquityStop={handleUpdateEmergencyEquityStop}
+                onResetEmergencyEquityStop={handleResetEmergencyEquityStop}
                 onUpdateFastProfitProtection={updateFastProfitSetting}
                 onConfirmResetKillSwitch={handleConfirmResetKillSwitch}
+                onUpdateMt5TerminalPath={setMt5TerminalPath}
+                onBrowseTerminalPath={() => void handleBrowseTerminalPath()}
+                onOpenBrokerWizard={() => {
+                  setBridgeModalOpen(true);
+                  void refreshDetectedTerminals();
+                }}
                 onResetPivotDefaults={() => {
                   setPivotEngulfing({
                     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
@@ -3445,6 +3971,7 @@ export function App() {
                 onRequestAccountMode={requestSwitchAccountMode}
                 onSaveSettings={handleSaveSettings}
                 onResetDefaults={() => {
+                  setMt5TerminalPath('');
                   setSettings(INITIAL_SETTINGS);
                   setPivotEngulfing({
                     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
@@ -3454,8 +3981,9 @@ export function App() {
                     ...DEFAULT_TREND_PULLBACK_CONFIG,
                     tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
                   });
-                  setEquityKillSwitch((prev) =>
-                    prev.triggered ? prev : { ...DEFAULT_EQUITY_KILL_SWITCH }
+                  setEquityKillSwitch({ ...DEFAULT_EQUITY_KILL_SWITCH });
+                  setEmergencyEquityStop((prev) =>
+                    prev.triggered ? prev : { ...DEFAULT_EMERGENCY_EQUITY_STOP }
                   );
                   setFastProfitProtection({ ...DEFAULT_FAST_PROFIT_PROTECTION });
                   setManualLots(0.1);
@@ -3465,8 +3993,8 @@ export function App() {
                   setRealConfirmed(false);
                   setMarkets((prev) => prev.map((m) => ({ ...m, enabled: true })));
                   appendLog(
-                    equityKillSwitchRef.current.triggered
-                      ? 'Settings reset to defaults (triggered Kill-Switch latch preserved until explicit manual reset)'
+                    emergencyEquityStopRef.current.triggered
+                      ? 'Settings reset to defaults (active Emergency Equity Floor stop preserved until reset)'
                       : 'Settings reset to defaults',
                     'info',
                     'info'
@@ -3532,73 +4060,33 @@ export function App() {
               <span>{clockText}</span>
             </div>
             <div className="flex items-center gap-1.5 pl-2 border-l border-[#2a364b]">
-              <ExnessMark className="w-6 h-4" />
-              <span className="font-bold text-yellow-400 tracking-tight text-sm">exness</span>
+              <PlatformMark className="w-6 h-4" />
+              <span className="font-bold text-amber-400 tracking-tight text-sm">
+                {isLiveConnected && displayedAccount.company ? displayedAccount.company : 'Universal MT5'}
+              </span>
             </div>
           </div>
         </footer>
       </div>
 
-      {/* Bridge Connection Modal */}
-      {bridgeModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-[#161e2b] border border-[#30405a] rounded-lg shadow-2xl p-5 flex flex-col gap-4">
-            <div className="flex items-center justify-between border-b border-[#253145] pb-2.5">
-              <div className="flex items-center gap-2">
-                <Link2 className="w-4 h-4 text-emerald-400" />
-                <h3 className="text-sm font-bold text-white">Local Windows MT5 Bridge Connection</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBridgeModalOpen(false)}
-                className="text-slate-400 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <p className="text-xs text-slate-300 leading-relaxed">
-              This dashboard connects through the local desktop proxy (<code className="text-slate-200">/api/bridge</code>) to{' '}
-              <code className="text-amber-300">ExnessMT5Bridge.exe</code> on{' '}
-              <code className="text-emerald-300">127.0.0.1:18765</code>. Bridge authentication is
-              handled server-side via your protected local token file—no tokens are exposed in the browser.
-            </p>
-
-            <form onSubmit={(e) => void handleConnectBridge(e)} className="flex flex-col gap-3 text-xs">
-              <div className="p-2.5 rounded bg-[#0d131d] border border-[#253145] text-[11px] text-slate-300 flex flex-col gap-1 font-mono-num">
-                <div>Proxy Route: <span className="text-slate-100">/api/bridge</span></div>
-                <div>Local Bridge: <span className="text-emerald-300">127.0.0.1:18765</span></div>
-              </div>
-
-              {bridgeError && (
-                <div className="p-2.5 rounded bg-rose-950/70 border border-rose-500/40 text-rose-200 text-[11px]">
-                  {bridgeError}
-                </div>
-              )}
-
-              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#253145]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleSwitchToSimulation();
-                    setBridgeModalOpen(false);
-                  }}
-                  className="px-3 py-1.5 rounded bg-[#222d3f] hover:bg-[#2d3b52] text-slate-200 font-medium cursor-pointer"
-                >
-                  Use Preview Simulation
-                </button>
-                <button
-                  type="submit"
-                  disabled={bridgeConnecting}
-                  className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer disabled:opacity-60"
-                >
-                  {bridgeConnecting ? 'Connecting...' : 'Connect to MT5 Bridge'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Universal MT5 Broker & Terminal Connection Modal */}
+      <BrokerConnectionModal
+        open={bridgeModalOpen}
+        onClose={() => setBridgeModalOpen(false)}
+        isLiveConnected={isLiveConnected}
+        bridgeStatus={bridgeStatus}
+        liveAccount={liveAccount}
+        bridgeConnecting={bridgeConnecting}
+        bridgeError={bridgeError}
+        configuredTerminalPath={mt5TerminalPath}
+        terminals={detectedTerminals}
+        loadingTerminals={loadingTerminals}
+        onRefreshTerminals={refreshDetectedTerminals}
+        onSelectTerminal={handleSelectTerminalPath}
+        onBrowseTerminal={handleBrowseTerminalPath}
+        onConnectBridge={() => handleConnectBridge()}
+        onUseSimulation={handleSwitchToSimulation}
+      />
 
       {/* Explicit REAL Account Confirmation Modal (§5 Safety) */}
       {showRealConfirmModal && (
@@ -3611,7 +4099,7 @@ export function App() {
             <p className="text-xs text-slate-300 leading-relaxed">
               DEMO is the default safe operating mode. Enabling <strong>REAL</strong> mode authorizes
               manual and automated orders on live funds when your MT5 terminal is logged into a REAL
-              Exness account. Verify your risk settings ({settings.riskPerTrade}, SL{' '}
+              MT5 broker account. Verify your risk settings ({settings.riskPerTrade}, SL{' '}
               {settings.stopLossPips} pips,{' '}
               {settings.enableTakeProfit ? `TP ${settings.takeProfitPips} pips` : 'TP Disabled (No TP)'})
               before continuing.
@@ -3645,23 +4133,23 @@ export function App() {
         </div>
       )}
 
-      {/* Explicit Manual Confirmation Modal for Equity Kill-Switch Reset */}
+      {/* Explicit Manual Confirmation Modal for Equity Goal Reset */}
       {showKillSwitchResetModal && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-[#161e2b] border border-rose-500/60 rounded-lg shadow-2xl p-5 flex flex-col gap-4">
-            <div className="flex items-center gap-2 text-rose-400 border-b border-[#253145] pb-2.5">
+          <div className="w-full max-w-md bg-[#161e2b] border border-amber-500/60 rounded-lg shadow-2xl p-5 flex flex-col gap-4">
+            <div className="flex items-center gap-2 text-amber-400 border-b border-[#253145] pb-2.5">
               <OctagonAlert className="w-5 h-5" />
-              <h3 className="text-sm font-bold text-white">Confirm Kill-Switch Manual Reset</h3>
+              <h3 className="text-sm font-bold text-white">Reset Equity Goal Target</h3>
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              <strong>{PROFIT_TARGET_BANNER_TEXT}</strong>. Confirming this manual reset will clear
-              the stop latch and set your profit baseline to the current equity (
+              <strong>{PROFIT_TARGET_BANNER_TEXT}</strong>. Confirming this reset clears the
+              previous target notification and sets your profit baseline to the current equity (
               <span className="font-mono-num text-white">
                 {monitoredEquity !== null
                   ? `${monitoredEquity.toFixed(2)} ${displayedAccount.currency}`
                   : 'current equity'}
               </span>
-              ). Auto-Trade will remain <strong>OFF</strong> and no orders will be placed automatically.
+              ). You can edit, raise, lower, or disable your Equity Goal and resume Auto Trade at any time.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#253145] text-xs">
               <button
@@ -3669,14 +4157,14 @@ export function App() {
                 onClick={() => setShowKillSwitchResetModal(false)}
                 className="px-3.5 py-1.5 rounded bg-[#222d3f] hover:bg-[#2d3b52] text-slate-200 font-medium cursor-pointer"
               >
-                Keep Trading Stopped
+                Cancel
               </button>
               <button
                 type="button"
                 onClick={handleConfirmResetKillSwitch}
                 className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
               >
-                I Confirm — Reset Kill-Switch
+                Reset Equity Goal
               </button>
             </div>
           </div>

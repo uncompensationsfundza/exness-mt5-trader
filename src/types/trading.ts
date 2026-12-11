@@ -28,6 +28,10 @@ export type DataSourceMode = 'LIVE_MT5' | 'SIMULATION';
 
 export type AccountTradeMode = 'DEMO' | 'REAL' | 'CONTEST' | 'UNKNOWN';
 
+export type AccountMarginMode = 'HEDGING' | 'NETTING' | 'EXCHANGE' | 'UNKNOWN';
+
+export type EquityGoalTargetAction = 'PAUSE_NEW_ENTRIES' | 'CLOSE_BOT_POSITIONS';
+
 export interface Candle {
   time?: number;
   timeLabel: string;
@@ -67,6 +71,8 @@ export interface MarketSymbol {
   volumeMin?: number;
   volumeMax?: number;
   volumeStep?: number;
+  fillingModes?: string[];
+  tradeModeLabel?: string;
   enabled?: boolean;
 }
 
@@ -81,6 +87,8 @@ export interface AccountInfo {
   server: string;
   company: string;
   tradeMode: AccountTradeMode;
+  marginMode?: AccountMarginMode;
+  terminalPath?: string;
   tradeAllowed: boolean;
 }
 
@@ -109,6 +117,7 @@ export interface ClosedTrade extends OpenTrade {
     | 'Take Profit'
     | 'Stop Loss'
     | 'Quick Take Profit'
+    | 'Equity Goal Target'
     | 'Emergency Stop'
     | 'MT5 History';
 }
@@ -129,7 +138,17 @@ export interface EquityKillSwitchConfig {
   enabled: boolean;
   targetType: EquityKillSwitchTargetType;
   targetAmount: number;
+  targetAction?: EquityGoalTargetAction;
   baselineEquity: number | null;
+  triggered: boolean;
+  triggeredAt: string | null;
+  triggeredEquity: number | null;
+  triggeredReason: string | null;
+}
+
+export interface EmergencyEquityStopConfig {
+  enabled: boolean;
+  stopBelowEquity: number;
   triggered: boolean;
   triggeredAt: string | null;
   triggeredEquity: number | null;
@@ -168,12 +187,27 @@ export interface BridgeStatus {
   mt5Connected: boolean;
   tradeAllowed: boolean;
   accountMode: AccountTradeMode;
+  marginMode?: AccountMarginMode;
   server: string;
   company: string;
+  terminalPath?: string;
   reconnectAttempts: number;
   lastError: string | null;
   serverTime?: number;
   serverUtcOffsetSec?: number;
+}
+
+export interface MT5TerminalInfo {
+  path: string;
+  name: string;
+  source: string;
+}
+
+export interface MT5TerminalsResponse {
+  detected: MT5TerminalInfo[];
+  selectedPath: string;
+  activePath: string;
+  mt5Installed: boolean;
 }
 
 export interface PivotEngulfingConfig {

@@ -147,6 +147,7 @@ export function evaluateMarketStrategy(
 
 /**
  * Calculates a broker-compliant lot size from risk percentage, balance, and SL pips.
+ * Uses MT5 tickValueProfit/tickValue when available so non-USD account currencies size accurately.
  */
 export function calculateCompliantLotSize(
   balance: number,
@@ -157,7 +158,26 @@ export function calculateCompliantLotSize(
 ): number {
   const pct = parseFloat(riskPctStr.replace('%', '')) || 1;
   const riskAmount = Math.max(0.5, (balance * pct) / 100);
-  const pipValuePerLot = market.category === 'Forex' ? 10 : market.category === 'Metals' ? 10 : 1;
+  const tickVal =
+    market.tickValueProfit && market.tickValueProfit > 0
+      ? market.tickValueProfit
+      : market.tickValue && market.tickValue > 0
+      ? market.tickValue
+      : 0;
+  const tickSize =
+    market.tickSize && market.tickSize > 0
+      ? market.tickSize
+      : market.point && market.point > 0
+      ? market.point
+      : market.pipSize / 10;
+  const pipValuePerLot =
+    tickVal > 0 && tickSize > 0
+      ? (market.pipSize / tickSize) * tickVal
+      : market.category === 'Forex'
+      ? 10
+      : market.category === 'Metals'
+      ? 10
+      : 1;
   const rawLots = riskAmount / Math.max(1, stopLossPips * pipValuePerLot);
 
   const minVol = market.volumeMin ?? 0.01;

@@ -13,17 +13,29 @@ import {
 import {
   calculateOrderStopsFromPips,
   captureKillSwitchBaselineIfMissing,
+  DEFAULT_EMERGENCY_EQUITY_STOP,
   DEFAULT_EQUITY_KILL_SWITCH,
+  evaluateEmergencyEquityStop,
   evaluateEquityKillSwitch,
+  isBotManagedTrade,
   PROFIT_TARGET_BANNER_TEXT,
+  resetEmergencyEquityStopState,
   resetEquityKillSwitchState,
+  triggerEmergencyEquityStopState,
   triggerEquityKillSwitchState,
+  updateEquityGoalAndRearm,
+  validateEmergencyEquityStopConfig,
   validateEquityKillSwitchConfig,
   validateSlTpSettings,
 } from '../src/services/riskProtection';
 import { evaluatePivotEngulfingStrategy, StrategyBar } from '../src/services/pivotEngulfingStrategy';
 import { evaluateMarketStrategy } from '../src/services/strategyEngine';
-import { EquityKillSwitchConfig, MarketSymbol, OpenTrade } from '../src/types/trading';
+import {
+  EmergencyEquityStopConfig,
+  EquityKillSwitchConfig,
+  MarketSymbol,
+  OpenTrade,
+} from '../src/types/trading';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -602,3 +614,141 @@ test('validation rejects invalid persisted settings cleanly without altering fil
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('Equity Goal never permanently locks trading: supports editing/raising/lowering after hit, choosing targetAction, and resuming Auto Trade', () => {
+  const initialGoal: EquityKillSwitchConfig = {
+    ...DEFAULT_EQUITY_KILL_SWITCH,
+    enabled: true,
+    targetType: 'ACCOUNT_EQUITY',
+    targetAmount: 1000,
+    targetAction: 'CLOSE_BOT_POSITIONS',
+    baselineEquity: 800,
+  };
+
+  // Large custom target (> $100k or arbitrary broker account currency) has no artificial ceiling
+  assert.equal(
+    validateEquityKillSwitchConfig({
+      enabled: true,
+      targetType: 'ACCOUNT_EQUITY',
+      targetAmount: 5000000,
+      targetAction: 'CLOSE_BOT_POSITIONS',
+    }).valid,
+    true
+  );
+
+  // Trigger target at 1050 equity
+  const hitState = triggerEquityKillSwitchState(initialGoal, 1050);
+  assert.equal(hitState.triggered, true);
+  assert.equal(
+    evaluateEquityKillSwitch(hitState, {
+      dataSourceMode: 'LIVE_MT5',
+      mt5Connected: true,
+      equity: 1050,
+    }).canExecuteAutoTrade,
+    false
+  );
+
+  // Close-only helper distinguishes AUTO bot trades from MANUAL user trades
+  assert.equal(isBotManagedTrade({ source: 'AUTO' }), true);
+  assert.equal(isBotManagedTrade({ source: 'MANUAL' }), false);
+
+  // User enters a new higher target (1250) -> clears trigger immediately and allows Auto Trade
+  const raised = updateEquityGoalAndRearm(hitState, { targetAmount: 1250, rearm: true }, 1050);
+  assert.equal(raised.triggered, false);
+  assert.equal(raised.targetAmount, 1250);
+  assert.equal(raised.targetAction, 'CLOSE_BOT_POSITIONS');
+  const postRaise = evaluateEquityKillSwitch(raised, {
+    dataSourceMode: 'LIVE_MT5',
+    mt5Connected: true,
+    equity: 1050,
+  });
+  assert.equal(postRaise.canExecuteAutoTrade, true);
+  assert.equal(postRaise.remainingAmount, 200);
+
+  // User switches to PROFIT_TARGET (+75) and lowers target -> re-baselines to current equity (1050)
+  const loweredProfit = updateEquityGoalAndRearm(
+    hitState,
+    {
+      targetType: 'PROFIT_TARGET',
+      targetAmount: 75,
+      targetAction: 'PAUSE_NEW_ENTRIES',
+      resetBaseline: true,
+    },
+    1050
+  );
+  assert.equal(loweredProfit.triggered, false);
+  assert.equal(loweredProfit.baselineEquity, 1050);
+  assert.equal(loweredProfit.targetAmount, 75);
+  assert.equal(loweredProfit.targetAction, 'PAUSE_NEW_ENTRIES');
+  assert.equal(
+    evaluateEquityKillSwitch(loweredProfit, {
+      dataSourceMode: 'LIVE_MT5',
+      mt5Connected: true,
+      equity: 1050,
+    }).canExecuteAutoTrade,
+    true
+  );
+
+  // Disabling Equity Goal immediately unlocks Auto Trade as well
+  const turnedOff = updateEquityGoalAndRearm(hitState, { enabled: false }, 1050);
+  assert.equal(turnedOff.enabled, false);
+  assert.equal(turnedOff.triggered, false);
+  assert.equal(
+    evaluateEquityKillSwitch(turnedOff, {
+      dataSourceMode: 'LIVE_MT5',
+      mt5Connected: true,
+      equity: 1050,
+    }).canExecuteAutoTrade,
+    true
+  );
+});
+
+test('Separate Emergency Equity Stop protects account floor independently of Equity Goal', () => {
+  assert.equal(validateEmergencyEquityStopConfig({ enabled: true, stopBelowEquity: -1 }).valid, false);
+  assert.equal(validateEmergencyEquityStopConfig({ enabled: true, stopBelowEquity: 250 }).valid, true);
+
+  const floorCfg: EmergencyEquityStopConfig = {
+    ...DEFAULT_EMERGENCY_EQUITY_STOP,
+    enabled: true,
+    stopBelowEquity: 300,
+  };
+
+  const safeEval = evaluateEmergencyEquityStop(floorCfg, {
+    dataSourceMode: 'LIVE_MT5',
+    mt5Connected: true,
+    equity: 420,
+  });
+  assert.equal(safeEval.reachedNow, false);
+  assert.equal(safeEval.canExecuteAutoTrade, true);
+
+  const breachEval = evaluateEmergencyEquityStop(floorCfg, {
+    dataSourceMode: 'LIVE_MT5',
+    mt5Connected: true,
+    equity: 298.5,
+  });
+  assert.equal(breachEval.reachedNow, true);
+  assert.equal(breachEval.canExecuteAutoTrade, false);
+
+  const latched = triggerEmergencyEquityStopState(floorCfg, 298.5);
+  assert.equal(latched.triggered, true);
+  assert.equal(
+    evaluateEmergencyEquityStop(latched, {
+      dataSourceMode: 'LIVE_MT5',
+      mt5Connected: true,
+      equity: 350,
+    }).canExecuteAutoTrade,
+    false
+  );
+
+  const reset = resetEmergencyEquityStopState(latched);
+  assert.equal(reset.triggered, false);
+  assert.equal(
+    evaluateEmergencyEquityStop(reset, {
+      dataSourceMode: 'LIVE_MT5',
+      mt5Connected: true,
+      equity: 350,
+    }).canExecuteAutoTrade,
+    true
+  );
+});
+

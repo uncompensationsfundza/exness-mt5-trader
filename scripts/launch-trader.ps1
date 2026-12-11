@@ -1,6 +1,6 @@
-# Exness MT5 Trader - Windows Startup Orchestrator
+# MT5 Multi-Broker Trader - Windows Startup Orchestrator
 # Handles:
-#   1. Common + custom Exness MT5 terminal64.exe detection & non-blocking launch
+#   1. Saved/custom + universal multi-broker MT5 terminal64.exe detection & non-blocking launch
 #   2. Single-instance bridge startup on 127.0.0.1:18765 + bounded authenticated check
 #   3. Single-instance bundled Node.js dashboard server on 127.0.0.1:3000 + health wait
 #   4. Opening http://127.0.0.1:3000 once in the default browser and logging diagnostics
@@ -17,6 +17,7 @@ $DashboardLog = Join-Path $LogDir "dashboard.log"
 $DashboardErrLog = Join-Path $LogDir "dashboard-stderr.log"
 $TokenFile = Join-Path $DataDir "bridge.token"
 $EnvFile = Join-Path $DataDir "bridge.env"
+$SettingsFile = Join-Path $DataDir "settings.json"
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -48,7 +49,7 @@ function Show-LogTail {
 }
 
 Write-StartupLog "INFO" "=========================================="
-Write-StartupLog "INFO" "Starting Exness MT5 Trader from $AppDir"
+Write-StartupLog "INFO" "Starting MT5 Multi-Broker Trader from $AppDir"
 
 # Load user overrides from %LOCALAPPDATA%\ExnessMT5Trader\bridge.env (excluding secrets)
 $envSettings = @{
@@ -89,6 +90,16 @@ $CustomMt5Path = $envSettings["MT5_TERMINAL_PATH"]
 if (-not $CustomMt5Path -and $env:MT5_TERMINAL_PATH) {
     $CustomMt5Path = $env:MT5_TERMINAL_PATH.Trim()
 }
+if (-not $CustomMt5Path -and (Test-Path $SettingsFile)) {
+    try {
+        $savedCfg = Get-Content -Raw $SettingsFile -Encoding UTF8 | ConvertFrom-Json
+        if ($savedCfg -and $savedCfg.mt5TerminalPath) {
+            $CustomMt5Path = [string]$savedCfg.mt5TerminalPath
+        }
+    } catch {
+        # Ignore malformed settings file during startup probe
+    }
+}
 
 # Export runtime environment variables for child processes
 $env:APP_DIR = $AppDir
@@ -116,6 +127,7 @@ function Find-MT5TerminalExe {
         }
     }
 
+    # Check common broker installation folders across any MT5 broker
     $roots = @(
         $env:ProgramFiles,
         ${env:ProgramFiles(x86)},
@@ -123,15 +135,54 @@ function Find-MT5TerminalExe {
     ) | Where-Object { $_ -and (Test-Path $_) }
 
     $subFolders = @(
+        "MetaTrader 5",
         "MetaTrader 5 EXNESS",
         "Exness\MetaTrader 5",
         "Exness MetaTrader 5",
-        "MetaTrader 5"
+        "MetaTrader 5 IC Markets",
+        "IC Markets\MetaTrader 5",
+        "Pepperstone MetaTrader 5",
+        "XM Global MT5",
+        "XM\MetaTrader 5",
+        "Tickmill MT5 Terminal",
+        "Tickmill\MetaTrader 5"
     )
 
     foreach ($root in $roots) {
         foreach ($sub in $subFolders) {
             $candidates.Add((Join-Path (Join-Path $root $sub) "terminal64.exe"))
+        }
+        # Scan 1st & 2nd level subdirectories under Program Files / LocalAppData\Programs
+        try {
+            Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidates.Add((Join-Path $_.FullName "terminal64.exe"))
+                Get-ChildItem -Path $_.FullName -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                    $candidates.Add((Join-Path $_.FullName "terminal64.exe"))
+                }
+            }
+        } catch {
+            # Ignore permission errors while enumerating root folders
+        }
+    }
+
+    # Check MetaQuotes Terminal origin.txt profiles in AppData\Roaming
+    $mqDataRoot = Join-Path $env:APPDATA "MetaQuotes\Terminal"
+    if (Test-Path $mqDataRoot) {
+        try {
+            Get-ChildItem -Path $mqDataRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $originFile = Join-Path $_.FullName "origin.txt"
+                if (Test-Path $originFile) {
+                    $originDir = (Get-Content -Raw $originFile -ErrorAction SilentlyContinue)
+                    if ($originDir) {
+                        $originTrim = $originDir.Trim().Trim('"')
+                        if ($originTrim) {
+                            $candidates.Add((Join-Path $originTrim "terminal64.exe"))
+                        }
+                    }
+                }
+            }
+        } catch {
+            # Ignore origin.txt read errors
         }
     }
 
@@ -157,7 +208,7 @@ function Find-MT5TerminalExe {
         }
     }
 
-    # Check Windows Uninstall registry keys for Exness / MetaTrader 5
+    # Check Windows Uninstall registry keys for any MetaTrader 5 broker terminal
     foreach ($regRoot in @(
         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
         "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
@@ -165,7 +216,7 @@ function Find-MT5TerminalExe {
     )) {
         try {
             Get-ItemProperty $regRoot -ErrorAction SilentlyContinue | Where-Object {
-                $_.DisplayName -match "Exness|MetaTrader 5"
+                $_.DisplayName -match "MetaTrader 5|MetaQuotes|Exness|IC Markets|Pepperstone|XM|Tickmill|FTMO"
             } | ForEach-Object {
                 if ($_.InstallLocation) {
                     $candidates.Add((Join-Path $_.InstallLocation.Trim().Trim('"') "terminal64.exe"))
@@ -190,14 +241,14 @@ function Find-MT5TerminalExe {
     return $null
 }
 
-# 1. Detect and launch/attach Exness MetaTrader 5 (non-blocking if absent)
+# 1. Detect and launch/attach MetaTrader 5 (non-blocking if absent)
 $runningMt5 = Get-Process -Name "terminal64" -ErrorAction SilentlyContinue
 if ($runningMt5) {
-    Write-StartupLog "INFO" "Detected running Exness MetaTrader 5 (terminal64.exe PID=$($runningMt5[0].Id))."
+    Write-StartupLog "INFO" "Detected running MetaTrader 5 (terminal64.exe PID=$($runningMt5[0].Id))."
 } else {
     $mt5Exe = Find-MT5TerminalExe -CustomPath $CustomMt5Path
     if ($mt5Exe) {
-        Write-StartupLog "INFO" "Detected Exness MetaTrader 5 at '$mt5Exe'. Launching terminal64.exe..."
+        Write-StartupLog "INFO" "Detected MetaTrader 5 at '$mt5Exe'. Launching terminal64.exe..."
         try {
             Start-Process -FilePath $mt5Exe -WorkingDirectory (Split-Path -Parent $mt5Exe) | Out-Null
             Start-Sleep -Seconds 2
@@ -205,8 +256,8 @@ if ($runningMt5) {
             Write-StartupLog "WARN" "Could not launch terminal64.exe automatically: $($_.Exception.Message)"
         }
     } else {
-        Write-StartupLog "WARN" "Exness MetaTrader 5 (terminal64.exe) was not detected in Program Files, AppData, or Registry."
-        Write-StartupLog "WARN" "Dashboard will still open in Simulated Preview. Install Exness MT5 or set MT5_TERMINAL_PATH in $EnvFile."
+        Write-StartupLog "WARN" "MetaTrader 5 (terminal64.exe) was not detected in Program Files, AppData, or Registry."
+        Write-StartupLog "WARN" "Dashboard will still open in Simulated Preview. Install MT5 from your broker or choose terminal64.exe in the Broker Connection Wizard."
     }
 }
 
@@ -239,14 +290,14 @@ function Test-BridgeAuthenticated {
     }
 }
 
-# 2. Start or reuse Exness MT5 Bridge on 127.0.0.1:$BridgePort
+# 2. Start or reuse local MT5 Bridge on 127.0.0.1:$BridgePort
 $BridgeExe = Join-Path (Join-Path $AppDir "bridge") "ExnessMT5Bridge.exe"
 if (Test-BridgeAuthenticated -Port $BridgePort -TokFile $TokenFile) {
-    Write-StartupLog "INFO" "Exness MT5 Bridge is already healthy on 127.0.0.1:$BridgePort (reusing existing instance)."
+    Write-StartupLog "INFO" "MT5 Bridge is already healthy on 127.0.0.1:$BridgePort (reusing existing instance)."
 } else {
     if (-not (Test-Path $BridgeExe)) {
         Write-StartupLog "ERROR" "ExnessMT5Bridge.exe was not found at '$BridgeExe'."
-        Write-StartupLog "ERROR" "Reinstall Exness MT5 Trader using ExnessTrader-Setup-1.0.0.exe."
+        Write-StartupLog "ERROR" "Reinstall MT5 Multi-Broker Trader using ExnessTrader-Setup-1.0.0.exe."
         exit 1
     }
 
@@ -258,7 +309,7 @@ if (Test-BridgeAuthenticated -Port $BridgePort -TokFile $TokenFile) {
         Start-Sleep -Milliseconds 500
     }
 
-    Write-StartupLog "INFO" "Starting Exness MT5 Bridge on 127.0.0.1:$BridgePort..."
+    Write-StartupLog "INFO" "Starting MT5 Bridge on 127.0.0.1:$BridgePort..."
     $bridgeProc = Start-Process `
         -FilePath $BridgeExe `
         -WorkingDirectory (Join-Path $AppDir "bridge") `
@@ -280,7 +331,7 @@ if (Test-BridgeAuthenticated -Port $BridgePort -TokFile $TokenFile) {
     }
 
     if (-not $bridgeReady) {
-        Write-StartupLog "ERROR" "Exness MT5 Bridge failed its authenticated health check on 127.0.0.1:$BridgePort within 15 seconds."
+        Write-StartupLog "ERROR" "MT5 Bridge failed its authenticated health check on 127.0.0.1:$BridgePort within 15 seconds."
         Show-LogTail -Path $BridgeLog -Label "MT5 Bridge Log"
         try {
             if (-not $bridgeProc.HasExited) { $bridgeProc | Stop-Process -Force -ErrorAction SilentlyContinue }

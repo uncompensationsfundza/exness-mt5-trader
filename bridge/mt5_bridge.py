@@ -1,9 +1,9 @@
 """
-Exness MT5 Trader - Local Windows Desktop Bridge
+MT5 Multi-Broker Trader - Local Windows Desktop Bridge
 
 Binds strictly to 127.0.0.1 (localhost) and bridges authenticated HTTP JSON requests
-to the locally running and already-authenticated Exness MetaTrader 5 terminal
-using the official MetaTrader5 Python package.
+to the locally running and authenticated MetaTrader 5 terminal (any compatible
+MT5 broker) using the official MetaTrader5 Python package.
 
 Security & Safety guarantees:
 - Binds only to 127.0.0.1 (never exposed publicly).
@@ -72,6 +72,10 @@ ACCOUNT_TRADE_MODE_DEMO = 0
 ACCOUNT_TRADE_MODE_CONTEST = 1
 ACCOUNT_TRADE_MODE_REAL = 2
 
+ACCOUNT_MARGIN_MODE_RETAIL_NETTING = 0
+ACCOUNT_MARGIN_MODE_EXCHANGE = 1
+ACCOUNT_MARGIN_MODE_RETAIL_HEDGING = 2
+
 SYMBOL_TRADE_MODE_DISABLED = 0
 SYMBOL_TRADE_MODE_LONGONLY = 1
 SYMBOL_TRADE_MODE_SHORTONLY = 2
@@ -86,14 +90,93 @@ def _default_data_dir() -> Path:
     return Path.home() / ".exness_mt5_trader"
 
 
-def _is_mt5_terminal_installed() -> bool:
-    custom_path = os.environ.get("MT5_TERMINAL_PATH", "").strip().strip('"')
-    if custom_path:
-        p = Path(custom_path)
-        if p.is_file() or (p.is_dir() and (p / "terminal64.exe").is_file()):
-            return True
+def _read_persisted_terminal_path() -> str:
+    override_dir = os.environ.get("EXNESS_DATA_DIR", "").strip()
+    data_dir = Path(override_dir) if override_dir else _default_data_dir()
+    settings_file = data_dir / "settings.json"
+    try:
+        if settings_file.is_file():
+            raw = json.loads(settings_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                val = raw.get("mt5TerminalPath")
+                if isinstance(val, str):
+                    return val.strip().strip('"')
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_terminal_exe(raw_path: str) -> Optional[Path]:
+    cleaned = str(raw_path or "").strip().strip('"')
+    if not cleaned:
+        return None
+    cand = Path(cleaned)
+    if cand.is_file():
+        return cand
+    if cand.is_dir():
+        for exe_name in ("terminal64.exe", "terminal.exe"):
+            exe_path = cand / exe_name
+            if exe_path.is_file():
+                return exe_path
+    return None
+
+
+def _infer_terminal_label(exe_path: Path) -> str:
+    folder = exe_path.parent.name or "MetaTrader 5"
+    lowered = str(exe_path).lower()
+    if "exness" in lowered:
+        return f"Exness ({folder})"
+    if "icmarkets" in lowered or "ic markets" in lowered:
+        return f"IC Markets ({folder})"
+    if "pepperstone" in lowered:
+        return f"Pepperstone ({folder})"
+    if "tickmill" in lowered:
+        return f"Tickmill ({folder})"
+    if "xm" in lowered:
+        return f"XM ({folder})"
+    if "ftmo" in lowered:
+        return f"FTMO ({folder})"
+    if "roboforex" in lowered:
+        return f"RoboForex ({folder})"
+    if "octa" in lowered:
+        return f"OctaFX ({folder})"
+    return folder
+
+
+def discover_mt5_terminals(extra_paths: Optional[List[str]] = None) -> List[Dict[str, str]]:
+    """Discover installed MetaTrader 5 terminal executables across any broker on Windows."""
+    seen: Dict[str, Dict[str, str]] = {}
+
+    def _add_candidate(raw: str, source: str) -> None:
+        exe = _resolve_terminal_exe(raw)
+        if exe is None:
+            return
+        try:
+            resolved = str(exe.resolve())
+        except OSError:
+            resolved = str(exe)
+        key = resolved.lower() if sys.platform == "win32" else resolved
+        if key not in seen:
+            seen[key] = {
+                "path": resolved,
+                "name": _infer_terminal_label(exe),
+                "source": source,
+            }
+
+    for extra in extra_paths or []:
+        _add_candidate(extra, "configured")
+
+    env_path = os.environ.get("MT5_TERMINAL_PATH", "").strip().strip('"')
+    if env_path:
+        _add_candidate(env_path, "environment")
+
+    persisted_path = _read_persisted_terminal_path()
+    if persisted_path:
+        _add_candidate(persisted_path, "saved")
+
     if sys.platform != "win32":
-        return False
+        return list(seen.values())
+
     roots = [
         os.environ.get("ProgramFiles", ""),
         os.environ.get("ProgramFiles(x86)", ""),
@@ -101,20 +184,52 @@ def _is_mt5_terminal_installed() -> bool:
         if os.environ.get("LOCALAPPDATA")
         else "",
     ]
-    sub_folders = (
-        "MetaTrader 5 EXNESS",
-        r"Exness\MetaTrader 5",
-        "Exness MetaTrader 5",
-        "MetaTrader 5",
-    )
     for root in roots:
         if not root:
             continue
-        for sub in sub_folders:
-            if (Path(root) / sub / "terminal64.exe").is_file():
-                return True
+        root_path = Path(root)
+        if not root_path.is_dir():
+            continue
+        try:
+            for sub in root_path.iterdir():
+                if not sub.is_dir():
+                    continue
+                direct = sub / "terminal64.exe"
+                if direct.is_file():
+                    _add_candidate(str(direct), "program_files")
+                    continue
+                # Check 1 nested directory (e.g. Program Files\Broker\MetaTrader 5\terminal64.exe)
+                try:
+                    for nested in sub.iterdir():
+                        if nested.is_dir() and (nested / "terminal64.exe").is_file():
+                            _add_candidate(str(nested / "terminal64.exe"), "program_files")
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
-    # Check MetaQuotes / Windows Uninstall registry keys for installed terminal64.exe
+    # Scan MetaQuotes Terminal origin.txt markers in %APPDATA%\MetaQuotes\Terminal\<hash>
+    appdata = os.environ.get("APPDATA", "")
+    if appdata:
+        mq_dir = Path(appdata) / "MetaQuotes" / "Terminal"
+        if mq_dir.is_dir():
+            try:
+                for inst_dir in mq_dir.iterdir():
+                    origin_file = inst_dir / "origin.txt"
+                    if origin_file.is_file():
+                        try:
+                            origin_text = origin_file.read_text(encoding="utf-16", errors="ignore").strip()
+                            if not origin_text:
+                                origin_text = origin_file.read_text(encoding="utf-8", errors="ignore").strip()
+                            origin_text = origin_text.lstrip("\ufeff").strip()
+                            if origin_text:
+                                _add_candidate(origin_text, "metaquotes_origin")
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+    # Check MetaQuotes / Windows Uninstall registry keys across all MT5 brokers
     try:
         import winreg  # type: ignore
 
@@ -128,16 +243,25 @@ def _is_mt5_terminal_installed() -> bool:
                             try:
                                 val, _ = winreg.QueryValueEx(sub_key, val_name)
                                 if isinstance(val, str) and val.strip():
-                                    cand = Path(val.strip().strip('"'))
-                                    if cand.is_file() or (
-                                        cand.is_dir() and (cand / "terminal64.exe").is_file()
-                                    ):
-                                        return True
+                                    _add_candidate(val, "registry_metaquotes")
                             except OSError:
                                 pass
         except OSError:
             pass
 
+        broker_hints = (
+            "metatrader",
+            "exness",
+            "ic markets",
+            "icmarkets",
+            "pepperstone",
+            "tickmill",
+            "xm",
+            "roboforex",
+            "octa",
+            "ftmo",
+            "fxpro",
+        )
         for hive, reg_path in (
             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
@@ -154,20 +278,14 @@ def _is_mt5_terminal_installed() -> bool:
                                     disp, _ = winreg.QueryValueEx(sub_key, "DisplayName")
                                 except OSError:
                                     disp = ""
-                                if isinstance(disp, str) and (
-                                    "exness" in disp.lower() or "metatrader 5" in disp.lower()
-                                ):
+                                disp_l = disp.lower() if isinstance(disp, str) else ""
+                                if disp_l and any(h in disp_l for h in broker_hints):
                                     for val_name in ("InstallLocation", "DisplayIcon"):
                                         try:
                                             val, _ = winreg.QueryValueEx(sub_key, val_name)
                                             if isinstance(val, str) and val.strip():
                                                 raw = val.split(",")[0].strip().strip('"')
-                                                cand = Path(raw)
-                                                if cand.is_file() or (
-                                                    cand.is_dir()
-                                                    and (cand / "terminal64.exe").is_file()
-                                                ):
-                                                    return True
+                                                _add_candidate(raw, "registry_uninstall")
                                         except OSError:
                                             pass
                         except OSError:
@@ -177,7 +295,11 @@ def _is_mt5_terminal_installed() -> bool:
     except Exception:
         pass
 
-    return False
+    return list(seen.values())
+
+
+def _is_mt5_terminal_installed() -> bool:
+    return len(discover_mt5_terminals()) > 0
 
 
 def setup_logging(log_dir: Optional[Path] = None) -> logging.Logger:
@@ -267,6 +389,43 @@ def _account_mode_label(trade_mode: Any) -> str:
     return "UNKNOWN"
 
 
+def _margin_mode_label(margin_mode: Any) -> str:
+    if margin_mode == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING:
+        return "HEDGING"
+    if margin_mode == ACCOUNT_MARGIN_MODE_RETAIL_NETTING:
+        return "NETTING"
+    if margin_mode == ACCOUNT_MARGIN_MODE_EXCHANGE:
+        return "EXCHANGE"
+    return "UNKNOWN"
+
+
+def _symbol_trade_mode_label(trade_mode: Any) -> str:
+    if trade_mode == SYMBOL_TRADE_MODE_FULL:
+        return "FULL"
+    if trade_mode == SYMBOL_TRADE_MODE_LONGONLY:
+        return "LONGONLY"
+    if trade_mode == SYMBOL_TRADE_MODE_SHORTONLY:
+        return "SHORTONLY"
+    if trade_mode == SYMBOL_TRADE_MODE_CLOSEONLY:
+        return "CLOSEONLY"
+    if trade_mode == SYMBOL_TRADE_MODE_DISABLED:
+        return "DISABLED"
+    return "UNKNOWN"
+
+
+def _filling_modes_list(filling_flags: int) -> List[str]:
+    modes: List[str] = []
+    if filling_flags & SYMBOL_FILLING_IOC:
+        modes.append("IOC")
+    if filling_flags & SYMBOL_FILLING_FOK:
+        modes.append("FOK")
+    if not modes:
+        modes.append("RETURN")
+    else:
+        modes.append("RETURN")
+    return modes
+
+
 APPROVED_BASES: Tuple[str, ...] = (
     "EURUSD",
     "USDJPY",
@@ -277,7 +436,7 @@ APPROVED_BASES: Tuple[str, ...] = (
 )
 
 _APPROVED_SUFFIX_RE = re.compile(
-    r"^[._-]?(?:M|C|R|Z|PRO|RAW|ECN|STD|CENT|MINI|MICRO|#|\+|\d+)$",
+    r"^[._-]?(?:M|C|R|Z|A|B|E|I|S|P|PRO|RAW|ECN|STD|CENT|MINI|MICRO|ZERO|PRIME|#|\+|\d+)$",
     re.IGNORECASE,
 )
 
@@ -295,18 +454,31 @@ _SUFFIX_PRIORITY: Tuple[str, ...] = (
     "_C",
     "_R",
     "_Z",
+    ".A",
+    ".B",
+    ".E",
+    ".I",
+    ".S",
+    ".P",
     "PRO",
     ".PRO",
     "_PRO",
+    "-PRO",
     "RAW",
     ".RAW",
     "_RAW",
+    "-RAW",
     "ECN",
     ".ECN",
     "_ECN",
+    "-ECN",
     "STD",
     ".STD",
     "_STD",
+    "MICRO",
+    ".MICRO",
+    "MINI",
+    "+",
     "#",
 )
 
@@ -433,6 +605,11 @@ class MT5BridgeService:
         self._idempotency_ttl_sec = idempotency_ttl_sec
         self._recent_orders: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._market_closed_until: Dict[str, Tuple[int, float]] = {}
+        self._selected_terminal_path: str = (
+            os.environ.get("MT5_TERMINAL_PATH", "").strip().strip('"')
+            or _read_persisted_terminal_path()
+        )
+        self._active_terminal_path: str = ""
         self._stop_event = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
 
@@ -467,6 +644,13 @@ class MT5BridgeService:
                 self.logger.warning("Monitor check failed: %s", exc)
             self._stop_event.wait(self._reconnect_interval_sec)
 
+    def _effective_terminal_path(self) -> Optional[Path]:
+        env_path = os.environ.get("MT5_TERMINAL_PATH", "").strip().strip('"')
+        raw = env_path or self._selected_terminal_path or _read_persisted_terminal_path()
+        if not raw:
+            return None
+        return _resolve_terminal_exe(raw)
+
     def ensure_connected(self) -> bool:
         with self._lock:
             if self._mt5 is None:
@@ -487,10 +671,10 @@ class MT5BridgeService:
                 self.logger.warning("MT5 terminal disconnected; attempting reconnect...")
 
             # Attempt initialize without passing passwords (uses open authenticated terminal)
-            custom_path = os.environ.get("MT5_TERMINAL_PATH", "").strip()
-            if custom_path and Path(custom_path).exists():
+            chosen_exe = self._effective_terminal_path()
+            if chosen_exe is not None and chosen_exe.exists():
                 try:
-                    ok = bool(self._mt5.initialize(path=custom_path))
+                    ok = bool(self._mt5.initialize(path=str(chosen_exe)))
                 except TypeError:
                     ok = bool(self._mt5.initialize())
             else:
@@ -513,15 +697,22 @@ class MT5BridgeService:
             if not bool(_attr(term, "connected", True)):
                 self._connected = False
                 self._reconnect_attempts += 1
-                self._last_error = "MT5 terminal is not connected to Exness trade server."
+                self._last_error = "MT5 terminal is not connected to your broker trade server."
                 return False
+
+            term_path_val = str(_attr(term, "path", "") or "")
+            if not term_path_val and chosen_exe is not None:
+                term_path_val = str(chosen_exe)
+            self._active_terminal_path = term_path_val
 
             if not self._connected:
                 self.logger.info(
-                    "Connected to MT5 terminal (account=%s, server=%s, mode=%s)",
+                    "Connected to MT5 terminal (broker=%s, account=%s, server=%s, mode=%s, margin=%s)",
+                    _attr(acct, "company", ""),
                     _attr(acct, "login"),
                     _attr(acct, "server"),
                     _account_mode_label(_attr(acct, "trade_mode")),
+                    _margin_mode_label(_attr(acct, "margin_mode", ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)),
                 )
             self._connected = True
             self._reconnect_attempts = 0
@@ -538,6 +729,51 @@ class MT5BridgeService:
             return bool(getattr(self._mt5, "terminal_installed", True))
         return _is_mt5_terminal_installed()
 
+    def get_terminals(self) -> Tuple[int, Dict[str, Any]]:
+        with self._lock:
+            extra = [p for p in (self._selected_terminal_path, self._active_terminal_path) if p]
+            detected = discover_mt5_terminals(extra_paths=extra)
+            if self._mt5_injected and not detected and self._terminal_installed_flag():
+                mock_path = self._active_terminal_path or self._selected_terminal_path or r"C:\Program Files\MetaTrader 5\terminal64.exe"
+                detected = [{"path": mock_path, "name": "MetaTrader 5", "source": "detected"}]
+            return 200, {
+                "detected": detected,
+                "selected_path": self._selected_terminal_path,
+                "active_path": self._active_terminal_path,
+                "mt5_installed": self._terminal_installed_flag(),
+            }
+
+    def select_terminal(self, terminal_path: str) -> Tuple[int, Dict[str, Any]]:
+        cleaned = str(terminal_path or "").strip().strip('"')
+        with self._lock:
+            if cleaned:
+                resolved = _resolve_terminal_exe(cleaned)
+                if resolved is None:
+                    return 400, {
+                        "error": f"Selected MetaTrader 5 terminal executable was not found: {cleaned}"
+                    }
+                self._selected_terminal_path = str(resolved)
+            else:
+                self._selected_terminal_path = ""
+
+            if self._mt5 is not None:
+                try:
+                    self._mt5.shutdown()
+                except Exception:
+                    pass
+            self._connected = False
+            self._active_terminal_path = ""
+
+        connected = self.ensure_connected()
+        status = self.get_status(nonblocking=True)
+        return 200, {
+            "ok": True,
+            "connected": connected,
+            "selected_path": self._selected_terminal_path,
+            "active_path": self._active_terminal_path,
+            "status": status,
+        }
+
     def get_status(self, nonblocking: bool = False) -> Dict[str, Any]:
         installed = self._terminal_installed_flag()
         if nonblocking:
@@ -551,8 +787,10 @@ class MT5BridgeService:
                     "mt5_connected": self._connected,
                     "trade_allowed": False,
                     "account_mode": "UNKNOWN",
+                    "margin_mode": "UNKNOWN",
                     "server": "",
                     "company": "",
+                    "terminal_path": self._active_terminal_path or self._selected_terminal_path,
                     "reconnect_attempts": self._reconnect_attempts,
                     "last_error": self._last_error or "Checking MetaTrader 5 terminal connection...",
                 }
@@ -570,8 +808,10 @@ class MT5BridgeService:
                         _attr(acct, "trade_allowed", False)
                     ),
                     "account_mode": _account_mode_label(_attr(acct, "trade_mode")) if acct else "UNKNOWN",
+                    "margin_mode": _margin_mode_label(_attr(acct, "margin_mode")) if acct else "UNKNOWN",
                     "server": _attr(acct, "server", "") if acct else "",
                     "company": _attr(acct, "company", "") if acct else "",
+                    "terminal_path": self._active_terminal_path or str(_attr(term, "path", "") or self._selected_terminal_path),
                     "reconnect_attempts": self._reconnect_attempts,
                     "last_error": self._last_error,
                     "server_time": clock["server_time"],
@@ -595,8 +835,10 @@ class MT5BridgeService:
                     _attr(acct, "trade_allowed", False)
                 ),
                 "account_mode": _account_mode_label(_attr(acct, "trade_mode")) if acct else "UNKNOWN",
+                "margin_mode": _margin_mode_label(_attr(acct, "margin_mode")) if acct else "UNKNOWN",
                 "server": _attr(acct, "server", "") if acct else "",
                 "company": _attr(acct, "company", "") if acct else "",
+                "terminal_path": self._active_terminal_path or str(_attr(term, "path", "") or self._selected_terminal_path),
                 "reconnect_attempts": self._reconnect_attempts,
                 "last_error": self._last_error,
                 "server_time": clock["server_time"],
@@ -608,9 +850,11 @@ class MT5BridgeService:
             return 503, {"error": self._last_error or "MT5 not connected"}
         with self._lock:
             acct = self._mt5.account_info()
+            term = self._mt5.terminal_info()
             if acct is None:
                 return 503, {"error": "Unable to read MT5 account info"}
             mode = _account_mode_label(_attr(acct, "trade_mode"))
+            margin_mode = _margin_mode_label(_attr(acct, "margin_mode"))
             return 200, {
                 "login": int(_attr(acct, "login", 0)),
                 "balance": round(float(_attr(acct, "balance", 0.0)), 2),
@@ -620,8 +864,10 @@ class MT5BridgeService:
                 "leverage": int(_attr(acct, "leverage", 0)),
                 "currency": str(_attr(acct, "currency", "USD")),
                 "server": str(_attr(acct, "server", "")),
-                "company": str(_attr(acct, "company", "Exness")),
+                "company": str(_attr(acct, "company", "MT5 Broker") or "MT5 Broker"),
                 "trade_mode": mode,
+                "margin_mode": margin_mode,
+                "terminal_path": self._active_terminal_path or str(_attr(term, "path", "") or self._selected_terminal_path),
                 "trade_allowed": bool(_attr(acct, "trade_allowed", False)),
             }
 
@@ -873,6 +1119,10 @@ class MT5BridgeService:
                         "tick_time_msc": tick_time_msc,
                         "day_change": day_change,
                         "day_change_pct": day_change_pct,
+                        "filling_modes": _filling_modes_list(int(_attr(s, "filling_mode", 0) or 0)),
+                        "trade_mode_label": _symbol_trade_mode_label(
+                            _attr(s, "trade_mode", SYMBOL_TRADE_MODE_FULL)
+                        ),
                         "quote_pending": quote_pending,
                         "tradable": reason is None,
                         "untradable_reason": reason,
@@ -1119,7 +1369,7 @@ class MT5BridgeService:
             # 3. Symbol validation & MarketWatch activation
             sym = self._mt5.symbol_info(symbol)
             if sym is None:
-                return 404, {"error": f"Symbol {symbol} does not exist in Exness MT5"}
+                return 404, {"error": f"Symbol {symbol} does not exist in connected MT5 terminal"}
             if not bool(_attr(sym, "visible", True)):
                 self._mt5.symbol_select(symbol, True)
                 sym = self._mt5.symbol_info(symbol)
@@ -1275,6 +1525,7 @@ class MT5BridgeService:
                 "sl": float(_attr(matched_pos, "sl", sl_val)),
                 "tp": float(_attr(matched_pos, "tp", tp_val)),
                 "account_mode": actual_mode,
+                "margin_mode": _margin_mode_label(_attr(acct, "margin_mode")),
             }
             if client_order_id:
                 self._recent_orders[client_order_id] = (now, exec_payload)
@@ -1537,6 +1788,7 @@ def create_http_server(
 
             routes: Dict[str, Callable[[], Tuple[int, Dict[str, Any]]]] = {
                 "/api/mt5/status": lambda: (200, service.get_status(nonblocking=True)),
+                "/api/mt5/terminals": service.get_terminals,
                 "/api/mt5/account": service.get_account_info,
                 "/api/mt5/symbols": lambda: service.get_symbols(
                     limit=int(qs.get("limit", ["80"])[0]),
@@ -1580,7 +1832,10 @@ def create_http_server(
                 return
 
             path = urlparse(self.path).path
-            if path == "/api/mt5/order":
+            if path == "/api/mt5/terminal":
+                code, data = service.select_terminal(str(body.get("path", "")))
+                self._send_json(code, data)
+            elif path == "/api/mt5/order":
                 code, data = service.place_order(body)
                 self._send_json(code, data)
             elif path == "/api/mt5/position/modify":
@@ -1603,11 +1858,11 @@ def main() -> None:
     service = MT5BridgeService(logger=logger)
     server = create_http_server(service, config)
     service.start_monitor(wait_initial=False)
-    logger.info("Exness MT5 Bridge listening strictly on http://%s:%s", config.host, config.port)
+    logger.info("MT5 Multi-Broker Bridge listening strictly on http://%s:%s", config.host, config.port)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        logger.info("Shutting down Exness MT5 Bridge...")
+        logger.info("Shutting down MT5 Multi-Broker Bridge...")
     finally:
         server.shutdown()
         server.server_close()

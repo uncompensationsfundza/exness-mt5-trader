@@ -90,7 +90,7 @@ export const DEFAULT_APPROVED_BROKER_SYMBOLS: readonly string[] = APPROVED_INSTR
 );
 
 /**
- * Strips known Exness/MT5 suffixes (e.g. `m`, `c`, `r`, `z`, `.m`, `_m`, `pro`, `raw`)
+ * Strips known broker/MT5 suffixes (e.g. `m`, `c`, `r`, `z`, `.m`, `_m`, `pro`, `raw`, `ecn`, `.a`, `+`, `#`)
  * cleanly without stripping base currency characters.
  */
 export function canonicalInstrumentBase(rawSymbol: string): string {
@@ -105,7 +105,11 @@ export function canonicalInstrumentBase(rawSymbol: string): string {
   for (const base of APPROVED_INSTRUMENT_BASES) {
     if (cleaned.startsWith(base)) {
       const rest = cleaned.slice(base.length);
-      if (/^([._-]?(M|C|R|Z|PRO|RAW|ECN|STD|CENT|MINI|MICRO|#|\+|\d+))$/i.test(rest)) {
+      if (
+        /^([._-]?(M|C|R|Z|A|B|E|I|S|P|PRO|RAW|ECN|STD|CENT|MINI|MICRO|ZERO|PRIME|#|\+|\d+))$/i.test(
+          rest
+        )
+      ) {
         return base;
       }
     }
@@ -152,10 +156,46 @@ export function normalizeApprovedSymbolList(symbols: readonly string[]): string[
 function suffixRank(symbolName: string, base: ApprovedInstrumentBase, preferredSuffix?: string): number {
   const rest = symbolName.toUpperCase().slice(base.length);
   if (preferredSuffix && rest.toLowerCase() === preferredSuffix.toLowerCase()) return 0;
-  const order = ['.M', '_M', 'M', '', 'C', 'R', 'Z', 'PRO', '.PRO', '_PRO', 'RAW', '.RAW', 'ECN', '.ECN', 'STD'];
+  const order = [
+    '.M',
+    '_M',
+    'M',
+    '',
+    'C',
+    'R',
+    'Z',
+    '.C',
+    '.R',
+    '.Z',
+    '.A',
+    '.B',
+    '.E',
+    '.I',
+    '.S',
+    '.P',
+    'PRO',
+    '.PRO',
+    '_PRO',
+    '-PRO',
+    'RAW',
+    '.RAW',
+    '_RAW',
+    '-RAW',
+    'ECN',
+    '.ECN',
+    '_ECN',
+    '-ECN',
+    'STD',
+    '.STD',
+    'MICRO',
+    '.MICRO',
+    'MINI',
+    '+',
+    '#',
+  ];
   const idx = order.indexOf(rest);
   if (idx !== -1) return idx + 1;
-  return 25 + rest.length;
+  return 45 + rest.length;
 }
 
 export function inferPreferredSuffix(liveSymbols: readonly MarketSymbol[], preferredSymbol?: string): string {
@@ -270,12 +310,21 @@ export function buildPrioritySymbolRequests(preferredSymbol?: string): string[] 
       `${base}.m`,
       `${base}_m`,
       base,
+      `${base}.r`,
+      `${base}.a`,
+      `${base}.i`,
       `${base}c`,
       `${base}r`,
       `${base}z`,
       `${base}pro`,
+      `${base}.pro`,
       `${base}raw`,
-      `${base}ecn`
+      `${base}.raw`,
+      `${base}ecn`,
+      `${base}.ecn`,
+      `${base}micro`,
+      `${base}+`,
+      `${base}#`
     );
   }
   return Array.from(new Set(list));

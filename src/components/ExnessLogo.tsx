@@ -1,5 +1,32 @@
 import React from 'react';
 
+export const PlatformMark: React.FC<{ className?: string }> = ({ className = 'w-9 h-7' }) => (
+  <svg viewBox="0 0 64 38" fill="none" className={className} aria-hidden="true">
+    <rect x="2" y="3" width="60" height="32" rx="7" fill="#111827" stroke="#F59E0B" strokeWidth="2.2" />
+    <path
+      d="M12 25V13L19.5 21L27 13V25"
+      stroke="#FBBF24"
+      strokeWidth="3.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M34 14H46M40 14V25"
+      stroke="#38BDF8"
+      strokeWidth="3.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M49 23L53 15L57 18"
+      stroke="#34D399"
+      strokeWidth="2.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
 export const ExnessMark: React.FC<{ className?: string }> = ({ className = 'w-9 h-7' }) => (
   <svg viewBox="0 0 64 38" fill="none" className={className} aria-hidden="true">
     {/* Stylized Exness yellow EX mark */}

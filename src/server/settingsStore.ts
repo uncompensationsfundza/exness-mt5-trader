@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
+  EmergencyEquityStopConfig,
   EquityKillSwitchConfig,
   FastProfitProtectionConfig,
   PivotEngulfingConfig,
@@ -20,10 +21,12 @@ import {
   validateTrendPullbackConfig,
 } from '../services/trendPullbackStrategy';
 import {
+  DEFAULT_EMERGENCY_EQUITY_STOP,
   DEFAULT_EQUITY_KILL_SWITCH,
   DEFAULT_FAST_PROFIT_PROTECTION,
   SL_TP_MAX_PIPS,
   SL_TP_MIN_PIPS,
+  validateEmergencyEquityStopConfig,
   validateEquityKillSwitchConfig,
   validateFastProfitProtectionConfig,
   validateSlTpSettings,
@@ -34,6 +37,7 @@ export interface PersistedAppSettings {
   version: 1;
   updatedAt: string;
   unrestrictedMarketHoursMigrated?: boolean;
+  mt5TerminalPath?: string;
   settings: TradingSettings;
   manualLots: number;
   selectedSymbol: string;
@@ -43,6 +47,7 @@ export interface PersistedAppSettings {
   pivotEngulfing: PivotEngulfingConfig;
   trendPullback: TrendPullbackConfig;
   equityKillSwitch: EquityKillSwitchConfig;
+  emergencyEquityStop?: EmergencyEquityStopConfig;
   fastProfitProtection: FastProfitProtectionConfig;
 }
 
@@ -80,6 +85,7 @@ const VALID_TIMEFRAMES: readonly Timeframe[] = ['M1', 'M5', 'M15', 'M30', 'H1', 
 const VALID_RISK_VALUES = ['0.5%', '1%', '2%', '3%', '5%'] as const;
 const VALID_DAILY_LOSS = ['-2%', '-5%', '-10%', '-15%'] as const;
 const VALID_SYMBOL_SCOPES = [
+  'All Broker Markets',
   'All Exness Markets',
   'Forex & Gold Only',
   'Crypto Pairs Only',
@@ -106,6 +112,7 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
     version: 1,
     updatedAt: '',
     unrestrictedMarketHoursMigrated: true,
+    mt5TerminalPath: '',
     settings: { ...DEFAULT_TRADING_SETTINGS },
     manualLots: 0.1,
     selectedSymbol: 'XAUUSDm',
@@ -121,6 +128,7 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
       tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
     },
     equityKillSwitch: { ...DEFAULT_EQUITY_KILL_SWITCH },
+    emergencyEquityStop: { ...DEFAULT_EMERGENCY_EQUITY_STOP },
     fastProfitProtection: { ...DEFAULT_FAST_PROFIT_PROTECTION },
   };
 }
@@ -408,6 +416,34 @@ export function validatePersistedSettings(raw: unknown): {
     }
   }
 
+  let mt5TerminalPath = defaults.mt5TerminalPath ?? '';
+  if (typeof raw.mt5TerminalPath === 'string') {
+    const cleanedPath = raw.mt5TerminalPath.trim().replace(/^"|"$/g, '');
+    if (cleanedPath.includes('\0') || cleanedPath.length > 400) {
+      errors.push('Invalid mt5TerminalPath');
+      warnings.push('Invalid mt5TerminalPath; ignoring');
+    } else {
+      mt5TerminalPath = cleanedPath;
+    }
+  } else if (raw.mt5TerminalPath !== undefined) {
+    warnings.push('Invalid mt5TerminalPath; using default');
+  }
+
+  let emergencyEquityStop = defaults.emergencyEquityStop ?? { ...DEFAULT_EMERGENCY_EQUITY_STOP };
+  if (raw.emergencyEquityStop !== undefined) {
+    if (isPlainObject(raw.emergencyEquityStop)) {
+      const checkedStop = validateEmergencyEquityStopConfig(raw.emergencyEquityStop);
+      emergencyEquityStop = checkedStop.normalized;
+      for (const [k, msg] of Object.entries(checkedStop.errors)) {
+        errors.push(`Invalid emergencyEquityStop.${k}: ${msg}`);
+        warnings.push(`Invalid emergencyEquityStop.${k}: ${msg}`);
+      }
+    } else {
+      warnings.push('Invalid emergencyEquityStop object; using defaults');
+      errors.push('Invalid emergencyEquityStop payload');
+    }
+  }
+
   let fastProfitProtection = defaults.fastProfitProtection;
   if (raw.fastProfitProtection !== undefined) {
     if (isPlainObject(raw.fastProfitProtection)) {
@@ -444,7 +480,9 @@ export function validatePersistedSettings(raw: unknown): {
     isPlainObject(raw.pivotEngulfing) ||
     isPlainObject(raw.trendPullback) ||
     isPlainObject(raw.equityKillSwitch) ||
+    isPlainObject(raw.emergencyEquityStop) ||
     isPlainObject(raw.fastProfitProtection) ||
+    raw.mt5TerminalPath !== undefined ||
     raw.manualLots !== undefined ||
     raw.selectedSymbol !== undefined ||
     raw.scannerEnabled !== undefined ||
@@ -463,6 +501,7 @@ export function validatePersistedSettings(raw: unknown): {
       version: 1,
       updatedAt,
       unrestrictedMarketHoursMigrated: true,
+      mt5TerminalPath,
       settings: normalizedSettings,
       manualLots,
       selectedSymbol,
@@ -472,6 +511,7 @@ export function validatePersistedSettings(raw: unknown): {
       pivotEngulfing,
       trendPullback,
       equityKillSwitch,
+      emergencyEquityStop,
       fastProfitProtection,
     },
   };

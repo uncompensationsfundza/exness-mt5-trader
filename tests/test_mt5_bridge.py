@@ -1166,6 +1166,196 @@ class TestMT5Bridge(unittest.TestCase):
             self.mock_mt5.force_retcode = None
             self.mock_mt5.symbol_info_tick = orig_tick  # type: ignore[method-assign]
 
+    def test_18_universal_multi_broker_accounts_currencies_and_margin_modes(self) -> None:
+        orig_acct = self.mock_mt5.account
+        orig_syms = dict(self.mock_mt5.symbols)
+        try:
+            # 1. Simulate IC Markets NETTING EUR account with .a / micro / + / # broker suffixes
+            self.mock_mt5.account = SimpleNamespace(
+                login=91020304,
+                balance=2500.00,
+                equity=2550.00,
+                margin=100.00,
+                margin_free=2450.00,
+                leverage=500,
+                currency="EUR",
+                server="ICMarketsSC-MT5",
+                company="IC Markets Ltd",
+                trade_mode=br.ACCOUNT_TRADE_MODE_DEMO,
+                margin_mode=br.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+                trade_allowed=True,
+            )
+            self.mock_mt5.symbols["EURUSD.a"] = SimpleNamespace(
+                name="EURUSD.a",
+                description="Euro vs US Dollar",
+                path="Forex\\EURUSD.a",
+                digits=5,
+                point=0.00001,
+                trade_tick_size=0.00001,
+                trade_tick_value=0.92,
+                trade_tick_value_profit=0.92,
+                volume_min=0.01,
+                volume_max=200.0,
+                volume_step=0.01,
+                trade_contract_size=100000.0,
+                trade_stops_level=5,
+                filling_mode=br.SYMBOL_FILLING_IOC | br.SYMBOL_FILLING_FOK,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=True,
+                bid=1.08500,
+                ask=1.08508,
+            )
+            self.mock_mt5.symbols["USDJPYmicro"] = SimpleNamespace(
+                name="USDJPYmicro",
+                description="US Dollar vs Yen Micro",
+                path="Forex\\USDJPYmicro",
+                digits=3,
+                point=0.001,
+                trade_tick_size=0.001,
+                trade_tick_value=0.61,
+                trade_tick_value_profit=0.61,
+                volume_min=0.10,
+                volume_max=100.0,
+                volume_step=0.10,
+                trade_contract_size=1000.0,
+                trade_stops_level=10,
+                filling_mode=br.SYMBOL_FILLING_IOC,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=True,
+                bid=152.100,
+                ask=152.115,
+            )
+            self.mock_mt5.symbols["XAUUSD#"] = SimpleNamespace(
+                name="XAUUSD#",
+                description="Gold Spot",
+                path="Metals\\XAUUSD#",
+                digits=2,
+                point=0.01,
+                trade_tick_size=0.01,
+                trade_tick_value=0.92,
+                trade_tick_value_profit=0.92,
+                volume_min=0.01,
+                volume_max=50.0,
+                volume_step=0.01,
+                trade_contract_size=100.0,
+                trade_stops_level=10,
+                filling_mode=br.SYMBOL_FILLING_FOK,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=True,
+                bid=2640.00,
+                ask=2640.25,
+            )
+
+            code_a, acct_data = self._req("/api/mt5/account")
+            self.assertEqual(code_a, 200)
+            self.assertEqual(acct_data["company"], "IC Markets Ltd")
+            self.assertEqual(acct_data["server"], "ICMarketsSC-MT5")
+            self.assertEqual(acct_data["currency"], "EUR")
+            self.assertEqual(acct_data["margin_mode"], "NETTING")
+            self.assertEqual(acct_data["trade_mode"], "DEMO")
+
+            code_s, sym_data = self._req("/api/mt5/symbols?symbols=EURUSD.a,USDJPYmicro,XAUUSD%23")
+            self.assertEqual(code_s, 200)
+            by_sym = {s["symbol"]: s for s in sym_data["symbols"]}
+            self.assertIn("EURUSD.a", by_sym)
+            self.assertIn("USDJPYmicro", by_sym)
+            self.assertIn("XAUUSD#", by_sym)
+            self.assertIn("IOC", by_sym["EURUSD.a"]["filling_modes"])
+            self.assertIn("FOK", by_sym["EURUSD.a"]["filling_modes"])
+            self.assertEqual(by_sym["USDJPYmicro"]["volume_min"], 0.10)
+            self.assertEqual(by_sym["USDJPYmicro"]["volume_step"], 0.10)
+            self.assertEqual(by_sym["XAUUSD#"]["trade_mode_label"], "FULL")
+
+            # Broker rejects volume below USDJPYmicro's broker volume_min=0.10 cleanly
+            code_v, bad_v = self._req(
+                "/api/mt5/order",
+                method="POST",
+                body={
+                    "symbol": "USDJPYmicro",
+                    "side": "BUY",
+                    "lots": 0.01,
+                    "expected_mode": "DEMO",
+                },
+            )
+            self.assertEqual(code_v, 400)
+            self.assertEqual(bad_v["retcode"], br.TRADE_RETCODE_INVALID_VOLUME)
+
+            # Valid order on EURUSD.a places order with zero magic number
+            code_ok, ok_res = self._req(
+                "/api/mt5/order",
+                method="POST",
+                body={
+                    "symbol": "EURUSD.a",
+                    "side": "BUY",
+                    "lots": 0.10,
+                    "sl_pips": 20,
+                    "tp_pips": 40,
+                    "expected_mode": "DEMO",
+                    "client_order_id": "icm-eur-1",
+                },
+            )
+            self.assertEqual(code_ok, 200)
+            self.assertEqual(ok_res["margin_mode"], "NETTING")
+            for sent_req in self.mock_mt5.sent_requests:
+                self.assertNotIn("magic", sent_req)
+        finally:
+            self.mock_mt5.account = orig_acct
+            self.mock_mt5.symbols = orig_syms
+            self.mock_mt5.positions.clear()
+
+    def test_19_terminal_discovery_and_runtime_selection(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ic_dir = Path(tmpdir) / "IC Markets MetaTrader 5"
+            pep_dir = Path(tmpdir) / "Pepperstone MetaTrader 5"
+            ic_dir.mkdir(parents=True)
+            pep_dir.mkdir(parents=True)
+            ic_exe = ic_dir / "terminal64.exe"
+            pep_exe = pep_dir / "terminal64.exe"
+            ic_exe.write_bytes(b"MZ")
+            pep_exe.write_bytes(b"MZ")
+
+            detected = br.discover_mt5_terminals([str(ic_exe), str(pep_exe)])
+            detected_paths = {d["path"] for d in detected}
+            self.assertIn(str(ic_exe.resolve()), detected_paths)
+            self.assertIn(str(pep_exe.resolve()), detected_paths)
+
+            # Bridge GET /api/mt5/terminals responds cleanly with detected terminals
+            code_t, term_data = self._req("/api/mt5/terminals")
+            self.assertEqual(code_t, 200)
+            self.assertTrue(isinstance(term_data["detected"], list))
+            self.assertTrue(term_data["mt5_installed"])
+
+            # Invalid non-existent executable path returns 400 without breaking bridge
+            code_bad, bad_res = self._req(
+                "/api/mt5/terminal",
+                method="POST",
+                body={"path": str(Path(tmpdir) / "missing" / "terminal64.exe")},
+            )
+            self.assertEqual(code_bad, 400)
+            self.assertIn("not found", bad_res["error"].lower())
+
+            # Selecting a valid terminal64.exe path succeeds and updates selected_path
+            code_sel, sel_res = self._req(
+                "/api/mt5/terminal",
+                method="POST",
+                body={"path": str(pep_exe)},
+            )
+            self.assertEqual(code_sel, 200)
+            self.assertTrue(sel_res["ok"])
+            self.assertTrue(sel_res["connected"])
+            self.assertEqual(sel_res["selected_path"], str(pep_exe.resolve()))
+
+            # Resetting back to automatic detection ("") succeeds cleanly
+            code_auto, auto_res = self._req(
+                "/api/mt5/terminal",
+                method="POST",
+                body={"path": ""},
+            )
+            self.assertEqual(code_auto, 200)
+            self.assertEqual(auto_res["selected_path"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

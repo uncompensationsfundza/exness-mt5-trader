@@ -1,4 +1,5 @@
 import {
+  EmergencyEquityStopConfig,
   EquityKillSwitchConfig,
   FastProfitProtectionConfig,
   PivotEngulfingConfig,
@@ -10,6 +11,7 @@ export interface PersistedSettingsPayload {
   version?: 1;
   updatedAt?: string;
   unrestrictedMarketHoursMigrated?: boolean;
+  mt5TerminalPath?: string;
   settings: TradingSettings;
   manualLots: number;
   selectedSymbol: string;
@@ -19,6 +21,7 @@ export interface PersistedSettingsPayload {
   pivotEngulfing?: PivotEngulfingConfig;
   trendPullback?: TrendPullbackConfig;
   equityKillSwitch?: EquityKillSwitchConfig;
+  emergencyEquityStop?: EmergencyEquityStopConfig;
   fastProfitProtection?: FastProfitProtectionConfig;
 }
 
@@ -169,8 +172,37 @@ export function flushPersistedSettingsOnUnload(payload: PersistedSettingsPayload
   }
 }
 
+export async function browseForTerminalPath(): Promise<{
+  canceled: boolean;
+  path?: string;
+  unsupported?: boolean;
+}> {
+  try {
+    const res = await fetch('/api/system/browse-terminal', {
+      method: 'POST',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      return { canceled: true, unsupported: true };
+    }
+    const json = (await res.json()) as {
+      canceled?: boolean;
+      path?: string;
+      unsupported?: boolean;
+    };
+    return {
+      canceled: Boolean(json.canceled),
+      path: json.path,
+      unsupported: Boolean(json.unsupported),
+    };
+  } catch {
+    return { canceled: true, unsupported: true };
+  }
+}
+
 export function buildSettingsSnapshotKey(payload: Omit<PersistedSettingsPayload, 'version' | 'updatedAt'>): string {
   return JSON.stringify({
+    mt5TerminalPath: payload.mt5TerminalPath ?? '',
     settings: payload.settings,
     manualLots: Number(payload.manualLots.toFixed(2)),
     selectedSymbol: payload.selectedSymbol,
@@ -190,6 +222,7 @@ export function buildSettingsSnapshotKey(payload: Omit<PersistedSettingsPayload,
         }
       : undefined,
     equityKillSwitch: payload.equityKillSwitch ?? undefined,
+    emergencyEquityStop: payload.emergencyEquityStop ?? undefined,
     fastProfitProtection: payload.fastProfitProtection ?? undefined,
   });
 }

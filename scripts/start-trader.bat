@@ -15,7 +15,7 @@ if not exist "%PS_SCRIPT%" (
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%"
 if errorlevel 1 (
   echo.
-  echo Exness MT5 Trader failed to start. Review logs in:
+  echo MT5 Multi-Broker Trader failed to start. Review logs in:
   echo   "%LOCALAPPDATA%\ExnessMT5Trader\logs"
   pause
   exit /b 1

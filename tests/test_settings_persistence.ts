@@ -609,3 +609,127 @@ test('migrates legacy saved settings (enableSessionFilter: true -> false) withou
   }
 });
 
+test('persists selected mt5TerminalPath, Equity Goal targetAction, and Emergency Equity Stop across restarts while rejecting invalid floor', async () => {
+  const workDir = makeTempDir('exness-universal-settings-');
+  const localAppData = path.join(workDir, 'LocalAppData');
+  const appDir = path.join(workDir, 'app');
+  fs.mkdirSync(localAppData, { recursive: true });
+  fs.mkdirSync(path.join(appDir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'dist', 'index.html'), '<html><body>ok</body></html>', 'utf8');
+
+  const esbuildBin = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild'
+  );
+  const serverPath = path.join(appDir, 'server.cjs');
+  const bundleResult = spawnSync(
+    esbuildBin,
+    [
+      path.resolve(process.cwd(), 'server.ts'),
+      '--bundle',
+      '--platform=node',
+      '--format=cjs',
+      `--outfile=${serverPath}`,
+    ],
+    { encoding: 'utf8', shell: process.platform === 'win32' }
+  );
+  assert.equal(bundleResult.status, 0, `esbuild failed: ${bundleResult.stderr}`);
+
+  try {
+    const port = await getFreePort();
+    const child = spawn(process.execPath, [serverPath], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        DESKTOP_HOST: '127.0.0.1',
+        APP_DIR: appDir,
+        LOCALAPPDATA: localAppData,
+        EXNESS_DATA_DIR: path.join(localAppData, 'ExnessMT5Trader'),
+      },
+      stdio: 'pipe',
+    });
+
+    try {
+      await waitForServer(`http://127.0.0.1:${port}/health`);
+
+      const badFloorRes = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          settings: DEFAULT_TRADING_SETTINGS,
+          manualLots: 0.1,
+          selectedSymbol: 'EURUSD.a',
+          scannerEnabled: true,
+          disabledSymbols: [],
+          preferredAccountMode: 'DEMO',
+          emergencyEquityStop: {
+            enabled: true,
+            stopBelowEquity: -10,
+            triggered: false,
+            triggeredAt: null,
+            triggeredEquity: null,
+            triggeredReason: null,
+          },
+        }),
+      });
+      assert.equal(badFloorRes.status, 400);
+
+      const customTermPath = 'C:\\Program Files\\IC Markets MetaTrader 5\\terminal64.exe';
+      const saveOk = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mt5TerminalPath: customTermPath,
+          settings: DEFAULT_TRADING_SETTINGS,
+          manualLots: 0.2,
+          selectedSymbol: 'EURUSD.a',
+          scannerEnabled: true,
+          disabledSymbols: [],
+          preferredAccountMode: 'DEMO',
+          equityKillSwitch: {
+            enabled: true,
+            targetType: 'ACCOUNT_EQUITY',
+            targetAmount: 5000,
+            targetAction: 'CLOSE_BOT_POSITIONS',
+            baselineEquity: 4000,
+            triggered: false,
+            triggeredAt: null,
+            triggeredEquity: null,
+            triggeredReason: null,
+          },
+          emergencyEquityStop: {
+            enabled: true,
+            stopBelowEquity: 1500,
+            triggered: false,
+            triggeredAt: null,
+            triggeredEquity: null,
+            triggeredReason: null,
+          },
+        }),
+      });
+      assert.equal(saveOk.status, 200);
+
+      const reloaded = await fetch(`http://127.0.0.1:${port}/api/settings`);
+      const json = (await reloaded.json()) as {
+        data: {
+          mt5TerminalPath?: string;
+          equityKillSwitch: { targetAction?: string; targetAmount: number };
+          emergencyEquityStop?: { enabled: boolean; stopBelowEquity: number };
+        };
+      };
+      assert.equal(json.data.mt5TerminalPath, customTermPath);
+      assert.equal(json.data.equityKillSwitch.targetAction, 'CLOSE_BOT_POSITIONS');
+      assert.equal(json.data.equityKillSwitch.targetAmount, 5000);
+      assert.equal(json.data.emergencyEquityStop?.enabled, true);
+      assert.equal(json.data.emergencyEquityStop?.stopBelowEquity, 1500);
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+

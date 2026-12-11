@@ -1,5 +1,7 @@
 import {
   DataSourceMode,
+  EmergencyEquityStopConfig,
+  EquityGoalTargetAction,
   EquityKillSwitchConfig,
   EquityKillSwitchTargetType,
   FastProfitProtectionConfig,
@@ -12,12 +14,24 @@ export const SL_TP_MIN_PIPS = 1;
 export const SL_TP_MAX_PIPS = 100;
 
 export const PROFIT_TARGET_BANNER_TEXT = 'PROFIT TARGET REACHED – TRADING STOPPED';
+export const EMERGENCY_EQUITY_STOP_BANNER_TEXT =
+  'EMERGENCY EQUITY STOP TRIGGERED – TRADING STOPPED';
 
 export const DEFAULT_EQUITY_KILL_SWITCH: EquityKillSwitchConfig = {
   enabled: false,
   targetType: 'ACCOUNT_EQUITY',
   targetAmount: 1000,
+  targetAction: 'PAUSE_NEW_ENTRIES',
   baselineEquity: null,
+  triggered: false,
+  triggeredAt: null,
+  triggeredEquity: null,
+  triggeredReason: null,
+};
+
+export const DEFAULT_EMERGENCY_EQUITY_STOP: EmergencyEquityStopConfig = {
+  enabled: false,
+  stopBelowEquity: 250,
   triggered: false,
   triggeredAt: null,
   triggeredEquity: null,
@@ -239,6 +253,7 @@ export interface EquityKillSwitchValidation {
   errors: {
     targetType?: string;
     targetAmount?: string;
+    targetAction?: string;
   };
   normalized: EquityKillSwitchConfig;
 }
@@ -258,17 +273,19 @@ export function validateEquityKillSwitchConfig(raw: unknown): EquityKillSwitchVa
   if (obj.targetType === 'ACCOUNT_EQUITY' || obj.targetType === 'PROFIT_TARGET') {
     targetType = obj.targetType;
   } else if (obj.targetType !== undefined) {
-    errors.targetType = 'Kill-Switch target type must be ACCOUNT_EQUITY or PROFIT_TARGET';
+    errors.targetType = 'Equity Goal target type must be ACCOUNT_EQUITY or PROFIT_TARGET';
+  }
+
+  let targetAction: EquityGoalTargetAction = defaults.targetAction ?? 'PAUSE_NEW_ENTRIES';
+  if (obj.targetAction === 'PAUSE_NEW_ENTRIES' || obj.targetAction === 'CLOSE_BOT_POSITIONS') {
+    targetAction = obj.targetAction;
+  } else if (obj.targetAction !== undefined) {
+    errors.targetAction = 'Target action must be PAUSE_NEW_ENTRIES or CLOSE_BOT_POSITIONS';
   }
 
   let targetAmount = defaults.targetAmount;
   if (obj.targetAmount !== undefined) {
-    if (
-      typeof obj.targetAmount === 'number' &&
-      Number.isFinite(obj.targetAmount) &&
-      obj.targetAmount > 0 &&
-      obj.targetAmount <= 1_000_000_000
-    ) {
+    if (typeof obj.targetAmount === 'number' && Number.isFinite(obj.targetAmount) && obj.targetAmount > 0) {
       targetAmount = Number(obj.targetAmount.toFixed(2));
     } else {
       errors.targetAmount = 'Target amount must be a positive monetary value';
@@ -306,6 +323,7 @@ export function validateEquityKillSwitchConfig(raw: unknown): EquityKillSwitchVa
       enabled,
       targetType,
       targetAmount,
+      targetAction,
       baselineEquity,
       triggered,
       triggeredAt,
@@ -567,6 +585,231 @@ export function resetEquityKillSwitchState(
       currentEquity !== null && Number.isFinite(currentEquity)
         ? Number(currentEquity.toFixed(2))
         : null,
+    triggered: false,
+    triggeredAt: null,
+    triggeredEquity: null,
+    triggeredReason: null,
+  };
+}
+
+/**
+ * Allows the user to enable/disable, edit, raise, lower, change action, or set a new
+ * Equity Goal at ANY time (including after a target was reached) without permanently
+ * locking trading.
+ */
+export function updateEquityGoalAndRearm(
+  config: EquityKillSwitchConfig,
+  patch: Partial<
+    Pick<EquityKillSwitchConfig, 'enabled' | 'targetType' | 'targetAmount' | 'targetAction'>
+  > & {
+    rearm?: boolean;
+    resetBaseline?: boolean;
+  },
+  currentEquity: number | null
+): EquityKillSwitchConfig {
+  const nextEnabled = patch.enabled !== undefined ? patch.enabled : config.enabled;
+  const nextType = patch.targetType !== undefined ? patch.targetType : config.targetType;
+  const nextAmount =
+    patch.targetAmount !== undefined && Number.isFinite(patch.targetAmount) && patch.targetAmount > 0
+      ? Number(patch.targetAmount.toFixed(2))
+      : config.targetAmount;
+  const nextAction =
+    patch.targetAction !== undefined
+      ? patch.targetAction
+      : (config.targetAction ?? 'PAUSE_NEW_ENTRIES');
+
+  const changedTarget =
+    patch.targetAmount !== undefined ||
+    patch.targetType !== undefined ||
+    patch.enabled !== undefined ||
+    patch.rearm === true;
+
+  const shouldClearTrigger = changedTarget || patch.resetBaseline === true;
+
+  let nextBaseline = config.baselineEquity;
+  if (patch.enabled === false) {
+    nextBaseline = null;
+  } else if (
+    patch.resetBaseline ||
+    (config.triggered && shouldClearTrigger && nextType === 'PROFIT_TARGET') ||
+    (nextEnabled && nextType === 'PROFIT_TARGET' && (nextBaseline === null || patch.targetType === 'PROFIT_TARGET'))
+  ) {
+    nextBaseline =
+      currentEquity !== null && Number.isFinite(currentEquity)
+        ? Number(currentEquity.toFixed(2))
+        : null;
+  }
+
+  return {
+    ...config,
+    enabled: nextEnabled,
+    targetType: nextType,
+    targetAmount: nextAmount,
+    targetAction: nextAction,
+    baselineEquity: nextBaseline,
+    triggered: shouldClearTrigger ? false : config.triggered,
+    triggeredAt: shouldClearTrigger ? null : config.triggeredAt,
+    triggeredEquity: shouldClearTrigger ? null : config.triggeredEquity,
+    triggeredReason: shouldClearTrigger ? null : config.triggeredReason,
+  };
+}
+
+export function isBotManagedTrade(trade: Pick<OpenTrade, 'source'>): boolean {
+  return trade.source === 'AUTO';
+}
+
+export interface EmergencyEquityStopValidation {
+  valid: boolean;
+  errors: {
+    stopBelowEquity?: string;
+  };
+  normalized: EmergencyEquityStopConfig;
+}
+
+export function validateEmergencyEquityStopConfig(raw: unknown): EmergencyEquityStopValidation {
+  const defaults: EmergencyEquityStopConfig = { ...DEFAULT_EMERGENCY_EQUITY_STOP };
+  const errors: EmergencyEquityStopValidation['errors'] = {};
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { valid: true, errors, normalized: defaults };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : defaults.enabled;
+
+  let stopBelowEquity = defaults.stopBelowEquity;
+  if (obj.stopBelowEquity !== undefined) {
+    if (
+      typeof obj.stopBelowEquity === 'number' &&
+      Number.isFinite(obj.stopBelowEquity) &&
+      obj.stopBelowEquity >= 0
+    ) {
+      stopBelowEquity = Number(obj.stopBelowEquity.toFixed(2));
+    } else {
+      errors.stopBelowEquity = 'Emergency stop floor must be a non-negative monetary value';
+      if (typeof obj.stopBelowEquity === 'number' && Number.isFinite(obj.stopBelowEquity)) {
+        stopBelowEquity = obj.stopBelowEquity;
+      }
+    }
+  }
+
+  const triggered = typeof obj.triggered === 'boolean' ? obj.triggered : false;
+  const triggeredAt =
+    typeof obj.triggeredAt === 'string' && obj.triggeredAt.trim().length > 0
+      ? obj.triggeredAt.trim()
+      : null;
+  const triggeredEquity =
+    typeof obj.triggeredEquity === 'number' && Number.isFinite(obj.triggeredEquity)
+      ? Number(obj.triggeredEquity.toFixed(2))
+      : null;
+  const triggeredReason =
+    typeof obj.triggeredReason === 'string' && obj.triggeredReason.trim().length > 0
+      ? obj.triggeredReason.trim()
+      : null;
+
+  return {
+    valid: Object.keys(errors).length === 0,
+    errors,
+    normalized: {
+      enabled,
+      stopBelowEquity,
+      triggered,
+      triggeredAt,
+      triggeredEquity,
+      triggeredReason,
+    },
+  };
+}
+
+export interface EmergencyEquityStopEvaluation {
+  enabled: boolean;
+  triggered: boolean;
+  stopBelowEquity: number;
+  currentEquity: number | null;
+  reachedNow: boolean;
+  canExecuteAutoTrade: boolean;
+  statusMessage: string | null;
+}
+
+export function evaluateEmergencyEquityStop(
+  config: EmergencyEquityStopConfig,
+  snapshot: EquitySnapshotInput
+): EmergencyEquityStopEvaluation {
+  const rawEquity = snapshot.equity;
+  const equityAvailable =
+    typeof rawEquity === 'number' &&
+    Number.isFinite(rawEquity) &&
+    (snapshot.dataSourceMode !== 'LIVE_MT5' || snapshot.mt5Connected);
+  const currentEquity = equityAvailable ? Number(rawEquity.toFixed(2)) : null;
+
+  if (config.triggered) {
+    return {
+      enabled: config.enabled,
+      triggered: true,
+      stopBelowEquity: config.stopBelowEquity,
+      currentEquity,
+      reachedNow: false,
+      canExecuteAutoTrade: false,
+      statusMessage: config.triggeredReason || EMERGENCY_EQUITY_STOP_BANNER_TEXT,
+    };
+  }
+
+  if (!config.enabled) {
+    return {
+      enabled: false,
+      triggered: false,
+      stopBelowEquity: config.stopBelowEquity,
+      currentEquity,
+      reachedNow: false,
+      canExecuteAutoTrade: true,
+      statusMessage: null,
+    };
+  }
+
+  if (currentEquity === null) {
+    return {
+      enabled: true,
+      triggered: false,
+      stopBelowEquity: config.stopBelowEquity,
+      currentEquity: null,
+      reachedNow: false,
+      canExecuteAutoTrade: true,
+      statusMessage: null,
+    };
+  }
+
+  const reachedNow = currentEquity <= config.stopBelowEquity;
+  return {
+    enabled: true,
+    triggered: false,
+    stopBelowEquity: config.stopBelowEquity,
+    currentEquity,
+    reachedNow,
+    canExecuteAutoTrade: !reachedNow,
+    statusMessage: reachedNow ? EMERGENCY_EQUITY_STOP_BANNER_TEXT : null,
+  };
+}
+
+export function triggerEmergencyEquityStopState(
+  config: EmergencyEquityStopConfig,
+  equityAtTrigger: number,
+  triggeredAtIso = new Date().toISOString()
+): EmergencyEquityStopConfig {
+  const roundedEquity = Number(equityAtTrigger.toFixed(2));
+  return {
+    ...config,
+    triggered: true,
+    triggeredAt: triggeredAtIso,
+    triggeredEquity: roundedEquity,
+    triggeredReason: `${EMERGENCY_EQUITY_STOP_BANNER_TEXT} (Equity ${roundedEquity.toFixed(2)} <= Floor ${config.stopBelowEquity.toFixed(2)})`,
+  };
+}
+
+export function resetEmergencyEquityStopState(
+  config: EmergencyEquityStopConfig
+): EmergencyEquityStopConfig {
+  return {
+    ...config,
     triggered: false,
     triggeredAt: null,
     triggeredEquity: null,
