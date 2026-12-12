@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -913,22 +913,49 @@ test('Scenario 12: Restart / crash recovery from MT5 comments, orphan hedge prot
   assert.deepEqual(orphanDecision.orderedTicketsToClose, [5002]);
 
   // C: End-to-end persistence over HTTP (/api/settings & /api/hedge-baskets) across Express server restarts
-  const tempDataDir = makeTempDir('exness-hedge-persist-');
-  const rootDir = process.cwd();
+  const workDir = makeTempDir('exness-hedge-persist-');
+  const localAppData = path.join(workDir, 'LocalAppData');
+  const appDir = path.join(workDir, 'app');
+  const tempDataDir = path.join(localAppData, 'ExnessMT5Trader');
+  fs.mkdirSync(tempDataDir, { recursive: true });
+  fs.mkdirSync(path.join(appDir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'dist', 'index.html'), '<html><body>ok</body></html>', 'utf8');
+
+  const esbuildBin = path.resolve(
+    process.cwd(),
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild'
+  );
+  const serverPath = path.join(appDir, 'server.cjs');
+  const bundleResult = spawnSync(
+    esbuildBin,
+    [
+      path.resolve(process.cwd(), 'server.ts'),
+      '--bundle',
+      '--platform=node',
+      '--format=cjs',
+      `--outfile=${serverPath}`,
+    ],
+    { encoding: 'utf8', shell: process.platform === 'win32' }
+  );
+  assert.equal(bundleResult.status, 0, `esbuild failed: ${bundleResult.stderr}`);
+
   const port1 = await getFreePort();
-  const proc1 = spawn('npx', ['tsx', 'server.ts'], {
-    cwd: rootDir,
+  const proc1 = spawn(process.execPath, [serverPath], {
     env: {
       ...process.env,
       PORT: String(port1),
-      NODE_ENV: 'production',
-      EXNESS_TRADER_DATA_DIR: tempDataDir,
+      DESKTOP_HOST: '127.0.0.1',
+      APP_DIR: appDir,
+      LOCALAPPDATA: localAppData,
+      EXNESS_DATA_DIR: tempDataDir,
     },
-    stdio: 'ignore',
+    stdio: 'pipe',
   });
 
   try {
-    await waitForServer(`http://127.0.0.1:${port1}/api/health`);
+    await waitForServer(`http://127.0.0.1:${port1}/health`);
 
     const putSettingsRes = await fetch(`http://127.0.0.1:${port1}/api/settings`, {
       method: 'PUT',
@@ -951,25 +978,26 @@ test('Scenario 12: Restart / crash recovery from MT5 comments, orphan hedge prot
     });
     assert.equal(putBasketsRes.status, 200);
   } finally {
-    proc1.kill('SIGTERM');
+    proc1.kill();
     await new Promise((r) => setTimeout(r, 300));
   }
 
   // Boot fresh server pointing to same data dir -> verify full recovery
   const port2 = await getFreePort();
-  const proc2 = spawn('npx', ['tsx', 'server.ts'], {
-    cwd: rootDir,
+  const proc2 = spawn(process.execPath, [serverPath], {
     env: {
       ...process.env,
       PORT: String(port2),
-      NODE_ENV: 'production',
-      EXNESS_TRADER_DATA_DIR: tempDataDir,
+      DESKTOP_HOST: '127.0.0.1',
+      APP_DIR: appDir,
+      LOCALAPPDATA: localAppData,
+      EXNESS_DATA_DIR: tempDataDir,
     },
-    stdio: 'ignore',
+    stdio: 'pipe',
   });
 
   try {
-    await waitForServer(`http://127.0.0.1:${port2}/api/health`);
+    await waitForServer(`http://127.0.0.1:${port2}/health`);
     const reloadedSettings = (await (
       await fetch(`http://127.0.0.1:${port2}/api/settings`)
     ).json()) as { data?: { immediateHedge?: ImmediateHedgeConfig } };
@@ -985,8 +1013,8 @@ test('Scenario 12: Restart / crash recovery from MT5 comments, orphan hedge prot
     assert.equal(reloadedBaskets.baskets?.[0].originalTicket, 5001);
     assert.equal(reloadedBaskets.baskets?.[0].hedges[0].ticket, 5002);
   } finally {
-    proc2.kill('SIGTERM');
+    proc2.kill();
     await new Promise((r) => setTimeout(r, 250));
-    fs.rmSync(tempDataDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
 });

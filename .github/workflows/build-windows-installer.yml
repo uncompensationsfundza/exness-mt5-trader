@@ -60,7 +60,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx --no-install tsx --test tests/test_settings_persistence.ts
+          npx --no-install tsx --test tests/test_settings_persistence.ts tests/test_immediate_hedge.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Frontend & Bundle Desktop Server
