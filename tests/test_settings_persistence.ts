@@ -732,4 +732,88 @@ test('persists selected mt5TerminalPath, Equity Goal targetAction, and Emergency
   }
 });
 
+test('migrates legacy 6-symbol settings once to include BTCUSDm & ETHUSDm while preserving user edits', () => {
+  const tempDir = makeTempDir('exness-crypto-migrate-');
+  const filePath = path.join(tempDir, 'settings.json');
+  try {
+    const legacyPayload = {
+      version: 1,
+      updatedAt: '2026-12-08T10:00:00.000Z',
+      unrestrictedMarketHoursMigrated: true,
+      settings: {
+        ...DEFAULT_TRADING_SETTINGS,
+        strategy: 'Trend-Pullback Confluence',
+        riskPerTrade: '2%',
+      },
+      manualLots: 0.03,
+      selectedSymbol: 'EURUSDm',
+      scannerEnabled: true,
+      disabledSymbols: [],
+      preferredAccountMode: 'DEMO',
+      trendPullback: {
+        entryTimeframe: 'M15',
+        pivotTimeframe: 'H1',
+        enableSessionFilter: false,
+        startHour: 9,
+        endHour: 18,
+        enableSpreadFilter: true,
+        maxSpreadPoints: 25,
+        emaPeriod: 200,
+        rsiPeriod: 14,
+        rsiBuyMax: 45,
+        rsiSellMin: 55,
+        macdFastPeriod: 12,
+        macdSlowPeriod: 26,
+        macdSignalPeriod: 9,
+        atrPeriod: 14,
+        stopLossMethod: 'PIVOT_LEVEL',
+        fixedStopLossPips: 25,
+        slAtrBuffer: 0.25,
+        slAtrMultiplier: 1.5,
+        minSlAtr: 1.0,
+        takeProfitMethod: 'PIVOT_RR',
+        fixedTakeProfitPips: 50,
+        rewardRiskRatio: 2.0,
+        minNetRewardRisk: 1.25,
+        lotSizingMode: 'FIXED_LOTS',
+        fixedLots: 0.01,
+        riskPerTradePct: 1.0,
+        tradingSymbols: ['EURUSDm', 'USDJPYm', 'GBPUSDm', 'AUDUSDm', 'USDCADm', 'XAUUSDm'],
+        allowBuy: true,
+        allowSell: true,
+        assumeLatestCandleForming: true,
+      },
+    };
+    fs.writeFileSync(filePath, JSON.stringify(legacyPayload, null, 2), 'utf8');
+
+    const firstBoot = loadPersistedSettings(filePath);
+    assert.equal(firstBoot.migrated, true);
+    assert.equal(firstBoot.data.cryptoPairsMigrated, true);
+    assert.equal(firstBoot.data.manualLots, 0.03);
+    assert.equal(firstBoot.data.settings.riskPerTrade, '2%');
+    assert.ok(firstBoot.data.trendPullback.tradingSymbols.includes('BTCUSDm'));
+    assert.ok(firstBoot.data.trendPullback.tradingSymbols.includes('ETHUSDm'));
+    assert.ok(firstBoot.data.pivotEngulfing.tradingSymbols.includes('BTCUSDm'));
+    assert.ok(firstBoot.data.pivotEngulfing.tradingSymbols.includes('ETHUSDm'));
+
+    // If user intentionally unchecks BTCUSDm later, subsequent loads do NOT re-inject it
+    savePersistedSettings(
+      {
+        ...firstBoot.data,
+        trendPullback: {
+          ...firstBoot.data.trendPullback,
+          tradingSymbols: firstBoot.data.trendPullback.tradingSymbols.filter((s) => s !== 'BTCUSDm'),
+        },
+      },
+      filePath
+    );
+    const secondBoot = loadPersistedSettings(filePath);
+    assert.equal(secondBoot.migrated, false);
+    assert.equal(secondBoot.data.trendPullback.tradingSymbols.includes('BTCUSDm'), false);
+    assert.equal(secondBoot.data.trendPullback.tradingSymbols.includes('ETHUSDm'), true);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 

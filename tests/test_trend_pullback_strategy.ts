@@ -14,6 +14,7 @@ import {
   formatBrokerServerTime,
   formatBrokerUtcOffsetLabel,
   isWithinBrokerSessionHours,
+  resolveEffectiveMaxSpreadPoints,
   resolveMarketBrokerTimestampSec,
   validateTrendPullbackConfig,
 } from '../src/services/trendPullbackStrategy';
@@ -162,11 +163,13 @@ function makeTestMarket(
   bars: StrategyBar[],
   overrides: Partial<MarketSymbol> = {}
 ): MarketSymbol {
-  const isJpy = symbol.includes('JPY');
-  const isXau = symbol.includes('XAU');
-  const point = isXau ? 0.01 : isJpy ? 0.001 : 0.00001;
-  const pipSize = isXau ? 0.1 : isJpy ? 0.01 : 0.0001;
-  const decimals = isXau ? 2 : isJpy ? 3 : 5;
+  const upper = symbol.toUpperCase();
+  const isJpy = upper.includes('JPY');
+  const isXau = upper.includes('XAU');
+  const isCrypto = upper.includes('BTC') || upper.includes('ETH');
+  const point = isCrypto || isXau ? 0.01 : isJpy ? 0.001 : 0.00001;
+  const pipSize = isCrypto ? 1.0 : isXau ? 0.1 : isJpy ? 0.01 : 0.0001;
+  const decimals = isCrypto || isXau ? 2 : isJpy ? 3 : 5;
   const last = bars[bars.length - 1];
   const bid = overrides.bid ?? last?.close ?? 1.1;
   const spreadPoints = overrides.spreadPoints ?? 12;
@@ -175,11 +178,11 @@ function makeTestMarket(
   return {
     symbol,
     displayName: symbol,
-    category: isXau ? 'Metals' : 'Forex',
+    category: isCrypto ? 'Crypto' : isXau ? 'Metals' : 'Forex',
     bid,
     ask,
     point,
-    spreadPips: Number((spreadPoints / 10).toFixed(1)),
+    spreadPips: Number((isCrypto ? spreadPoints * point : spreadPoints / 10).toFixed(2)),
     spreadPoints,
     tickTime: overrides.tickTime ?? last?.time ?? 0,
     dayChange: 0,
@@ -188,10 +191,10 @@ function makeTestMarket(
     bias: 'Waiting',
     pipSize,
     decimals,
-    contractSize: isXau ? 100 : 100000,
-    volumeMin: 0.01,
+    contractSize: isCrypto ? 1 : isXau ? 100 : 100000,
+    volumeMin: isCrypto ? 0.001 : 0.01,
     volumeMax: 100,
-    volumeStep: 0.01,
+    volumeStep: isCrypto ? 0.001 : 0.01,
     tradable: true,
     enabled: true,
     candles: bars.map((b) => ({
@@ -380,7 +383,7 @@ test('Rejects signals when EMA200 trend, RSI[2] pullback, Session Filter, or Max
   });
   const eval26 = evaluateTrendPullbackForMarket(market26, sessionEnabledCfg, 500, 0.01);
   assert.equal(eval26.signal, null);
-  assert.match(eval26.reason, /MaxSpreadPoints/i);
+  assert.match(eval26.reason, /MaxSpread(Points)?/i);
 
   // 4. Configurable Session hours allow 08:45 when startHour = 8
   const customCfg = {
@@ -394,7 +397,7 @@ test('Rejects signals when EMA200 trend, RSI[2] pullback, Session Filter, or Max
   assert.equal(customEval.signal, 'BUY');
 });
 
-test('Preserves 0.01 fixed lots, Nearest Pivot SL / Pivot-RR TP, 6-symbol whitelist, and Equity Kill-Switch', () => {
+test('Preserves 0.01 fixed lots, Nearest Pivot SL / Pivot-RR TP, 8-symbol whitelist, and Equity Kill-Switch', () => {
   const valid = buildTrendPullbackScenario('BUY', { endHourUtc: 13, endMinuteUtc: 0 });
   const eurusd = makeTestMarket('EURUSDm', valid.bars, { spreadPoints: 10 });
   const evalRes = evaluateTrendPullbackForMarket(eurusd, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
@@ -412,12 +415,17 @@ test('Preserves 0.01 fixed lots, Nearest Pivot SL / Pivot-RR TP, 6-symbol whitel
     'AUDUSD',
     'USDCAD',
     'XAUUSD',
+    'BTCUSD',
+    'ETHUSD',
   ]);
 
-  // Non-approved instrument must never receive an entry signal
-  const btcusd = makeTestMarket('BTCUSDm', valid.bars, { spreadPoints: 10 });
-  const btcEval = evaluateTrendPullbackForMarket(btcusd, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
-  assert.equal(btcEval.signal, null);
+  // Non-approved instrument (e.g. BTCUSDT or USOILm) must never receive an entry signal
+  const usdt = makeTestMarket('BTCUSDT', valid.bars, { spreadPoints: 10 });
+  const usdtEval = evaluateTrendPullbackForMarket(usdt, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
+  assert.equal(usdtEval.signal, null);
+  const oil = makeTestMarket('USOILm', valid.bars, { spreadPoints: 10 });
+  const oilEval = evaluateTrendPullbackForMarket(oil, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
+  assert.equal(oilEval.signal, null);
 
   // Target Equity Goal Kill-Switch continues blocking auto-trade once reached
   const killRes = evaluateEquityKillSwitch(
@@ -588,14 +596,16 @@ function buildScaledInstrumentScenario(
   return bars;
 }
 
-test('Independently evaluates BUY and SELL signals & valid EMA200/RSI14/MACD across all 6 approved instruments and Exness suffixes', () => {
-  const instruments: Array<{ symbol: string; startBuy: number; startSell: number; scale: number; decimals: number }> = [
+test('Independently evaluates BUY and SELL signals & valid EMA200/RSI14/MACD across all 8 approved instruments including BTCUSDm & ETHUSDm', () => {
+  const instruments: Array<{ symbol: string; startBuy: number; startSell: number; scale: number; decimals: number; spreadPoints?: number }> = [
     { symbol: 'EURUSDm', startBuy: 1.08, startSell: 1.25, scale: 0.001, decimals: 5 },
     { symbol: 'USDJPY.m', startBuy: 142.0, startSell: 162.0, scale: 0.1, decimals: 3 },
     { symbol: 'GBPUSD_m', startBuy: 1.22, startSell: 1.38, scale: 0.001, decimals: 5 },
     { symbol: 'AUDUSDpro', startBuy: 0.62, startSell: 0.72, scale: 0.0008, decimals: 5 },
     { symbol: 'USDCADc', startBuy: 1.32, startSell: 1.48, scale: 0.001, decimals: 5 },
     { symbol: 'XAUUSDraw', startBuy: 2450.0, startSell: 2950.0, scale: 1.0, decimals: 2 },
+    { symbol: 'BTCUSDm', startBuy: 92000.0, startSell: 102000.0, scale: 80.0, decimals: 2, spreadPoints: 1800 },
+    { symbol: 'ETHUSD.r', startBuy: 3100.0, startSell: 3750.0, scale: 4.5, decimals: 2, spreadPoints: 120 },
   ];
 
   for (const inst of instruments) {
@@ -605,7 +615,7 @@ test('Independently evaluates BUY and SELL signals & valid EMA200/RSI14/MACD acr
       decimals: inst.decimals,
       hour: 2,
     });
-    const buyMkt = makeTestMarket(inst.symbol, buyBars, { spreadPoints: 14 });
+    const buyMkt = makeTestMarket(inst.symbol, buyBars, { spreadPoints: inst.spreadPoints ?? 14 });
     const buyEval = evaluateTrendPullbackForMarket(buyMkt, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
     assert.equal(buyEval.signal, 'BUY', `Expected BUY signal on ${inst.symbol}, got reason: ${buyEval.reason}`);
     assert.equal(buyEval.lots, 0.01);
@@ -617,11 +627,34 @@ test('Independently evaluates BUY and SELL signals & valid EMA200/RSI14/MACD acr
       decimals: inst.decimals,
       hour: 22,
     });
-    const sellMkt = makeTestMarket(inst.symbol, sellBars, { spreadPoints: 14 });
+    const sellMkt = makeTestMarket(inst.symbol, sellBars, { spreadPoints: inst.spreadPoints ?? 14 });
     const sellEval = evaluateTrendPullbackForMarket(sellMkt, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
     assert.equal(sellEval.signal, 'SELL', `Expected SELL signal on ${inst.symbol}, got reason: ${sellEval.reason}`);
     assert.equal(sellEval.lots, 0.01);
   }
+
+  // Forex retains exact maxSpreadPoints=25 while Crypto scales proportionally by spot/point
+  const fxSample = makeTestMarket('EURUSDm', buildScaledInstrumentScenario('EURUSDm', 'BUY', { scale: 0.001, startPrice: 1.08, decimals: 5 }), { spreadPoints: 12 });
+  assert.equal(
+    resolveEffectiveMaxSpreadPoints(DEFAULT_TREND_PULLBACK_CONFIG, {
+      symbol: fxSample.symbol,
+      category: fxSample.category,
+      point: fxSample.point,
+      decimals: fxSample.decimals,
+      referencePrice: fxSample.bid,
+    }),
+    25
+  );
+  const btcSample = makeTestMarket('BTCUSDm', buildScaledInstrumentScenario('BTCUSDm', 'BUY', { scale: 80.0, startPrice: 92000.0, decimals: 2 }), { spreadPoints: 1800 });
+  assert.ok(
+    resolveEffectiveMaxSpreadPoints(DEFAULT_TREND_PULLBACK_CONFIG, {
+      symbol: btcSample.symbol,
+      category: btcSample.category,
+      point: btcSample.point,
+      decimals: btcSample.decimals,
+      referencePrice: btcSample.bid,
+    }) > 5000
+  );
 });
 
 test('Broker server time handles UTC+0 (Exness) vs GMT+2/+3 offsets cleanly and resolves stale tick fallback via bridge clock', () => {
@@ -874,5 +907,22 @@ test('Trades all open market hours outside 09:00-18:00 and automatically stops e
     assert.equal(closedDiag[0].signal, null);
     assert.equal(closedDiag[0].sessionStatus, 'UNRESTRICTED');
   }
+
+  // Distinct unavailable / quote-pending / MarketWatch / trading-disabled reasons surface explicitly
+  const diagExtra = buildTrendPullbackDiagnostics({
+    markets: [
+      makeTestMarket('BTCUSD', [], { tradable: false, availabilityStatus: 'MISSING', untradableReason: 'Symbol unavailable on MT5' }),
+      makeTestMarket('ETHUSDm', [], { tradable: false, quotePending: true, availabilityStatus: 'WAITING_QUOTE', untradableReason: 'Waiting for initial quote' }),
+      makeTestMarket('AUDUSDm', [], { tradable: false, availabilityStatus: 'SELECT_FAILED', untradableReason: 'MarketWatch selection failed' }),
+      makeTestMarket('USDCADm', [], { tradable: false, availabilityStatus: 'TRADING_DISABLED', untradableReason: 'Trading disabled by broker' }),
+    ],
+    config: DEFAULT_TREND_PULLBACK_CONFIG,
+    openTrades: [],
+    maxOpenTrades: 2,
+  });
+  assert.equal(diagExtra[0].statusCode, 'UNAVAILABLE');
+  assert.equal(diagExtra[1].statusCode, 'WAITING FOR QUOTE');
+  assert.equal(diagExtra[2].statusCode, 'MARKETWATCH FAILED');
+  assert.equal(diagExtra[3].statusCode, 'TRADING DISABLED');
 });
 

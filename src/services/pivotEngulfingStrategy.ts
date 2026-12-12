@@ -258,8 +258,30 @@ export const DEFAULT_USDJPY_COST_SPEC: TradingCostSpec = {
   referenceLots: 0.1,
 };
 
+export const DEFAULT_BTCUSD_COST_SPEC: TradingCostSpec = {
+  pipSize: 1.0,
+  decimals: 2,
+  contractSize: 1,
+  spreadPips: 18.0,
+  slippagePipsPerSide: 1.5,
+  commissionPerLotRoundTrip: 7.0,
+  referenceLots: 0.01,
+};
+
+export const DEFAULT_ETHUSD_COST_SPEC: TradingCostSpec = {
+  pipSize: 1.0,
+  decimals: 2,
+  contractSize: 1,
+  spreadPips: 2.0,
+  slippagePipsPerSide: 0.3,
+  commissionPerLotRoundTrip: 7.0,
+  referenceLots: 0.01,
+};
+
 export function resolveDefaultCostSpec(symbol?: string): TradingCostSpec {
   const base = symbol ? resolveApprovedInstrumentBase(symbol) : null;
+  if (base === 'BTCUSD') return { ...DEFAULT_BTCUSD_COST_SPEC };
+  if (base === 'ETHUSD') return { ...DEFAULT_ETHUSD_COST_SPEC };
   if (base === 'USDJPY') return { ...DEFAULT_USDJPY_COST_SPEC };
   if (base === 'EURUSD' || base === 'GBPUSD' || base === 'AUDUSD' || base === 'USDCAD') {
     return { ...DEFAULT_EURUSD_COST_SPEC };
@@ -530,7 +552,7 @@ export function validatePivotEngulfingConfig(raw: unknown): PivotEngulfingValida
       );
       if (cleaned.length === 0) {
         errors.tradingSymbols =
-          'Select at least one approved trading symbol (EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD)';
+          'Select at least one approved trading symbol (EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD, BTCUSD, ETHUSD)';
         tradingSymbols = [];
       } else {
         tradingSymbols = cleaned;

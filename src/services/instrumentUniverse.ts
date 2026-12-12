@@ -1,4 +1,4 @@
-import { MarketSymbol } from '../types/trading';
+import { MarketSymbol, SymbolAvailabilityStatus } from '../types/trading';
 
 export const APPROVED_INSTRUMENT_BASES = [
   'EURUSD',
@@ -7,6 +7,8 @@ export const APPROVED_INSTRUMENT_BASES = [
   'AUDUSD',
   'USDCAD',
   'XAUUSD',
+  'BTCUSD',
+  'ETHUSD',
 ] as const;
 
 export type ApprovedInstrumentBase = (typeof APPROVED_INSTRUMENT_BASES)[number];
@@ -15,7 +17,7 @@ export interface InstrumentMetadata {
   base: ApprovedInstrumentBase;
   defaultSymbol: string;
   displayName: string;
-  category: 'Forex' | 'Metals';
+  category: 'Forex' | 'Metals' | 'Crypto';
   decimals: number;
   pipSize: number;
   contractSize: number;
@@ -83,51 +85,96 @@ export const APPROVED_INSTRUMENT_METADATA: Record<ApprovedInstrumentBase, Instru
     contractSize: 100,
     defaultSpreadPips: 2.0,
   },
+  BTCUSD: {
+    base: 'BTCUSD',
+    defaultSymbol: 'BTCUSDm',
+    displayName: 'Bitcoin / US Dollar',
+    category: 'Crypto',
+    decimals: 2,
+    pipSize: 1.0,
+    contractSize: 1,
+    defaultSpreadPips: 18.0,
+  },
+  ETHUSD: {
+    base: 'ETHUSD',
+    defaultSymbol: 'ETHUSDm',
+    displayName: 'Ethereum / US Dollar',
+    category: 'Crypto',
+    decimals: 2,
+    pipSize: 1.0,
+    contractSize: 1,
+    defaultSpreadPips: 2.0,
+  },
 };
 
 export const DEFAULT_APPROVED_BROKER_SYMBOLS: readonly string[] = APPROVED_INSTRUMENT_BASES.map(
   (base) => APPROVED_INSTRUMENT_METADATA[base].defaultSymbol
 );
 
-/**
- * Strips known broker/MT5 suffixes (e.g. `m`, `c`, `r`, `z`, `.m`, `_m`, `pro`, `raw`, `ecn`, `.a`, `+`, `#`)
- * cleanly without stripping base currency characters.
- */
-export function canonicalInstrumentBase(rawSymbol: string): string {
+const APPROVED_SUFFIX_RE =
+  /^(?:\.|[._-]?(?:M|C|R|Z|A|B|E|I|S|P|F|K|V|X|PRO|RAW|ECN|STD|CENT|MINI|MICRO|ZERO|PRIME|VIP|CASH|CFD|\d+)(?:\.[A-Z0-9]+)?|#|\+)$/i;
+
+const SPLIT_PAIR_RE = /^([A-Z]{3})[/-]?([A-Z]{3})(.*)$/;
+
+function splitApprovedBaseAndSuffix(
+  rawSymbol: string
+): { base: ApprovedInstrumentBase; suffix: string } | null {
   const cleaned = rawSymbol.trim().toUpperCase();
-  if (!cleaned) return '';
+  if (!cleaned) return null;
 
   for (const base of APPROVED_INSTRUMENT_BASES) {
-    if (cleaned === base) return base;
-  }
-
-  // Exact prefix followed purely by non-cross suffix characters (no trailing pair codes like JPY/GBP)
-  for (const base of APPROVED_INSTRUMENT_BASES) {
+    if (cleaned === base) {
+      return { base, suffix: '' };
+    }
     if (cleaned.startsWith(base)) {
       const rest = cleaned.slice(base.length);
-      if (
-        /^([._-]?(M|C|R|Z|A|B|E|I|S|P|PRO|RAW|ECN|STD|CENT|MINI|MICRO|ZERO|PRIME|#|\+|\d+))$/i.test(
-          rest
-        )
-      ) {
-        return base;
+      if (APPROVED_SUFFIX_RE.test(rest)) {
+        return { base, suffix: rest };
       }
     }
   }
 
+  const m = SPLIT_PAIR_RE.exec(cleaned);
+  if (m) {
+    const joined = `${m[1]}${m[2]}`;
+    const rest = m[3] || '';
+    if (
+      (APPROVED_INSTRUMENT_BASES as readonly string[]).includes(joined) &&
+      (rest === '' || APPROVED_SUFFIX_RE.test(rest))
+    ) {
+      return { base: joined as ApprovedInstrumentBase, suffix: rest };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Strips known broker/MT5 suffixes (e.g. `m`, `c`, `r`, `z`, `.`, `.m`, `_m`, `pro`, `raw`, `ecn`, `.a`, `+`, `#`)
+ * and slash/dash separators (`BTC/USD`, `ETH-USD`) cleanly without stripping base currency characters.
+ */
+export function canonicalInstrumentBase(rawSymbol: string): string {
+  const split = splitApprovedBaseAndSuffix(rawSymbol);
+  if (split) return split.base;
+  const cleaned = rawSymbol.trim().toUpperCase();
+  if (!cleaned) return '';
   return cleaned.replace(/([._-]?(M|C|R|Z))$/i, '');
 }
 
 export function resolveApprovedInstrumentBase(rawSymbol: string): ApprovedInstrumentBase | null {
-  const base = canonicalInstrumentBase(rawSymbol);
-  if ((APPROVED_INSTRUMENT_BASES as readonly string[]).includes(base)) {
-    return base as ApprovedInstrumentBase;
-  }
-  return null;
+  const split = splitApprovedBaseAndSuffix(rawSymbol);
+  return split ? split.base : null;
 }
 
 export function isApprovedInstrumentSymbol(rawSymbol: string): boolean {
   return resolveApprovedInstrumentBase(rawSymbol) !== null;
+}
+
+export function isCryptoInstrumentSymbol(rawSymbol: string): boolean {
+  const base = resolveApprovedInstrumentBase(rawSymbol);
+  if (base === 'BTCUSD' || base === 'ETHUSD') return true;
+  const upper = rawSymbol.trim().toUpperCase();
+  return upper.includes('BTC') || upper.includes('ETH');
 }
 
 export function symbolsMatchCanonical(a: string, b: string): boolean {
@@ -154,7 +201,8 @@ export function normalizeApprovedSymbolList(symbols: readonly string[]): string[
 }
 
 function suffixRank(symbolName: string, base: ApprovedInstrumentBase, preferredSuffix?: string): number {
-  const rest = symbolName.toUpperCase().slice(base.length);
+  const split = splitApprovedBaseAndSuffix(symbolName);
+  const rest = split ? split.suffix : symbolName.toUpperCase().slice(base.length);
   if (preferredSuffix && rest.toLowerCase() === preferredSuffix.toLowerCase()) return 0;
   const order = [
     '.M',
@@ -164,6 +212,7 @@ function suffixRank(symbolName: string, base: ApprovedInstrumentBase, preferredS
     'C',
     'R',
     'Z',
+    '.',
     '.C',
     '.R',
     '.Z',
@@ -173,6 +222,9 @@ function suffixRank(symbolName: string, base: ApprovedInstrumentBase, preferredS
     '.I',
     '.S',
     '.P',
+    '.F',
+    '.V',
+    '.X',
     'PRO',
     '.PRO',
     '_PRO',
@@ -190,28 +242,117 @@ function suffixRank(symbolName: string, base: ApprovedInstrumentBase, preferredS
     'MICRO',
     '.MICRO',
     'MINI',
+    'CASH',
+    '.CASH',
+    'VIP',
     '+',
     '#',
   ];
   const idx = order.indexOf(rest);
   if (idx !== -1) return idx + 1;
-  return 45 + rest.length;
+  return 55 + rest.length;
 }
 
 export function inferPreferredSuffix(liveSymbols: readonly MarketSymbol[], preferredSymbol?: string): string {
   if (preferredSymbol) {
-    const prefBase = resolveApprovedInstrumentBase(preferredSymbol);
-    if (prefBase) {
-      return preferredSymbol.trim().slice(prefBase.length);
+    const split = splitApprovedBaseAndSuffix(preferredSymbol);
+    if (split) {
+      return split.suffix;
     }
   }
   for (const sym of liveSymbols) {
-    const base = resolveApprovedInstrumentBase(sym.symbol);
-    if (base) {
-      return sym.symbol.trim().slice(base.length);
+    const split = splitApprovedBaseAndSuffix(sym.symbol);
+    if (split) {
+      return split.suffix;
     }
   }
   return 'm';
+}
+
+export interface MarketAvailabilityClassification {
+  status: SymbolAvailabilityStatus;
+  shortLabel: string;
+  detail: string;
+  available: boolean;
+  foundOnBroker: boolean;
+}
+
+export function classifyMarketAvailability(market: {
+  symbol: string;
+  tradable?: boolean;
+  quotePending?: boolean;
+  untradableReason?: string | null;
+  availabilityStatus?: SymbolAvailabilityStatus;
+}): MarketAvailabilityClassification {
+  const reason = market.untradableReason || '';
+  if (market.availabilityStatus === 'MISSING' || reason.startsWith('Unavailable:')) {
+    return {
+      status: 'MISSING',
+      shortLabel: 'Not on MT5',
+      detail: reason || `${market.symbol} not found on connected MT5 terminal`,
+      available: false,
+      foundOnBroker: false,
+    };
+  }
+  if (
+    market.availabilityStatus === 'SELECT_FAILED' ||
+    /MarketWatch selection failed|symbol_select/i.test(reason)
+  ) {
+    return {
+      status: 'SELECT_FAILED',
+      shortLabel: 'MW Blocked',
+      detail: reason || 'MarketWatch selection failed',
+      available: false,
+      foundOnBroker: true,
+    };
+  }
+  if (market.availabilityStatus === 'TRADING_DISABLED' || /Trading disabled/i.test(reason)) {
+    return {
+      status: 'TRADING_DISABLED',
+      shortLabel: 'Disabled',
+      detail: reason || 'Trading disabled on symbol by broker',
+      available: false,
+      foundOnBroker: true,
+    };
+  }
+  if (market.availabilityStatus === 'CLOSE_ONLY' || /Close-only/i.test(reason)) {
+    return {
+      status: 'CLOSE_ONLY',
+      shortLabel: 'Close-Only',
+      detail: reason || 'Close-only mode active',
+      available: false,
+      foundOnBroker: true,
+    };
+  }
+  if (
+    market.availabilityStatus === 'WAITING_QUOTE' ||
+    market.quotePending ||
+    /Waiting for initial quote/i.test(reason)
+  ) {
+    return {
+      status: 'WAITING_QUOTE',
+      shortLabel: 'Waiting Quote',
+      detail: reason || 'Waiting for initial quote after MarketWatch activation',
+      available: false,
+      foundOnBroker: true,
+    };
+  }
+  if (market.availabilityStatus === 'MARKET_CLOSED' || market.tradable === false) {
+    return {
+      status: 'MARKET_CLOSED',
+      shortLabel: 'Closed',
+      detail: reason || 'Market closed or no live quote',
+      available: false,
+      foundOnBroker: true,
+    };
+  }
+  return {
+    status: 'AVAILABLE',
+    shortLabel: 'Available',
+    detail: 'Connected & tradable on MT5',
+    available: true,
+    foundOnBroker: true,
+  };
 }
 
 export interface UniverseResolutionResult {
@@ -224,6 +365,7 @@ export function createUnavailableMarketPlaceholder(base: ApprovedInstrumentBase)
   const meta = APPROVED_INSTRUMENT_METADATA[base];
   return {
     symbol: meta.base,
+    canonicalBase: meta.base,
     displayName: meta.displayName,
     category: meta.category,
     decimals: meta.decimals,
@@ -237,6 +379,7 @@ export function createUnavailableMarketPlaceholder(base: ApprovedInstrumentBase)
     dayChange: 0,
     dayChangePct: 0,
     candles: [],
+    availabilityStatus: 'MISSING',
     tradable: false,
     untradableReason: `Unavailable: ${base} could not be resolved on connected MT5 account`,
     enabled: false,
@@ -244,8 +387,8 @@ export function createUnavailableMarketPlaceholder(base: ApprovedInstrumentBase)
 }
 
 /**
- * Restricts any live MT5 symbol payload strictly to the 6 approved instruments,
- * automatically resolving broker suffixes (e.g. `m`, `c`, `r`, `z`, plain) without
+ * Restricts any live MT5 symbol payload strictly to the 8 approved instruments,
+ * automatically resolving broker suffixes (e.g. `m`, `c`, `r`, `z`, `.r`, slash/dot, plain) without
  * substituting any other instrument when a pair is missing.
  */
 export function resolveUniverseFromLiveSymbols(
@@ -275,6 +418,9 @@ export function resolveUniverseFromLiveSymbols(
         const aTradable = a.tradable === false ? 1 : 0;
         const bTradable = b.tradable === false ? 1 : 0;
         if (aTradable !== bTradable) return aTradable - bTradable;
+        const aDisabled = /Trading disabled/i.test(a.untradableReason || '') ? 1 : 0;
+        const bDisabled = /Trading disabled/i.test(b.untradableReason || '') ? 1 : 0;
+        if (aDisabled !== bDisabled) return aDisabled - bDisabled;
         return suffixRank(a.symbol, base, preferredSuffix) - suffixRank(b.symbol, base, preferredSuffix);
       });
 
@@ -283,6 +429,7 @@ export function resolveUniverseFromLiveSymbols(
       resolvedByBase[base] = chosen;
       markets.push({
         ...chosen,
+        canonicalBase: base,
         enabled: !disabledCanonical.has(base),
       });
     } else {
@@ -305,17 +452,19 @@ export function buildPrioritySymbolRequests(preferredSymbol?: string): string[] 
     list.push(preferredSymbol.trim());
   }
   for (const base of APPROVED_INSTRUMENT_BASES) {
+    const slashBase = `${base.slice(0, 3)}/${base.slice(3)}`;
     list.push(
       `${base}m`,
       `${base}.m`,
       `${base}_m`,
       base,
+      `${base}c`,
       `${base}.r`,
       `${base}.a`,
       `${base}.i`,
-      `${base}c`,
       `${base}r`,
       `${base}z`,
+      `${base}.`,
       `${base}pro`,
       `${base}.pro`,
       `${base}raw`,
@@ -324,7 +473,8 @@ export function buildPrioritySymbolRequests(preferredSymbol?: string): string[] 
       `${base}.ecn`,
       `${base}micro`,
       `${base}+`,
-      `${base}#`
+      `${base}#`,
+      slashBase
     );
   }
   return Array.from(new Set(list));

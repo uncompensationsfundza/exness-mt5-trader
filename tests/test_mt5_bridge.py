@@ -1356,6 +1356,149 @@ class TestMT5Bridge(unittest.TestCase):
             self.assertEqual(code_auto, 200)
             self.assertEqual(auto_res["selected_path"], "")
 
+    def test_20_crypto_pairs_symbol_select_failures_and_disabled_fallback(self) -> None:
+        orig_syms = dict(self.mock_mt5.symbols)
+        orig_select = self.mock_mt5.symbol_select
+        orig_calc_margin = self.mock_mt5.order_calc_margin
+        try:
+            # Verify varied broker naming conventions for BTCUSD & ETHUSD while excluding BTCUSDT/ETHUSDT
+            self.mock_mt5.symbols["BTCUSDm"] = SimpleNamespace(
+                name="BTCUSDm",
+                description="Bitcoin vs US Dollar",
+                path="Crypto\\BTCUSDm",
+                digits=2,
+                point=0.01,
+                trade_tick_size=0.01,
+                trade_tick_value=0.01,
+                trade_tick_value_profit=0.01,
+                volume_min=0.001,
+                volume_max=20.0,
+                volume_step=0.001,
+                trade_contract_size=1.0,
+                trade_stops_level=50,
+                filling_mode=br.SYMBOL_FILLING_IOC,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=True,
+                bid=98500.00,
+                ask=98520.00,
+            )
+            self.mock_mt5.symbols["ETHUSD.r"] = SimpleNamespace(
+                name="ETHUSD.r",
+                description="Ethereum vs US Dollar Raw",
+                path="Crypto\\ETHUSD.r",
+                digits=2,
+                point=0.01,
+                trade_tick_size=0.01,
+                trade_tick_value=0.01,
+                trade_tick_value_profit=0.01,
+                volume_min=0.01,
+                volume_max=100.0,
+                volume_step=0.01,
+                trade_contract_size=1.0,
+                trade_stops_level=20,
+                filling_mode=br.SYMBOL_FILLING_IOC,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=False,
+                bid=3420.00,
+                ask=3422.50,
+            )
+            self.mock_mt5.symbols["BTCUSDT"] = SimpleNamespace(
+                name="BTCUSDT",
+                description="Bitcoin Tether (unapproved)",
+                path="Crypto\\BTCUSDT",
+                digits=2,
+                point=0.01,
+                trade_tick_size=0.01,
+                volume_min=0.001,
+                volume_max=20.0,
+                volume_step=0.001,
+                trade_contract_size=1.0,
+                trade_stops_level=0,
+                filling_mode=br.SYMBOL_FILLING_IOC,
+                trade_mode=br.SYMBOL_TRADE_MODE_FULL,
+                visible=True,
+                bid=98510.00,
+                ask=98530.00,
+            )
+
+            # Universal separator / trailing-dot suffix parser checks
+            self.assertEqual(br._canonical_approved_base("BTCUSD"), "BTCUSD")
+            self.assertEqual(br._canonical_approved_base("BTCUSDm"), "BTCUSD")
+            self.assertEqual(br._canonical_approved_base("BTCUSDc"), "BTCUSD")
+            self.assertEqual(br._canonical_approved_base("BTCUSD.r"), "BTCUSD")
+            self.assertEqual(br._canonical_approved_base("BTC/USD"), "BTCUSD")
+            self.assertEqual(br._canonical_approved_base("BTCUSD."), "BTCUSD")
+            self.assertEqual(br._canonical_approved_base("ETHUSD"), "ETHUSD")
+            self.assertEqual(br._canonical_approved_base("ETHUSDm"), "ETHUSD")
+            self.assertEqual(br._canonical_approved_base("ETHUSDc"), "ETHUSD")
+            self.assertEqual(br._canonical_approved_base("ETHUSD.r"), "ETHUSD")
+            self.assertEqual(br._canonical_approved_base("ETH/USD"), "ETHUSD")
+            # Never substitute Tether crosses
+            self.assertIsNone(br._canonical_approved_base("BTCUSDT"))
+            self.assertIsNone(br._canonical_approved_base("ETHUSDT"))
+
+            code_s, sym_data = self._req("/api/mt5/symbols?symbols=BTCUSDm,ETHUSDm")
+            self.assertEqual(code_s, 200)
+            by_sym = {s["symbol"]: s for s in sym_data["symbols"]}
+            self.assertIn("BTCUSDm", by_sym)
+            self.assertIn("ETHUSD.r", by_sym)
+            self.assertEqual(by_sym["BTCUSDm"]["pip_size"], 1.0)
+            self.assertEqual(by_sym["BTCUSDm"]["canonical_base"], "BTCUSD")
+            self.assertEqual(by_sym["BTCUSDm"]["availability_status"], "AVAILABLE")
+            self.assertEqual(by_sym["ETHUSD.r"]["pip_size"], 1.0)
+            self.assertEqual(by_sym["ETHUSD.r"]["availability_status"], "AVAILABLE")
+
+            # Micro crypto volume step (0.003 lots) must preserve 3 decimals instead of rounding to 0.00
+            self.mock_mt5.order_calc_margin = lambda action, symbol, vol, price: 25.0  # type: ignore[method-assign]
+            code_ord, res_ord = self._req(
+                "/api/mt5/order",
+                method="POST",
+                body={
+                    "symbol": "BTCUSD",  # resolves canonically to BTCUSDm
+                    "side": "BUY",
+                    "lots": 0.003,
+                    "sl_pips": 50,
+                    "tp_pips": 100,
+                    "expected_mode": "DEMO",
+                    "client_order_id": "btc-micro-003",
+                },
+            )
+            self.assertEqual(code_ord, 200)
+            self.assertEqual(res_ord["symbol"], "BTCUSDm")
+            self.assertAlmostEqual(res_ord["lots"], 0.003, places=4)
+            self.assertAlmostEqual(res_ord["sl"], 98470.00, places=2)
+            self.assertAlmostEqual(res_ord["tp"], 98620.00, places=2)
+
+            # Disabled exact match (`BTCUSD` disabled) falls back cleanly to active `BTCUSDm`
+            self.mock_mt5.symbols["BTCUSD"] = SimpleNamespace(
+                **{**vars(self.mock_mt5.symbols["BTCUSDm"]), "name": "BTCUSD", "trade_mode": br.SYMBOL_TRADE_MODE_DISABLED}
+            )
+            resolved_name = self.service._resolve_symbol_name("BTCUSD")
+            self.assertEqual(resolved_name, "BTCUSDm")
+
+            # symbol_select returning False surfaces explicit SELECT_FAILED diagnostic
+            self.mock_mt5.symbols["ETHUSD.r"].visible = False
+            self.mock_mt5.symbol_select = (  # type: ignore[method-assign]
+                lambda sym, enable: False if sym == "ETHUSD.r" else orig_select(sym, enable)
+            )
+            code_sel, sel_data = self._req("/api/mt5/symbols?symbols=ETHUSDm")
+            self.assertEqual(code_sel, 200)
+            eth_entry = [s for s in sel_data["symbols"] if s["symbol"] == "ETHUSD.r"][0]
+            self.assertFalse(eth_entry["tradable"])
+            self.assertEqual(eth_entry["availability_status"], "SELECT_FAILED")
+            self.assertIn("marketwatch", eth_entry["untradable_reason"].lower())
+
+            # When BTCUSD/BTCUSDm are absent and only BTCUSDT exists on MT5, never silently substitute BTCUSDT
+            self.mock_mt5.symbols.pop("BTCUSD", None)
+            self.mock_mt5.symbols.pop("BTCUSDm", None)
+            code_sub, _ = self._req("/api/mt5/candles?symbol=BTCUSDm&timeframe=M15&count=40")
+            self.assertEqual(code_sub, 404)
+        finally:
+            self.mock_mt5.symbols = orig_syms
+            self.mock_mt5.symbol_select = orig_select  # type: ignore[method-assign]
+            self.mock_mt5.order_calc_margin = orig_calc_margin  # type: ignore[method-assign]
+            self.mock_mt5.positions.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

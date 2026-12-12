@@ -433,12 +433,16 @@ APPROVED_BASES: Tuple[str, ...] = (
     "AUDUSD",
     "USDCAD",
     "XAUUSD",
+    "BTCUSD",
+    "ETHUSD",
 )
 
 _APPROVED_SUFFIX_RE = re.compile(
-    r"^[._-]?(?:M|C|R|Z|A|B|E|I|S|P|PRO|RAW|ECN|STD|CENT|MINI|MICRO|ZERO|PRIME|#|\+|\d+)$",
+    r"^(?:\.|[._-]?(?:M|C|R|Z|A|B|E|I|S|P|F|K|V|X|PRO|RAW|ECN|STD|CENT|MINI|MICRO|ZERO|PRIME|VIP|CASH|CFD|\d+)(?:\.[A-Z0-9]+)?|#|\+)$",
     re.IGNORECASE,
 )
+
+_SPLIT_PAIR_RE = re.compile(r"^([A-Z]{3})[/-]?([A-Z]{3})(.*)$")
 
 _SUFFIX_PRIORITY: Tuple[str, ...] = (
     ".M",
@@ -448,6 +452,7 @@ _SUFFIX_PRIORITY: Tuple[str, ...] = (
     "C",
     "R",
     "Z",
+    ".",
     ".C",
     ".R",
     ".Z",
@@ -460,6 +465,9 @@ _SUFFIX_PRIORITY: Tuple[str, ...] = (
     ".I",
     ".S",
     ".P",
+    ".F",
+    ".V",
+    ".X",
     "PRO",
     ".PRO",
     "_PRO",
@@ -478,27 +486,42 @@ _SUFFIX_PRIORITY: Tuple[str, ...] = (
     "MICRO",
     ".MICRO",
     "MINI",
+    "CASH",
+    ".CASH",
+    "VIP",
     "+",
     "#",
 )
 
 
-def _canonical_approved_base(raw_symbol: str) -> Optional[str]:
+def _split_approved_base_and_suffix(raw_symbol: str) -> Optional[Tuple[str, str]]:
     cleaned = str(raw_symbol or "").strip().upper()
     if not cleaned:
         return None
     for base in APPROVED_BASES:
         if cleaned == base:
-            return base
+            return base, ""
         if cleaned.startswith(base):
             rest = cleaned[len(base) :]
             if _APPROVED_SUFFIX_RE.match(rest):
-                return base
+                return base, rest
+    m = _SPLIT_PAIR_RE.match(cleaned)
+    if m:
+        joined = f"{m.group(1)}{m.group(2)}"
+        rest = m.group(3)
+        if joined in APPROVED_BASES and (not rest or _APPROVED_SUFFIX_RE.match(rest)):
+            return joined, rest
     return None
 
 
+def _canonical_approved_base(raw_symbol: str) -> Optional[str]:
+    split_res = _split_approved_base_and_suffix(raw_symbol)
+    return split_res[0] if split_res is not None else None
+
+
 def _suffix_sort_key(symbol_name: str, base: str, preferred_suffix: str = "") -> Tuple[int, int, str]:
-    rest = str(symbol_name or "").strip().upper()[len(base) :]
+    split_res = _split_approved_base_and_suffix(symbol_name)
+    rest = split_res[1] if split_res is not None else str(symbol_name or "").strip().upper()[len(base) :]
     pref = preferred_suffix.strip().upper()
     pref_rank = 0 if (pref and rest == pref) else 1
     if rest in _SUFFIX_PRIORITY:
@@ -506,7 +529,37 @@ def _suffix_sort_key(symbol_name: str, base: str, preferred_suffix: str = "") ->
     return (pref_rank, len(_SUFFIX_PRIORITY) + len(rest), rest)
 
 
-def _symbol_untradable_reason(sym: Any, quote_pending: bool = False) -> Optional[str]:
+def _resolve_pip_size(symbol: str, digits: int, point: float) -> float:
+    safe_point = float(point) if point and point > 0 else 0.00001
+    canon = _canonical_approved_base(symbol)
+    upper = str(symbol or "").upper()
+    if canon in ("BTCUSD", "ETHUSD") or "BTC" in upper or "ETH" in upper:
+        return safe_point if safe_point > 1.0 else 1.0
+    if canon == "XAUUSD" or "XAU" in upper or "XAG" in upper:
+        if digits == 3:
+            return safe_point * 100.0
+        return safe_point * 10.0
+    if digits in (2, 4):
+        return safe_point
+    return safe_point * 10.0
+
+
+def _volume_precision(vol_step: float) -> int:
+    if not vol_step or vol_step <= 0:
+        return 2
+    formatted = f"{vol_step:.8f}".rstrip("0").rstrip(".")
+    if "." in formatted:
+        return min(6, max(2, len(formatted.split(".", 1)[1])))
+    return 2
+
+
+def _symbol_untradable_reason(
+    sym: Any,
+    quote_pending: bool = False,
+    select_failed: bool = False,
+) -> Optional[str]:
+    if select_failed:
+        return "MarketWatch selection failed (symbol_select returned false)"
     trade_mode = _attr(sym, "trade_mode", SYMBOL_TRADE_MODE_FULL)
     if trade_mode == SYMBOL_TRADE_MODE_DISABLED:
         return "Trading disabled on symbol"
@@ -519,6 +572,25 @@ def _symbol_untradable_reason(sym: Any, quote_pending: bool = False) -> Optional
             return "Waiting for initial quote after MarketWatch activation"
         return "Market closed or no live quote"
     return None
+
+
+def _symbol_availability_status(
+    sym: Any,
+    quote_pending: bool = False,
+    select_failed: bool = False,
+) -> str:
+    if select_failed:
+        return "SELECT_FAILED"
+    trade_mode = _attr(sym, "trade_mode", SYMBOL_TRADE_MODE_FULL)
+    if trade_mode == SYMBOL_TRADE_MODE_DISABLED:
+        return "TRADING_DISABLED"
+    if trade_mode == SYMBOL_TRADE_MODE_CLOSEONLY:
+        return "CLOSE_ONLY"
+    bid = float(_attr(sym, "bid", 0.0) or 0.0)
+    ask = float(_attr(sym, "ask", 0.0) or 0.0)
+    if bid <= 0.0 or ask <= 0.0:
+        return "WAITING_QUOTE" if quote_pending else "MARKET_CLOSED"
+    return "AVAILABLE"
 
 
 def _normalize_price(price: float, tick_size: float, digits: int) -> float:
@@ -605,6 +677,7 @@ class MT5BridgeService:
         self._idempotency_ttl_sec = idempotency_ttl_sec
         self._recent_orders: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._market_closed_until: Dict[str, Tuple[int, float]] = {}
+        self._newly_selected_at: Dict[str, float] = {}
         self._selected_terminal_path: str = (
             os.environ.get("MT5_TERMINAL_PATH", "").strip().strip('"')
             or _read_persisted_terminal_path()
@@ -910,27 +983,45 @@ class MT5BridgeService:
             "server_utc_offset_sec": snapped_offset,
         }
 
-    def _resolve_symbol_name(self, symbol: str, all_syms: Optional[List[Any]] = None) -> Optional[str]:
+    def _resolve_symbol_name(
+        self,
+        symbol: str,
+        all_syms: Optional[List[Any]] = None,
+        by_lower: Optional[Dict[str, str]] = None,
+        canon_groups: Optional[Dict[str, List[Any]]] = None,
+    ) -> Optional[str]:
         sym_info = self._mt5.symbol_info(symbol)
-        if sym_info is not None:
+        if sym_info is not None and _attr(sym_info, "trade_mode", SYMBOL_TRADE_MODE_FULL) != SYMBOL_TRADE_MODE_DISABLED:
             return str(_attr(sym_info, "name", symbol) or symbol)
-        syms = all_syms if all_syms is not None else (self._mt5.symbols_get() or [])
-        by_lower = {
-            str(_attr(s, "name", "")).lower(): str(_attr(s, "name", ""))
-            for s in syms
-            if _attr(s, "name", "")
-        }
-        if symbol.lower() in by_lower:
-            return by_lower[symbol.lower()]
 
-        canonical = _canonical_approved_base(symbol)
+        syms = all_syms if all_syms is not None else (self._mt5.symbols_get() or [])
+        lower_map = (
+            by_lower
+            if by_lower is not None
+            else {
+                str(_attr(s, "name", "")).lower(): str(_attr(s, "name", ""))
+                for s in syms
+                if _attr(s, "name", "")
+            }
+        )
+        exact_ci_name = lower_map.get(symbol.lower())
+        if exact_ci_name:
+            ci_info = sym_info if sym_info is not None else self._mt5.symbol_info(exact_ci_name)
+            if ci_info is not None and _attr(ci_info, "trade_mode", SYMBOL_TRADE_MODE_FULL) != SYMBOL_TRADE_MODE_DISABLED:
+                return exact_ci_name
+
+        split_res = _split_approved_base_and_suffix(symbol)
+        canonical = split_res[0] if split_res is not None else None
         if canonical is not None:
-            req_suffix = symbol.strip()[len(canonical) :]
-            candidates: List[Any] = []
-            for s in syms:
-                name = str(_attr(s, "name", ""))
-                if name and _canonical_approved_base(name) == canonical:
-                    candidates.append(s)
+            req_suffix = split_res[1] if split_res is not None else ""
+            if canon_groups is not None:
+                candidates = list(canon_groups.get(canonical, []))
+            else:
+                candidates = [
+                    s
+                    for s in syms
+                    if _attr(s, "name", "") and _canonical_approved_base(str(_attr(s, "name", ""))) == canonical
+                ]
             if candidates:
                 candidates.sort(
                     key=lambda s: (
@@ -939,12 +1030,26 @@ class MT5BridgeService:
                         *_suffix_sort_key(str(_attr(s, "name", "")), canonical, req_suffix),
                     )
                 )
+                best_name = str(_attr(candidates[0], "name", ""))
+                best_mode = _attr(candidates[0], "trade_mode", SYMBOL_TRADE_MODE_FULL)
+                if best_mode != SYMBOL_TRADE_MODE_DISABLED:
+                    return best_name
+            if exact_ci_name:
+                return exact_ci_name
+            if sym_info is not None:
+                return str(_attr(sym_info, "name", symbol) or symbol)
+            if candidates:
                 return str(_attr(candidates[0], "name", ""))
             return None
 
+        if sym_info is not None:
+            return str(_attr(sym_info, "name", symbol) or symbol)
+        if exact_ci_name:
+            return exact_ci_name
+
         base = symbol[:-1] if len(symbol) > 3 and symbol[-1] in ("m", "c", "r", "z") else symbol
         for cand in (base, f"{base}m", f"{base}c", f"{base}r", f"{base}z"):
-            matched = by_lower.get(cand.lower())
+            matched = lower_map.get(cand.lower())
             if matched:
                 return matched
         return None
@@ -959,25 +1064,43 @@ class MT5BridgeService:
             return 503, {"error": self._last_error or "MT5 not connected"}
         with self._lock:
             all_syms = self._mt5.symbols_get() or []
-            sym_by_name: Dict[str, Any] = {
-                str(_attr(s, "name", "")): s for s in all_syms if _attr(s, "name", "")
-            }
-            q = search.strip().lower()
+            sym_by_name: Dict[str, Any] = {}
+            by_lower: Dict[str, str] = {}
+            canon_groups: Dict[str, List[Any]] = {}
+            for s in all_syms:
+                s_name = str(_attr(s, "name", ""))
+                if not s_name:
+                    continue
+                sym_by_name[s_name] = s
+                by_lower[s_name.lower()] = s_name
+                s_canon = _canonical_approved_base(s_name)
+                if s_canon is not None:
+                    canon_groups.setdefault(s_canon, []).append(s)
 
+            q = search.strip().lower()
+            now_wall = time.time()
             ordered_syms: List[Any] = []
             seen_names: set[str] = set()
             newly_selected: set[str] = set()
+            select_failed: set[str] = set()
 
             def _enqueue_symbol(sym_obj: Any) -> None:
                 name = str(_attr(sym_obj, "name", ""))
                 if not name or name in seen_names:
                     return
                 if not bool(_attr(sym_obj, "visible", True)):
-                    self._mt5.symbol_select(name, True)
-                    newly_selected.add(name)
+                    selected_ok = bool(self._mt5.symbol_select(name, True))
                     refreshed = self._mt5.symbol_info(name)
                     if refreshed is not None:
                         sym_obj = refreshed
+                    still_hidden = not bool(_attr(sym_obj, "visible", False))
+                    if not selected_ok and still_hidden:
+                        select_failed.add(name)
+                    else:
+                        newly_selected.add(name)
+                        self._newly_selected_at[name] = now_wall
+                elif name in self._newly_selected_at and (now_wall - self._newly_selected_at[name]) <= 8.0:
+                    newly_selected.add(name)
                 seen_names.add(name)
                 ordered_syms.append(sym_obj)
 
@@ -986,7 +1109,7 @@ class MT5BridgeService:
                     req_clean = req_sym.strip()
                     if not req_clean:
                         continue
-                    resolved = self._resolve_symbol_name(req_clean, all_syms)
+                    resolved = self._resolve_symbol_name(req_clean, all_syms, by_lower, canon_groups)
                     if not resolved or resolved in seen_names:
                         continue
                     sym_obj = sym_by_name.get(resolved) or self._mt5.symbol_info(resolved)
@@ -994,19 +1117,25 @@ class MT5BridgeService:
                         continue
                     _enqueue_symbol(sym_obj)
 
-            # Always ensure every available approved base (EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD)
-            # is discovered with any broker suffix (.m, _m, pro, raw, ecn, etc.) before limit truncation.
-            if not q:
+            # Always ensure every available approved base (Forex, Gold, BTCUSD, ETHUSD)
+            # is discovered with any broker suffix before applying limit truncation,
+            # unless the caller explicitly requested a smaller limit than the universe size.
+            if not q and int(limit) >= len(APPROVED_BASES):
                 for base in APPROVED_BASES:
                     if any(_canonical_approved_base(n) == base for n in seen_names):
                         continue
-                    resolved = self._resolve_symbol_name(base, all_syms)
+                    resolved = self._resolve_symbol_name(base, all_syms, by_lower, canon_groups)
                     if resolved and resolved not in seen_names:
                         sym_obj = sym_by_name.get(resolved) or self._mt5.symbol_info(resolved)
                         if sym_obj is not None:
                             _enqueue_symbol(sym_obj)
 
+            approved_count = len(ordered_syms)
+            effective_limit = max(int(limit), approved_count) if not q and int(limit) >= len(APPROVED_BASES) else int(limit)
+
             for s in all_syms:
+                if len(ordered_syms) >= effective_limit:
+                    break
                 name = str(_attr(s, "name", ""))
                 if not name or name in seen_names:
                     continue
@@ -1021,10 +1150,14 @@ class MT5BridgeService:
             tick_times: List[int] = []
             for s in ordered_syms:
                 name = str(_attr(s, "name", ""))
-                if not bool(_attr(s, "visible", True)):
-                    self._mt5.symbol_select(name, True)
-                    newly_selected.add(name)
+                if not bool(_attr(s, "visible", True)) and name not in select_failed:
+                    selected_ok = bool(self._mt5.symbol_select(name, True))
                     s = self._mt5.symbol_info(name) or s
+                    if not selected_ok and not bool(_attr(s, "visible", False)):
+                        select_failed.add(name)
+                    else:
+                        newly_selected.add(name)
+                        self._newly_selected_at[name] = time.time()
 
                 tick = self._mt5.symbol_info_tick(name)
                 tick_bid = float(_attr(tick, "bid", 0.0) or 0.0)
@@ -1038,10 +1171,11 @@ class MT5BridgeService:
                 if (
                     (bid <= 0.0 or ask <= 0.0)
                     and name in newly_selected
+                    and name not in select_failed
                     and _attr(s, "trade_mode", SYMBOL_TRADE_MODE_FULL) != SYMBOL_TRADE_MODE_DISABLED
                 ):
-                    for _ in range(3):
-                        time.sleep(0.05)
+                    for _ in range(5):
+                        time.sleep(0.06)
                         tick = self._mt5.symbol_info_tick(name)
                         s = self._mt5.symbol_info(name) or s
                         tick_bid = float(_attr(tick, "bid", 0.0) or 0.0)
@@ -1053,22 +1187,33 @@ class MT5BridgeService:
                         if bid > 0.0 and ask > 0.0:
                             break
 
+                if bid > 0.0 and ask > 0.0:
+                    self._newly_selected_at.pop(name, None)
+
                 tick_time = int(_attr(tick, "time", 0) or 0)
                 tick_time_msc = int(_attr(tick, "time_msc", 0) or 0)
                 if tick_time > 1_000_000_000:
                     tick_times.append(tick_time)
 
-                quote_pending = name in newly_selected and (bid <= 0.0 or ask <= 0.0)
+                quote_pending = (name in newly_selected) and (bid <= 0.0 or ask <= 0.0) and (name not in select_failed)
                 digits = int(_attr(s, "digits", 5) or 5)
                 point = float(_attr(s, "point", 0.00001) or 0.00001)
                 tick_size = float(_attr(s, "trade_tick_size", point) or point)
+                pip_size = _resolve_pip_size(name, digits, point)
+                sym_state_info = {
+                    "trade_mode": _attr(s, "trade_mode", SYMBOL_TRADE_MODE_FULL),
+                    "bid": bid,
+                    "ask": ask,
+                }
                 reason = _symbol_untradable_reason(
-                    {
-                        "trade_mode": _attr(s, "trade_mode", SYMBOL_TRADE_MODE_FULL),
-                        "bid": bid,
-                        "ask": ask,
-                    },
+                    sym_state_info,
                     quote_pending=quote_pending,
+                    select_failed=(name in select_failed),
+                )
+                availability_status = _symbol_availability_status(
+                    sym_state_info,
+                    quote_pending=quote_pending,
+                    select_failed=(name in select_failed),
                 )
 
                 closed_entry = self._market_closed_until.get(name)
@@ -1078,8 +1223,9 @@ class MT5BridgeService:
                         self._market_closed_until.pop(name, None)
                     elif reason is None:
                         reason = "Market closed (broker 10018)"
+                        availability_status = "MARKET_CLOSED"
 
-                spread_pips = round((ask - bid) / (point * 10.0), 1) if (point > 0 and ask >= bid) else 0.0
+                spread_pips = round((ask - bid) / pip_size, 1) if (pip_size > 0 and ask >= bid > 0.0) else 0.0
                 if point > 0 and ask >= bid > 0.0:
                     spread_points = int(round((ask - bid) / point))
                 else:
@@ -1100,10 +1246,12 @@ class MT5BridgeService:
                 results.append(
                     {
                         "symbol": name,
+                        "canonical_base": _canonical_approved_base(name),
                         "description": str(_attr(s, "description", name)),
                         "path": str(_attr(s, "path", "")),
                         "digits": digits,
                         "point": point,
+                        "pip_size": pip_size,
                         "tick_size": tick_size,
                         "tick_value": float(_attr(s, "trade_tick_value", 0.0) or 0.0),
                         "tick_value_profit": float(
@@ -1126,12 +1274,14 @@ class MT5BridgeService:
                         "trade_mode_label": _symbol_trade_mode_label(
                             _attr(s, "trade_mode", SYMBOL_TRADE_MODE_FULL)
                         ),
+                        "visible": bool(_attr(s, "visible", True)),
+                        "availability_status": availability_status,
                         "quote_pending": quote_pending,
                         "tradable": reason is None,
                         "untradable_reason": reason,
                     }
                 )
-                if len(results) >= limit:
+                if len(results) >= effective_limit:
                     break
 
             clock = self._detect_broker_server_clock(tick_times)
@@ -1147,6 +1297,7 @@ class MT5BridgeService:
                     ):
                         item["tradable"] = False
                         item["untradable_reason"] = "Market closed (no recent live quote)"
+                        item["availability_status"] = "MARKET_CLOSED"
 
             return 200, {
                 "total_available": len(all_syms),
@@ -1257,15 +1408,18 @@ class MT5BridgeService:
             positions: List[Dict[str, Any]] = []
             for p in raw:
                 p_type = int(_attr(p, "type", ORDER_TYPE_BUY))
+                p_sym = str(_attr(p, "symbol", ""))
+                p_sym_info = self._mt5.symbol_info(p_sym)
+                vol_prec = _volume_precision(float(_attr(p_sym_info, "volume_step", 0.01) or 0.01))
                 raw_profit = float(_attr(p, "profit", 0.0) or 0.0)
                 raw_swap = float(_attr(p, "swap", 0.0) or 0.0)
                 raw_commission = float(_attr(p, "commission", 0.0) or 0.0)
                 positions.append(
                     {
                         "ticket": int(_attr(p, "ticket", 0)),
-                        "symbol": str(_attr(p, "symbol", "")),
+                        "symbol": p_sym,
                         "type": "BUY" if p_type == ORDER_TYPE_BUY else "SELL",
-                        "lots": round(float(_attr(p, "volume", 0.0)), 2),
+                        "lots": round(float(_attr(p, "volume", 0.0)), vol_prec),
                         "entry_price": float(_attr(p, "price_open", 0.0)),
                         "current_price": float(_attr(p, "price_current", 0.0)),
                         "sl": float(_attr(p, "sl", 0.0)),
@@ -1293,12 +1447,15 @@ class MT5BridgeService:
                 if entry_type != 1:  # DEAL_ENTRY_OUT (closing deal)
                     continue
                 d_type = int(_attr(d, "type", ORDER_TYPE_BUY))
+                d_sym = str(_attr(d, "symbol", ""))
+                d_sym_info = self._mt5.symbol_info(d_sym)
+                vol_prec = _volume_precision(float(_attr(d_sym_info, "volume_step", 0.01) or 0.01))
                 closed.append(
                     {
                         "ticket": int(_attr(d, "position_id", _attr(d, "ticket", 0))),
-                        "symbol": str(_attr(d, "symbol", "")),
+                        "symbol": d_sym,
                         "type": "SELL" if d_type == ORDER_TYPE_BUY else "BUY",
-                        "lots": round(float(_attr(d, "volume", 0.0)), 2),
+                        "lots": round(float(_attr(d, "volume", 0.0)), vol_prec),
                         "price": float(_attr(d, "price", 0.0)),
                         "profit": round(float(_attr(d, "profit", 0.0)), 2),
                         "time": int(_attr(d, "time", 0)),
@@ -1370,12 +1527,17 @@ class MT5BridgeService:
                 return 403, {"error": "AutoTrading or account trading is disabled in MT5 terminal"}
 
             # 3. Symbol validation & MarketWatch activation
-            sym = self._mt5.symbol_info(symbol)
+            resolved_symbol = self._resolve_symbol_name(symbol) or symbol
+            sym = self._mt5.symbol_info(resolved_symbol)
             if sym is None:
                 return 404, {"error": f"Symbol {symbol} does not exist in connected MT5 terminal"}
+            symbol = resolved_symbol
+            select_failed = False
             if not bool(_attr(sym, "visible", True)):
-                self._mt5.symbol_select(symbol, True)
-                sym = self._mt5.symbol_info(symbol)
+                selected_ok = bool(self._mt5.symbol_select(symbol, True))
+                sym = self._mt5.symbol_info(symbol) or sym
+                if not selected_ok and not bool(_attr(sym, "visible", False)):
+                    select_failed = True
 
             tick = self._mt5.symbol_info_tick(symbol)
             bid = float(_attr(tick, "bid", _attr(sym, "bid", 0.0)) or 0.0)
@@ -1385,7 +1547,8 @@ class MT5BridgeService:
                     "trade_mode": _attr(sym, "trade_mode", SYMBOL_TRADE_MODE_FULL),
                     "bid": bid,
                     "ask": ask,
-                }
+                },
+                select_failed=select_failed,
             )
             if reason:
                 return 400, {"error": f"Symbol {symbol} cannot be traded: {reason}"}
@@ -1394,7 +1557,8 @@ class MT5BridgeService:
             vol_min = float(_attr(sym, "volume_min", 0.01) or 0.01)
             vol_max = float(_attr(sym, "volume_max", 100.0) or 100.0)
             vol_step = float(_attr(sym, "volume_step", 0.01) or 0.01)
-            if volume < vol_min or volume > vol_max:
+            vol_precision = _volume_precision(vol_step)
+            if volume + 1e-9 < vol_min or volume - 1e-9 > vol_max:
                 return 400, {
                     "error": f"Invalid volume {volume}: allowed range is {vol_min} to {vol_max}",
                     "retcode": TRADE_RETCODE_INVALID_VOLUME,
@@ -1405,12 +1569,13 @@ class MT5BridgeService:
                     "error": f"Invalid volume {volume}: must align with volume step {vol_step}",
                     "retcode": TRADE_RETCODE_INVALID_VOLUME,
                 }
+            normalized_volume = round(step_units * vol_step, vol_precision)
 
             # 5. Price & SL/TP tick-size normalization
             digits = int(_attr(sym, "digits", 5) or 5)
             point = float(_attr(sym, "point", 0.00001) or 0.00001)
             tick_size = float(_attr(sym, "trade_tick_size", point) or point)
-            pip_size = point * 10.0
+            pip_size = _resolve_pip_size(symbol, digits, point)
             order_type = ORDER_TYPE_BUY if side == "BUY" else ORDER_TYPE_SELL
             raw_price = ask if side == "BUY" else bid
             price = _normalize_price(raw_price, tick_size, digits)
@@ -1433,12 +1598,12 @@ class MT5BridgeService:
             stops_level = int(_attr(sym, "trade_stops_level", 0) or 0)
             min_stop_dist = stops_level * point
             if min_stop_dist > 0:
-                if sl_val > 0 and abs(price - sl_val) < min_stop_dist:
+                if sl_val > 0 and abs(price - sl_val) + 1e-12 < min_stop_dist:
                     return 400, {
                         "error": f"Stop Loss too close to market (min {stops_level} points)",
                         "retcode": TRADE_RETCODE_INVALID_STOPS,
                     }
-                if tp_val > 0 and abs(price - tp_val) < min_stop_dist:
+                if tp_val > 0 and abs(price - tp_val) + 1e-12 < min_stop_dist:
                     return 400, {
                         "error": f"Take Profit too close to market (min {stops_level} points)",
                         "retcode": TRADE_RETCODE_INVALID_STOPS,
@@ -1446,7 +1611,7 @@ class MT5BridgeService:
 
             # 6. Margin validation
             free_margin = float(_attr(acct, "margin_free", 0.0) or 0.0)
-            req_margin = self._mt5.order_calc_margin(order_type, symbol, volume, price)
+            req_margin = self._mt5.order_calc_margin(order_type, symbol, normalized_volume, price)
             if req_margin is not None and float(req_margin) > free_margin:
                 return 400, {
                     "error": f"Insufficient free margin: required {float(req_margin):.2f}, available {free_margin:.2f}",
@@ -1458,7 +1623,7 @@ class MT5BridgeService:
             request = {
                 "action": TRADE_ACTION_DEAL,
                 "symbol": symbol,
-                "volume": round(volume, 2),
+                "volume": normalized_volume,
                 "type": order_type,
                 "price": price,
                 "sl": sl_val,
@@ -1501,7 +1666,7 @@ class MT5BridgeService:
             matched_pos = None
             for pos in verified_positions:
                 if int(_attr(pos, "ticket", 0)) == order_ticket or (
-                    abs(float(_attr(pos, "volume", 0.0)) - volume) < 1e-6
+                    abs(float(_attr(pos, "volume", 0.0)) - normalized_volume) < 1e-6
                 ):
                     matched_pos = pos
                     break
@@ -1523,7 +1688,7 @@ class MT5BridgeService:
                 "position_ticket": int(_attr(matched_pos, "ticket", order_ticket)),
                 "symbol": symbol,
                 "side": side,
-                "lots": round(float(_attr(matched_pos, "volume", volume)), 2),
+                "lots": round(float(_attr(matched_pos, "volume", normalized_volume)), vol_precision),
                 "entry_price": float(_attr(matched_pos, "price_open", _attr(result, "price", price))),
                 "sl": float(_attr(matched_pos, "sl", sl_val)),
                 "tp": float(_attr(matched_pos, "tp", tp_val)),
@@ -1534,7 +1699,7 @@ class MT5BridgeService:
                 self._recent_orders[client_order_id] = (now, exec_payload)
 
             self.logger.info(
-                "Verified %s %s %.2f lots @ %.5f (ticket=%s, mode=%s)",
+                "Verified %s %s %s lots @ %.5f (ticket=%s, mode=%s)",
                 side,
                 symbol,
                 exec_payload["lots"],
@@ -1689,6 +1854,7 @@ class MT5BridgeService:
             digits = int(_attr(sym, "digits", 5) or 5)
             point = float(_attr(sym, "point", 0.00001) or 0.00001)
             tick_size = float(_attr(sym, "trade_tick_size", point) or point)
+            vol_precision = _volume_precision(float(_attr(sym, "volume_step", 0.01) or 0.01))
 
             close_type = ORDER_TYPE_SELL if p_type == ORDER_TYPE_BUY else ORDER_TYPE_BUY
             raw_price = float(_attr(tick, "bid" if close_type == ORDER_TYPE_SELL else "ask", 0.0) or 0.0)
@@ -1698,7 +1864,7 @@ class MT5BridgeService:
                 "action": TRADE_ACTION_DEAL,
                 "position": ticket,
                 "symbol": symbol,
-                "volume": round(volume, 2),
+                "volume": round(volume, vol_precision),
                 "type": close_type,
                 "price": close_price,
                 "deviation": 20,

@@ -31,12 +31,13 @@ import {
   validateFastProfitProtectionConfig,
   validateSlTpSettings,
 } from '../services/riskProtection';
-import { isApprovedInstrumentSymbol } from '../services/instrumentUniverse';
+import { isApprovedInstrumentSymbol, symbolsMatchCanonical } from '../services/instrumentUniverse';
 
 export interface PersistedAppSettings {
   version: 1;
   updatedAt: string;
   unrestrictedMarketHoursMigrated?: boolean;
+  cryptoPairsMigrated?: boolean;
   mt5TerminalPath?: string;
   settings: TradingSettings;
   manualLots: number;
@@ -112,6 +113,7 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
     version: 1,
     updatedAt: '',
     unrestrictedMarketHoursMigrated: true,
+    cryptoPairsMigrated: true,
     mt5TerminalPath: '',
     settings: { ...DEFAULT_TRADING_SETTINGS },
     manualLots: 0.1,
@@ -474,6 +476,46 @@ export function validatePersistedSettings(raw: unknown): {
     migrated = true;
   }
 
+  const alreadyMigratedCrypto = raw.cryptoPairsMigrated === true;
+  if (!alreadyMigratedCrypto) {
+    const appendMissingCrypto = (list: string[]): { next: string[]; changed: boolean } => {
+      if (list.length === 0) return { next: list, changed: false };
+      const next = [...list];
+      let changed = false;
+      for (const cryptoDefault of ['BTCUSDm', 'ETHUSDm'] as const) {
+        if (!next.some((s) => symbolsMatchCanonical(s, cryptoDefault))) {
+          next.push(cryptoDefault);
+          changed = true;
+        }
+      }
+      return { next, changed };
+    };
+
+    if (isPlainObject(raw.trendPullback) && errors.every((e) => !e.startsWith('Invalid trendPullback.tradingSymbols'))) {
+      const resTp = appendMissingCrypto(trendPullback.tradingSymbols);
+      if (resTp.changed) {
+        trendPullback = {
+          ...trendPullback,
+          tradingSymbols: resTp.next,
+        };
+        migrated = true;
+      }
+    }
+    if (isPlainObject(raw.pivotEngulfing) && errors.every((e) => !e.startsWith('Invalid pivotEngulfing.tradingSymbols'))) {
+      const resPe = appendMissingCrypto(pivotEngulfing.tradingSymbols);
+      if (resPe.changed) {
+        pivotEngulfing = {
+          ...pivotEngulfing,
+          tradingSymbols: resPe.next,
+        };
+        migrated = true;
+      }
+    }
+    if (migrated) {
+      warnings.push('Added BTCUSDm and ETHUSDm to approved strategy trading symbols while preserving user settings');
+    }
+  }
+
   // Recognize whether the object actually held recognizable settings data
   const hasAnyRecognizedField =
     isPlainObject(raw.settings) ||
@@ -501,6 +543,7 @@ export function validatePersistedSettings(raw: unknown): {
       version: 1,
       updatedAt,
       unrestrictedMarketHoursMigrated: true,
+      cryptoPairsMigrated: true,
       mt5TerminalPath,
       settings: normalizedSettings,
       manualLots,
@@ -651,11 +694,14 @@ export function savePersistedSettings(
   fs.mkdirSync(dir, { recursive: true });
 
   // Deliberate writes through the current app/API preserve intentional Trend-Pullback settings
-  const inputWithMigrationFlag =
+  let inputWithMigrationFlags =
     input.unrestrictedMarketHoursMigrated === undefined
       ? { ...input, unrestrictedMarketHoursMigrated: true }
       : input;
-  const validated = validatePersistedSettings(inputWithMigrationFlag);
+  if (inputWithMigrationFlags.cryptoPairsMigrated === undefined) {
+    inputWithMigrationFlags = { ...inputWithMigrationFlags, cryptoPairsMigrated: true };
+  }
+  const validated = validatePersistedSettings(inputWithMigrationFlags);
   if (validated.errors.length > 0) {
     throw new Error(validated.errors.join('; '));
   }
@@ -665,6 +711,7 @@ export function savePersistedSettings(
     version: 1,
     updatedAt: savedAt,
     unrestrictedMarketHoursMigrated: true,
+    cryptoPairsMigrated: true,
   };
 
   // Back up existing valid settings.json before replacing

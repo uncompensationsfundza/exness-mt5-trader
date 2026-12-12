@@ -1,4 +1,5 @@
 import { MarketBias, MarketSymbol, OrderSide, TradingSettings } from '../types/trading';
+import { roundVolumeToStep } from './riskProtection';
 
 export interface StrategyEvaluation {
   symbol: string;
@@ -9,7 +10,7 @@ export interface StrategyEvaluation {
 }
 
 /**
- * Evaluates the existing Exness MT5 Trader strategy (Confluence, EMA Cross, Breakout, Scalping)
+ * Evaluates the existing MT5 Multi-Broker Trader strategy (Confluence, EMA Cross, Breakout, Scalping)
  * using real or simulated OHLC candles + EMA 200 and existing risk/filter settings.
  */
 export function evaluateMarketStrategy(
@@ -147,7 +148,7 @@ export function evaluateMarketStrategy(
 
 /**
  * Calculates a broker-compliant lot size from risk percentage, balance, and SL pips.
- * Uses MT5 tickValueProfit/tickValue when available so non-USD account currencies size accurately.
+ * Uses MT5 tickValueProfit/tickValue when available so non-USD accounts and crypto step sizes size accurately.
  */
 export function calculateCompliantLotSize(
   balance: number,
@@ -177,7 +178,7 @@ export function calculateCompliantLotSize(
       ? 10
       : market.category === 'Metals'
       ? 10
-      : 1;
+      : Math.max(1, market.contractSize || 1);
   const rawLots = riskAmount / Math.max(1, stopLossPips * pipValuePerLot);
 
   const minVol = market.volumeMin ?? 0.01;
@@ -185,7 +186,5 @@ export function calculateCompliantLotSize(
   const step = market.volumeStep ?? 0.01;
 
   const candidate = Number.isFinite(rawLots) && rawLots >= minVol ? rawLots : fallbackLots;
-  const clamped = Math.min(maxVol, Math.max(minVol, candidate));
-  const stepped = Math.round(clamped / step) * step;
-  return Number(Math.max(minVol, stepped).toFixed(2));
+  return roundVolumeToStep(candidate, minVol, maxVol, step);
 }

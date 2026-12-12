@@ -31,18 +31,21 @@ function statusBadgeStyle(code: TrendPullbackDiagnosticCode): string {
     case 'SIGNAL READY':
       return 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300';
     case 'WAITING FOR CANDLES':
+    case 'WAITING FOR QUOTE':
       return 'bg-amber-500/20 border-amber-400/50 text-amber-200';
     case 'SPREAD BLOCKED':
     case 'OUTSIDE SESSION':
     case 'EMA FILTER FAILED':
     case 'RSI FILTER FAILED':
     case 'COST / STRUCTURE FILTER':
+    case 'MARKETWATCH FAILED':
       return 'bg-rose-500/15 border-rose-400/50 text-rose-300';
     case 'MAX TRADES REACHED':
     case 'POSITION ALREADY OPEN':
       return 'bg-sky-500/15 border-sky-400/50 text-sky-300';
     case 'UNAVAILABLE':
     case 'MARKET CLOSED':
+    case 'TRADING DISABLED':
     case 'DISABLED':
       return 'bg-slate-700/50 border-slate-500/50 text-slate-300';
     case 'NO MACD CROSSOVER':
@@ -92,7 +95,7 @@ export const TrendPullbackDiagnosticsPanel: React.FC<TrendPullbackDiagnosticsPan
             Trend-Pullback Live Scanner Diagnostics ({readyCount}/{diagnostics.length} Ready)
           </h2>
           <span className="text-[10px] font-mono-num px-2 py-0.5 rounded bg-[#0d131d] border border-[#2b3950] text-slate-300">
-            {config.entryTimeframe} · EMA{config.emaPeriod} · RSI{config.rsiPeriod} · MACD({config.macdFastPeriod},{config.macdSlowPeriod},{config.macdSignalPeriod}) · MaxSpread {config.maxSpreadPoints}pts
+            {config.entryTimeframe} · EMA{config.emaPeriod} · RSI{config.rsiPeriod} · MACD({config.macdFastPeriod},{config.macdSlowPeriod},{config.macdSignalPeriod}) · FX/Gold MaxSpread {config.maxSpreadPoints}pts
           </span>
         </div>
 

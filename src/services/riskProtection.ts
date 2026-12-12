@@ -129,10 +129,34 @@ export function resolveSymbolPipSize(spec: SymbolStopSpec): number {
   if (typeof spec.pipSize === 'number' && Number.isFinite(spec.pipSize) && spec.pipSize > 0) {
     return spec.pipSize;
   }
-  if (spec.decimals === 4) {
+  const upper = String(spec.symbol || '').toUpperCase();
+  if (upper.includes('BTC') || upper.includes('ETH')) {
+    return spec.point > 1 ? spec.point : 1.0;
+  }
+  if (upper.includes('XAU') || upper.includes('XAG')) {
+    if (spec.decimals === 3) return spec.point * 100;
+    return spec.point * 10;
+  }
+  if (spec.decimals === 4 || (spec.decimals === 2 && upper.includes('JPY'))) {
     return spec.point;
   }
   return spec.point * 10;
+}
+
+export function roundVolumeToStep(
+  volume: number,
+  minVol = 0.01,
+  maxVol = 100,
+  step = 0.01
+): number {
+  const safeMin = minVol > 0 ? minVol : 0.01;
+  const safeMax = maxVol >= safeMin ? maxVol : safeMin;
+  const safeStep = step > 0 ? step : 0.01;
+  const clamped = Math.min(safeMax, Math.max(safeMin, volume));
+  const stepped = Math.round(clamped / safeStep) * safeStep;
+  const stepStr = safeStep.toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
+  const dec = stepStr.includes('.') ? Math.min(6, Math.max(2, stepStr.split('.')[1].length)) : 2;
+  return Number(Math.max(safeMin, Math.min(safeMax, stepped)).toFixed(dec));
 }
 
 export function normalizeBrokerPrice(price: number, tickSize: number, decimals: number): number {

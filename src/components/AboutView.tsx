@@ -29,7 +29,9 @@ export const AboutView: React.FC = () => {
           </div>
           <div>
             <div className="text-slate-400">Approved Markets</div>
-            <div className="text-white font-mono-num font-semibold mt-0.5">EURUSD · USDJPY · GBPUSD · AUDUSD · USDCAD · XAUUSD</div>
+            <div className="text-white font-mono-num font-semibold mt-0.5">
+              EURUSD · USDJPY · GBPUSD · AUDUSD · USDCAD · XAUUSD · BTCUSD · ETHUSD
+            </div>
           </div>
           <div>
             <div className="text-slate-400">Chart Engine</div>
@@ -65,7 +67,7 @@ export const AboutView: React.FC = () => {
           <div>
             <div className="font-semibold text-slate-100">Trend-Pullback Confluence &amp; Diagnostics</div>
             <p className="text-slate-400 mt-0.5">
-              Evaluates closed candles across all 6 approved pairs with live per-symbol readiness, broker tick values, and Broker Server Time telemetry.
+              Evaluates closed candles across all 8 approved pairs with live per-symbol readiness, broker tick values, and Broker Server Time telemetry.
             </p>
           </div>
         </div>

@@ -71,7 +71,9 @@ import {
   selectSymbolsForCandleRefresh,
 } from './services/multiSymbolScanner';
 import {
+  APPROVED_INSTRUMENT_BASES,
   buildPrioritySymbolRequests,
+  classifyMarketAvailability,
   isApprovedInstrumentSymbol,
   resolveApprovedInstrumentBase,
   resolveUniverseFromLiveSymbols,
@@ -233,7 +235,7 @@ function calcSimTradeProfit(trade: OpenTrade, market: MarketSymbol): number {
   if (market.category === 'Forex') {
     return Number(((priceDiff / market.pipSize) * trade.lots * 10).toFixed(2));
   }
-  return Number((priceDiff * trade.lots * 0.1).toFixed(2));
+  return Number((priceDiff * trade.lots * Math.max(1, market.contractSize || 1)).toFixed(2));
 }
 
 export function App() {
@@ -571,7 +573,7 @@ export function App() {
 
         const [acct, symResp, positions, history] = await Promise.all([
           client.getAccount(),
-          client.getSymbols(80, '', prioritySymbols),
+          client.getSymbols(120, '', prioritySymbols),
           client.getPositions(),
           client.getHistory(7),
         ]);
@@ -635,12 +637,24 @@ export function App() {
           }
         }
 
-        const unavailableKey = universe.unavailableBases.join(',');
+        const problemEntries = universe.markets
+          .map((m) => ({ symbol: m.symbol, diag: classifyMarketAvailability(m) }))
+          .filter(
+            (item) =>
+              item.diag.status === 'MISSING' ||
+              item.diag.status === 'SELECT_FAILED' ||
+              item.diag.status === 'TRADING_DISABLED'
+          );
+        const unavailableKey = problemEntries
+          .map((item) => `${item.symbol}:${item.diag.status}`)
+          .join(',');
         if (unavailableKey !== lastUnavailableKeyRef.current) {
           lastUnavailableKeyRef.current = unavailableKey;
-          if (universe.unavailableBases.length > 0) {
+          if (problemEntries.length > 0) {
             appendLog(
-              `Unavailable MT5 instruments (not substituted): ${universe.unavailableBases.join(', ')}`,
+              `Unavailable MT5 symbols: ${problemEntries
+                .map((item) => `${item.symbol} (${item.diag.detail})`)
+                .join('; ')}`,
               'warning',
               'info'
             );
@@ -1277,7 +1291,7 @@ export function App() {
 
       if (!isApprovedInstrumentSymbol(symbolName)) {
         appendLog(
-          `Order Rejected (${symbolName}): Restricted to EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD only`,
+          `Order Rejected (${symbolName}): Restricted to EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD, BTCUSD, ETHUSD only`,
           'error',
           'stop'
         );
@@ -1401,7 +1415,11 @@ export function App() {
 
       // Preview Simulation Mode execution using verified pip conversion (no silent SL/TP modification)
       const simPoint =
-        market.category === 'Forex' ? market.pipSize / 10 : Math.pow(10, -market.decimals);
+        market.point && market.point > 0
+          ? market.point
+          : market.category === 'Forex'
+          ? market.pipSize / 10
+          : Math.pow(10, -market.decimals);
       const stopCalc = calculateOrderStopsFromPips({
         side,
         bid: market.bid,
@@ -3424,16 +3442,17 @@ export function App() {
                     </div>
 
                     <div className="text-right text-[11px] text-slate-400 py-1">
-                      {totalAvailableSymbols}/6 Approved Markets {scannerEnabled ? 'Scanning...' : 'Paused'}
+                      {totalAvailableSymbols}/{APPROVED_INSTRUMENT_BASES.length} Approved Markets {scannerEnabled ? 'Scanning...' : 'Paused'}
                     </div>
 
-                    <div className="flex flex-col divide-y divide-[#1f293a] max-h-[168px] overflow-y-auto">
+                    <div className="flex flex-col divide-y divide-[#1f293a] max-h-[212px] overflow-y-auto">
                       {markets.map((m) => {
                         const isSelected = m.symbol === activeMarket.symbol;
                         const isBull = m.bias === 'Bullish';
                         const isBear = m.bias === 'Bearish';
                         const isDisabled = m.enabled === false || m.tradable === false;
-                        const isUnavailable = Boolean(m.untradableReason?.startsWith('Unavailable:'));
+                        const availability = classifyMarketAvailability(m);
+                        const isMissing = availability.status === 'MISSING' || availability.status === 'SELECT_FAILED';
                         return (
                           <div
                             key={m.symbol}
@@ -3450,7 +3469,7 @@ export function App() {
                               <span className="flex items-center gap-2 min-w-0">
                                 <span
                                   className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                                    isUnavailable
+                                    isMissing
                                       ? 'bg-rose-500/70'
                                       : isDisabled
                                       ? 'bg-slate-500'
@@ -3471,10 +3490,12 @@ export function App() {
                             <div className="flex items-center gap-2 shrink-0 font-mono-num">
                               <span className="text-slate-300">{m.confluenceScore}/9</span>
                               <span
-                                title={m.untradableReason || undefined}
-                                className={`font-sans font-semibold w-[74px] text-right ${
-                                  isUnavailable
+                                title={availability.detail}
+                                className={`font-sans font-semibold w-[84px] text-right ${
+                                  isMissing || availability.status === 'TRADING_DISABLED'
                                     ? 'text-rose-400'
+                                    : availability.status === 'WAITING_QUOTE'
+                                    ? 'text-amber-300'
                                     : isDisabled
                                     ? 'text-slate-500'
                                     : isBull
@@ -3485,9 +3506,7 @@ export function App() {
                                 }`}
                               >
                                 {m.tradable === false
-                                  ? isUnavailable
-                                    ? 'Unavailable'
-                                    : 'Closed'
+                                  ? availability.shortLabel
                                   : isBull
                                   ? 'Bullish ▲'
                                   : isBear
@@ -3507,6 +3526,31 @@ export function App() {
                         );
                       })}
                     </div>
+
+                    {(() => {
+                      const scannerIssues = markets
+                        .map((m) => ({ symbol: m.symbol, diag: classifyMarketAvailability(m) }))
+                        .filter(
+                          (item) =>
+                            item.diag.status === 'MISSING' ||
+                            item.diag.status === 'SELECT_FAILED' ||
+                            item.diag.status === 'TRADING_DISABLED'
+                        );
+                      if (dataSourceMode !== 'LIVE_MT5' || scannerIssues.length === 0) return null;
+                      return (
+                        <div
+                          title={scannerIssues.map((i) => `${i.symbol}: ${i.diag.detail}`).join(' | ')}
+                          className="mt-1.5 rounded border border-rose-500/35 bg-rose-950/25 px-2 py-1 text-[10px] text-rose-200 leading-snug"
+                        >
+                          <span className="font-semibold text-rose-300">Unavailable: </span>
+                          {scannerIssues
+                            .slice(0, 3)
+                            .map((i) => `${i.symbol} (${i.diag.shortLabel})`)
+                            .join(', ')}
+                          {scannerIssues.length > 3 ? ` +${scannerIssues.length - 3} more` : ''}
+                        </div>
+                      );
+                    })()}
                   </section>
                 </div>
 
@@ -3553,7 +3597,7 @@ export function App() {
                             onChange={(e) => updateSetting('symbolScope', e.target.value)}
                             className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
                           >
-                            <option value="Forex & Gold Only">Approved 6 Pairs</option>
+                            <option value="Forex & Gold Only">Approved {APPROVED_INSTRUMENT_BASES.length} Pairs</option>
                           </select>
                         </div>
 

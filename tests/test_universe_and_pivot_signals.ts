@@ -4,7 +4,9 @@ import { INITIAL_MARKETS } from '../src/data/initialMarketData';
 import {
   APPROVED_INSTRUMENT_BASES,
   buildPrioritySymbolRequests,
+  classifyMarketAvailability,
   isApprovedInstrumentSymbol,
+  isCryptoInstrumentSymbol,
   resolveApprovedInstrumentBase,
   resolveUniverseFromLiveSymbols,
   symbolsMatchCanonical,
@@ -19,6 +21,8 @@ import {
 import {
   DEFAULT_FAST_PROFIT_PROTECTION,
   evaluatePositionFastProfitProtection,
+  resolveSymbolPipSize,
+  roundVolumeToStep,
 } from '../src/services/riskProtection';
 import { calculateCompliantLotSize } from '../src/services/strategyEngine';
 import { MarketSymbol, OpenTrade } from '../src/types/trading';
@@ -147,15 +151,15 @@ function generateInstrumentM15Bars(
   return bars;
 }
 
-test('Task 1: restricts universe strictly to the 6 approved instruments and resolves broker suffixes cleanly without substitution', () => {
-  // INITIAL_MARKETS must hold strictly the 6 approved instruments
-  assert.equal(INITIAL_MARKETS.length, 6);
+test('Task 1: supports all 8 approved instruments including BTCUSDm & ETHUSDm and resolves broker suffixes cleanly without substitution', () => {
+  // INITIAL_MARKETS must hold all 8 approved instruments
+  assert.equal(INITIAL_MARKETS.length, 8);
   assert.deepEqual(
     INITIAL_MARKETS.map((m) => resolveApprovedInstrumentBase(m.symbol)),
     [...APPROVED_INSTRUMENT_BASES]
   );
 
-  // Suffix matching handles plain, m, c, r, z, .m, _m, pro, raw, ecn, + while rejecting non-approved crosses/crypto/oil
+  // Suffix matching handles plain, m, c, r, z, .m, _m, pro, raw, ecn, +, /, trailing dot while rejecting unapproved crosses
   assert.equal(resolveApprovedInstrumentBase('EURUSDm'), 'EURUSD');
   assert.equal(resolveApprovedInstrumentBase('EURUSD.m'), 'EURUSD');
   assert.equal(resolveApprovedInstrumentBase('EURUSD'), 'EURUSD');
@@ -167,18 +171,37 @@ test('Task 1: restricts universe strictly to the 6 approved instruments and reso
   assert.equal(resolveApprovedInstrumentBase('USDCADecn'), 'USDCAD');
   assert.equal(resolveApprovedInstrumentBase('XAUUSDz'), 'XAUUSD');
   assert.equal(resolveApprovedInstrumentBase('XAUUSD+'), 'XAUUSD');
-  assert.equal(isApprovedInstrumentSymbol('BTCUSDm'), false);
-  assert.equal(isApprovedInstrumentSymbol('ETHUSDm'), false);
+  assert.equal(resolveApprovedInstrumentBase('BTCUSD'), 'BTCUSD');
+  assert.equal(resolveApprovedInstrumentBase('BTCUSDm'), 'BTCUSD');
+  assert.equal(resolveApprovedInstrumentBase('BTCUSDc'), 'BTCUSD');
+  assert.equal(resolveApprovedInstrumentBase('BTCUSD.r'), 'BTCUSD');
+  assert.equal(resolveApprovedInstrumentBase('BTC/USD'), 'BTCUSD');
+  assert.equal(resolveApprovedInstrumentBase('BTCUSD.'), 'BTCUSD');
+  assert.equal(resolveApprovedInstrumentBase('ETHUSD'), 'ETHUSD');
+  assert.equal(resolveApprovedInstrumentBase('ETHUSDm'), 'ETHUSD');
+  assert.equal(resolveApprovedInstrumentBase('ETHUSDc'), 'ETHUSD');
+  assert.equal(resolveApprovedInstrumentBase('ETHUSD.r'), 'ETHUSD');
+  assert.equal(resolveApprovedInstrumentBase('ETH/USD'), 'ETHUSD');
+  assert.equal(isCryptoInstrumentSymbol('BTCUSDm'), true);
+  assert.equal(isCryptoInstrumentSymbol('ETHUSD.r'), true);
+  assert.equal(isCryptoInstrumentSymbol('EURUSDm'), false);
+  assert.equal(isApprovedInstrumentSymbol('BTCUSDm'), true);
+  assert.equal(isApprovedInstrumentSymbol('ETHUSDm'), true);
+  assert.equal(isApprovedInstrumentSymbol('BTCUSDT'), false);
+  assert.equal(isApprovedInstrumentSymbol('ETHUSDT'), false);
   assert.equal(isApprovedInstrumentSymbol('USOILm'), false);
   assert.equal(isApprovedInstrumentSymbol('EURGBP'), false);
   assert.equal(isApprovedInstrumentSymbol('EURUSDJPY'), false);
   assert.equal(symbolsMatchCanonical('EURUSDm', 'EURUSDc'), true);
-  assert.equal(symbolsMatchCanonical('EURUSDm', 'EURUSDpro'), true);
+  assert.equal(symbolsMatchCanonical('BTCUSDm', 'BTCUSD.r'), true);
+  assert.equal(symbolsMatchCanonical('ETHUSDm', 'ETHUSDc'), true);
   assert.equal(symbolsMatchCanonical('EURUSDm', 'GBPUSDm'), false);
 
-  // Simulated broker feed containing removed symbols + mixed suffixes + missing AUDUSD & USDCAD
+  // Simulated broker feed containing unapproved symbols + mixed suffixes + missing AUDUSD & USDCAD
   const mixedFeed: MarketSymbol[] = [
-    makeLiveSymbol({ symbol: 'BTCUSDm', category: 'Crypto', bid: 99000, ask: 99020 }),
+    makeLiveSymbol({ symbol: 'BTCUSD.r', category: 'Crypto', bid: 99000, ask: 99020 }),
+    makeLiveSymbol({ symbol: 'ETHUSDc', category: 'Crypto', bid: 3420, ask: 3422 }),
+    makeLiveSymbol({ symbol: 'BTCUSDT', category: 'Crypto', bid: 99010, ask: 99030 }),
     makeLiveSymbol({ symbol: 'USOILm', bid: 70.1, ask: 70.15 }),
     makeLiveSymbol({ symbol: 'EURGBPm', bid: 0.85, ask: 0.8502 }),
     makeLiveSymbol({ symbol: 'EURUSDc', bid: 1.167, ask: 1.1671 }),
@@ -188,49 +211,81 @@ test('Task 1: restricts universe strictly to the 6 approved instruments and reso
   ];
 
   const resolved = resolveUniverseFromLiveSymbols(mixedFeed, { preferredSymbol: 'XAUUSDc' });
-  assert.equal(resolved.markets.length, 6);
+  assert.equal(resolved.markets.length, 8);
   assert.deepEqual(
     resolved.markets.map((m) => m.symbol),
-    ['EURUSDc', 'USDJPYc', 'GBPUSD', 'AUDUSD', 'USDCAD', 'XAUUSDc']
+    ['EURUSDc', 'USDJPYc', 'GBPUSD', 'AUDUSD', 'USDCAD', 'XAUUSDc', 'BTCUSD.r', 'ETHUSDc']
   );
   assert.deepEqual(resolved.unavailableBases, ['AUDUSD', 'USDCAD']);
 
   const aud = resolved.markets.find((m) => m.symbol === 'AUDUSD');
   const cad = resolved.markets.find((m) => m.symbol === 'USDCAD');
-  assert.ok(aud && aud.tradable === false && aud.untradableReason?.includes('Unavailable'));
-  assert.ok(cad && cad.tradable === false && cad.untradableReason?.includes('Unavailable'));
-  // Never includes removed instruments
+  assert.ok(aud && aud.tradable === false && classifyMarketAvailability(aud).status === 'MISSING');
+  assert.ok(cad && cad.tradable === false && classifyMarketAvailability(cad).status === 'MISSING');
+  // Never includes unapproved instruments
   assert.equal(
-    resolved.markets.some((m) => ['BTCUSDm', 'USOILm', 'EURGBPm'].includes(m.symbol)),
+    resolved.markets.some((m) => ['BTCUSDT', 'USOILm', 'EURGBPm'].includes(m.symbol)),
     false
   );
 
-  // Priority request builder only asks MT5 for the 6 approved pairs
-  const priority = buildPrioritySymbolRequests('BTCUSDm');
-  assert.equal(priority.includes('BTCUSDm'), false);
-  assert.ok(priority.includes('EURUSDm') && priority.includes('USDJPYc') && priority.includes('XAUUSD'));
+  // Availability diagnostics distinguish MarketWatch, Trading Disabled, Waiting Quote, and Market Closed
+  assert.equal(
+    classifyMarketAvailability(
+      makeLiveSymbol({ symbol: 'EURUSDm', tradable: false, availabilityStatus: 'SELECT_FAILED' })
+    ).status,
+    'SELECT_FAILED'
+  );
+  assert.equal(
+    classifyMarketAvailability(
+      makeLiveSymbol({ symbol: 'EURUSDm', tradable: false, untradableReason: 'Trading disabled by broker' })
+    ).status,
+    'TRADING_DISABLED'
+  );
+  assert.equal(
+    classifyMarketAvailability(
+      makeLiveSymbol({ symbol: 'EURUSDm', tradable: false, quotePending: true })
+    ).status,
+    'WAITING_QUOTE'
+  );
+  assert.equal(
+    classifyMarketAvailability(
+      makeLiveSymbol({ symbol: 'EURUSDm', tradable: false, untradableReason: 'Market closed' })
+    ).status,
+    'MARKET_CLOSED'
+  );
+
+  // Priority request builder only asks MT5 for the 8 approved pairs
+  const priority = buildPrioritySymbolRequests('USOILm');
+  assert.equal(priority.includes('USOILm'), false);
+  assert.ok(
+    priority.includes('EURUSDm') &&
+      priority.includes('USDJPYc') &&
+      priority.includes('XAUUSD') &&
+      priority.includes('BTCUSDm') &&
+      priority.includes('ETHUSDm')
+  );
 });
 
 test('Task 1: unapproved symbols are blocked from new orders while open positions on removed instruments remain protected', () => {
   // Pivot Engulfing validator rejects lists with no approved instruments
   const badCfg = validatePivotEngulfingConfig({
     ...DEFAULT_PIVOT_ENGULFING_CONFIG,
-    tradingSymbols: ['BTCUSDm', 'USOILm'],
+    tradingSymbols: ['BTCUSDT', 'USOILm'],
   });
   assert.equal(badCfg.valid, false);
   assert.ok(badCfg.errors.tradingSymbols);
 
   // Strategy evaluation marks unapproved symbol non-executable
-  const btcBars = generateInstrumentM15Bars(160, 99000, 150, 2, 101);
-  const btcEval = evaluatePivotEngulfingStrategy(btcBars, DEFAULT_PIVOT_ENGULFING_CONFIG, undefined, {
-    symbol: 'BTCUSDm',
+  const oilBars = generateInstrumentM15Bars(160, 70.5, 0.45, 2, 101);
+  const oilEval = evaluatePivotEngulfingStrategy(oilBars, DEFAULT_PIVOT_ENGULFING_CONFIG, undefined, {
+    symbol: 'USOILm',
   });
-  assert.equal(btcEval.executableSignals.length, 0);
+  assert.equal(oilEval.executableSignals.length, 0);
 
-  // Existing open position on a removed instrument (e.g. BTCUSDm) still receives Fast Profit Protection
+  // Existing open position on a non-whitelist instrument (e.g. USOILm) still receives Fast Profit Protection
   const legacyOpenTrade: OpenTrade = {
     id: 901,
-    symbol: 'BTCUSDm',
+    symbol: 'USOILm',
     type: 'BUY',
     lots: 0.1,
     entryPrice: 99000,
@@ -269,7 +324,7 @@ test('Task 1: unapproved symbols are blocked from new orders while open position
   assert.equal(protDecision.action, 'CLOSE_QUICK_TP');
 });
 
-test('Task 2: Pivot Engulfing generates valid BUY and SELL signals across all 6 approved instruments and varying broker suffixes', () => {
+test('Task 2: Pivot Engulfing generates valid BUY and SELL signals across all 8 approved instruments and varying broker suffixes', () => {
   const specs: Array<{ symbol: string; start: number; atr: number; dec: number; seed: number }> = [
     { symbol: 'EURUSDm', start: 1.165, atr: 0.0012, dec: 5, seed: 11 },
     { symbol: 'USDJPYc', start: 150.2, atr: 0.18, dec: 3, seed: 22 },
@@ -277,6 +332,8 @@ test('Task 2: Pivot Engulfing generates valid BUY and SELL signals across all 6 
     { symbol: 'AUDUSDm', start: 0.643, atr: 0.0009, dec: 5, seed: 44 },
     { symbol: 'USDCAD.r', start: 1.408, atr: 0.0012, dec: 5, seed: 55 },
     { symbol: 'XAUUSDm', start: 2650.0, atr: 1.4, dec: 2, seed: 66 },
+    { symbol: 'BTCUSDm', start: 98500.0, atr: 140.0, dec: 2, seed: 77 },
+    { symbol: 'ETHUSD.r', start: 3420.0, atr: 12.0, dec: 2, seed: 88 },
   ];
 
   for (const s of specs) {
@@ -370,5 +427,10 @@ test('Universal multi-broker suffixes and non-USD account currency tickValueProf
   const lotsMicro = calculateCompliantLotSize(500, '1%', 25, microMarket, 0.1);
   assert.ok(lotsMicro >= 0.1);
   assert.equal(Math.round((lotsMicro / 0.1) * 1e6) % 1e6, 0);
+
+  // Crypto pip_size (1.0 per $1 move) & 0.001 micro lot step compliance
+  assert.equal(resolveSymbolPipSize({ symbol: 'BTCUSDm', decimals: 2, point: 0.01 }), 1.0);
+  assert.equal(resolveSymbolPipSize({ symbol: 'ETHUSD.r', decimals: 2, point: 0.01 }), 1.0);
+  assert.equal(roundVolumeToStep(0.0176, 0.001, 20, 0.001), 0.018);
 });
 

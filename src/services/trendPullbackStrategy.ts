@@ -12,12 +12,15 @@ import {
   TrendPullbackLotMode,
 } from '../types/trading';
 import {
+  classifyMarketAvailability,
   DEFAULT_APPROVED_BROKER_SYMBOLS,
   isApprovedInstrumentSymbol,
+  isCryptoInstrumentSymbol,
   normalizeApprovedSymbolList,
   resolveApprovedInstrumentBase,
   symbolsMatchCanonical,
 } from './instrumentUniverse';
+import { roundVolumeToStep } from './riskProtection';
 import {
   calculateAtrSeries,
   calculateCausalPivots,
@@ -413,7 +416,7 @@ export function validateTrendPullbackConfig(raw: unknown): TrendPullbackValidati
       );
       if (cleaned.length === 0) {
         errors.tradingSymbols =
-          'Select at least one approved trading symbol (EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD)';
+          'Select at least one approved trading symbol (EURUSD, USDJPY, GBPUSD, AUDUSD, USDCAD, XAUUSD, BTCUSD, ETHUSD)';
         tradingSymbols = [];
       } else {
         tradingSymbols = cleaned;
@@ -619,6 +622,44 @@ export function computeSymbolSpreadPoints(market: MarketSymbol): number {
     return Math.round((market.ask - market.bid) / point);
   }
   return Math.round(market.spreadPips * 10);
+}
+
+/**
+ * Resolves the effective MaxSpreadPoints limit per instrument:
+ * - Forex & Metals keep the exact user MaxSpreadPoints (default 25 points)
+ * - Crypto (BTCUSD, ETHUSD) scales proportionally to spot price & broker point size (~15 bps @ 25 pts)
+ *   so 2-digit BTC/ETH quotes are not falsely blocked by Forex micro-pip limits.
+ */
+export function resolveEffectiveMaxSpreadPoints(
+  config: Pick<TrendPullbackConfig, 'maxSpreadPoints'>,
+  opts: {
+    symbol?: string;
+    category?: MarketSymbol['category'];
+    point?: number;
+    decimals?: number;
+    referencePrice?: number;
+  }
+): number {
+  const baseLimit = config.maxSpreadPoints;
+  const isCrypto =
+    opts.category === 'Crypto' || (opts.symbol ? isCryptoInstrumentSymbol(opts.symbol) : false);
+  if (!isCrypto) {
+    return baseLimit;
+  }
+  const point =
+    opts.point && opts.point > 0
+      ? opts.point
+      : opts.decimals !== undefined && opts.decimals >= 0
+      ? Math.pow(10, -opts.decimals)
+      : 0.01;
+  const refPrice = opts.referencePrice && opts.referencePrice > 0 ? opts.referencePrice : 0;
+  const scaleFactor = Math.max(0.2, baseLimit / 25);
+  if (refPrice > 0) {
+    return Math.max(baseLimit, Math.round((refPrice * 0.0015 * scaleFactor) / point));
+  }
+  const canon = opts.symbol ? resolveApprovedInstrumentBase(opts.symbol) : null;
+  const fallbackDollars = canon === 'ETHUSD' ? 15 : 150;
+  return Math.max(baseLimit, Math.round((fallbackDollars * scaleFactor) / point));
 }
 
 /**
@@ -866,11 +907,16 @@ export function evaluateTrendPullbackStrategy(
       continue;
     }
 
-    // Spread Filter (MaxSpreadPoints = 25 by default)
+    // Spread Filter (25 points for Forex/Metals; proportional spot-bps limit for Crypto)
+    const effectiveMaxSpreadPoints = resolveEffectiveMaxSpreadPoints(config, {
+      symbol: options.symbol,
+      decimals: costSpec.decimals,
+      referencePrice: close1,
+    });
     if (
       config.enableSpreadFilter &&
       liveSpreadPoints !== null &&
-      liveSpreadPoints > config.maxSpreadPoints
+      liveSpreadPoints > effectiveMaxSpreadPoints
     ) {
       summary.rejectedSpread += 1;
       signals.push({
@@ -882,7 +928,7 @@ export function evaluateTrendPullbackStrategy(
         markerShape: 'GREY_TRIANGLE',
         markerColor: 'GREY',
         executable: false,
-        reason: `Blocked by Spread Filter: current spread ${liveSpreadPoints} pts exceeds MaxSpreadPoints (${config.maxSpreadPoints} pts).`,
+        reason: `Blocked by Spread Filter: current spread ${liveSpreadPoints} pts exceeds limit (${effectiveMaxSpreadPoints} pts).`,
         referenceEntryPrice: null,
         stopLoss: null,
         takeProfit: null,
@@ -1059,8 +1105,7 @@ export function evaluateTrendPullbackForMarket(
     const maxVol = market.volumeMax ?? 100;
     const step = market.volumeStep ?? 0.01;
     if (config.lotSizingMode === 'FIXED_LOTS') {
-      const target = Math.min(maxVol, Math.max(minVol, config.fixedLots));
-      return Number(Math.max(minVol, Math.round(target / step) * step).toFixed(2));
+      return roundVolumeToStep(config.fixedLots, minVol, maxVol, step);
     }
     const riskBudgetAcct = Math.max(0.5, (accountBalance * config.riskPerTradePct) / 100);
     const effectiveDist = riskDistPrice ?? slPipsVal * market.pipSize;
@@ -1088,8 +1133,7 @@ export function evaluateTrendPullbackForMarket(
     }
 
     const rawLots = riskPerLot > 0 ? riskBudgetAcct / riskPerLot : fallbackLots;
-    const clamped = Math.min(maxVol, Math.max(minVol, rawLots));
-    return Number(Math.max(minVol, Math.round(clamped / step) * step).toFixed(2));
+    return roundVolumeToStep(rawLots, minVol, maxVol, step);
   };
 
   const defaultLots = computeConfiguredLots(null, config.fixedStopLossPips);
@@ -1235,13 +1279,21 @@ export function evaluateTrendPullbackForMarket(
     };
   }
 
-  if (config.enableSpreadFilter && spreadPoints > config.maxSpreadPoints) {
+  const effectiveMaxSpreadPoints = resolveEffectiveMaxSpreadPoints(config, {
+    symbol: market.symbol,
+    category: market.category,
+    point: market.point,
+    decimals: market.decimals,
+    referencePrice: market.bid > 0 ? market.bid : close1,
+  });
+
+  if (config.enableSpreadFilter && spreadPoints > effectiveMaxSpreadPoints) {
     return {
       symbol: market.symbol,
       score: Math.min(score, 4),
       bias,
       signal: null,
-      reason: `Spread blocked (${spreadPoints} pts > MaxSpreadPoints ${config.maxSpreadPoints} pts)`,
+      reason: `Spread blocked (${spreadPoints} pts > MaxSpread ${effectiveMaxSpreadPoints} pts)`,
       slPips: config.fixedStopLossPips,
       tpPips: config.fixedTakeProfitPips,
       lots: defaultLots,
@@ -1302,6 +1354,7 @@ export function evaluateTrendPullbackForMarket(
 export type TrendPullbackDiagnosticCode =
   | 'SIGNAL READY'
   | 'WAITING FOR CANDLES'
+  | 'WAITING FOR QUOTE'
   | 'OUTSIDE SESSION'
   | 'SPREAD BLOCKED'
   | 'NO MACD CROSSOVER'
@@ -1310,6 +1363,8 @@ export type TrendPullbackDiagnosticCode =
   | 'MAX TRADES REACHED'
   | 'POSITION ALREADY OPEN'
   | 'MARKET CLOSED'
+  | 'TRADING DISABLED'
+  | 'MARKETWATCH FAILED'
   | 'UNAVAILABLE'
   | 'COST / STRUCTURE FILTER'
   | 'DISABLED';
@@ -1374,7 +1429,8 @@ export function buildTrendPullbackDiagnostics({
 
   return markets.map((market) => {
     const base = resolveApprovedInstrumentBase(market.symbol) ?? market.symbol;
-    const isUnavailable = Boolean(market.untradableReason?.startsWith('Unavailable:'));
+    const availability = classifyMarketAvailability(market);
+    const isUnavailable = availability.status === 'MISSING';
     const resolvedSymbol = isUnavailable ? 'Unavailable' : market.symbol;
     const candleCount = market.candles?.length ?? 0;
     const rawServerTs = resolveMarketBrokerTimestampSec(market, bridgeServerTimeSec);
@@ -1393,7 +1449,15 @@ export function buildTrendPullbackDiagnostics({
       : 'OUTSIDE SESSION';
 
     const spreadPoints = computeSymbolSpreadPoints(market);
-    const spreadOk = !config.enableSpreadFilter || spreadPoints <= config.maxSpreadPoints;
+    const lastCandleClose = candleCount > 0 ? market.candles[candleCount - 1]?.close : undefined;
+    const effectiveMaxSpreadPoints = resolveEffectiveMaxSpreadPoints(config, {
+      symbol: market.symbol,
+      category: market.category,
+      point: market.point,
+      decimals: market.decimals,
+      referencePrice: market.bid > 0 ? market.bid : lastCandleClose,
+    });
+    const spreadOk = !config.enableSpreadFilter || spreadPoints <= effectiveMaxSpreadPoints;
 
     const matchingTrades = openTrades.filter((t) => symbolsMatchCanonical(t.symbol, market.symbol));
     const openPositionCount = matchingTrades.length;
@@ -1499,35 +1563,53 @@ export function buildTrendPullbackDiagnostics({
     let reason: string;
     let signal: OrderSide | null = marketAssess.signal;
 
-    if (isUnavailable) {
+    if (availability.status === 'MISSING') {
       statusCode = 'UNAVAILABLE';
       signal = null;
-      reason = market.untradableReason || `${base} unavailable on connected MT5 account`;
+      reason = availability.detail;
+    } else if (availability.status === 'SELECT_FAILED') {
+      statusCode = 'MARKETWATCH FAILED';
+      signal = null;
+      reason = availability.detail;
+    } else if (availability.status === 'TRADING_DISABLED' || availability.status === 'CLOSE_ONLY') {
+      statusCode = 'TRADING DISABLED';
+      signal = null;
+      reason = availability.detail;
     } else if (market.enabled === false) {
       statusCode = 'DISABLED';
       signal = null;
       reason = 'Symbol auto-scan disabled by user';
     } else if (!indicatorsReady || !hasBars) {
-      if (market.tradable === false && !market.quotePending && candleCount === 0) {
+      if (availability.status === 'WAITING_QUOTE') {
+        statusCode = candleCount === 0 ? 'WAITING FOR QUOTE' : 'WAITING FOR CANDLES';
+        reason =
+          candleCount === 0
+            ? availability.detail
+            : `Waiting for candles (${candleCount}/${requiredCandles} bars loaded; quote pending)`;
+      } else if (market.tradable === false && candleCount === 0) {
         statusCode = 'MARKET CLOSED';
-        reason = market.untradableReason || 'Market closed or no live quote';
+        reason = availability.detail;
       } else {
         statusCode = 'WAITING FOR CANDLES';
         reason = `Waiting for candles (${candleCount}/${requiredCandles} bars loaded for EMA${config.emaPeriod}/RSI${config.rsiPeriod}/MACD)`;
       }
       signal = null;
+    } else if (availability.status === 'WAITING_QUOTE') {
+      statusCode = 'WAITING FOR QUOTE';
+      signal = null;
+      reason = availability.detail;
     } else if (market.tradable === false) {
       statusCode = 'MARKET CLOSED';
       signal = null;
-      reason = market.untradableReason || 'Market closed or quote unavailable';
+      reason = availability.detail;
     } else if (config.enableSessionFilter && rawServerTs > 0 && !sessionCheck.inSession) {
       statusCode = 'OUTSIDE SESSION';
       signal = null;
       reason = `Server ${serverTimeFormatted} outside session ${String(config.startHour).padStart(2, '0')}:00–${String(config.endHour).padStart(2, '0')}:00`;
-    } else if (config.enableSpreadFilter && spreadPoints > config.maxSpreadPoints) {
+    } else if (config.enableSpreadFilter && spreadPoints > effectiveMaxSpreadPoints) {
       statusCode = 'SPREAD BLOCKED';
       signal = null;
-      reason = `Spread ${spreadPoints} pts exceeds MaxSpreadPoints (${config.maxSpreadPoints} pts)`;
+      reason = `Spread ${spreadPoints} pts exceeds limit (${effectiveMaxSpreadPoints} pts)`;
     } else if (alreadyOpen) {
       statusCode = 'POSITION ALREADY OPEN';
       signal = null;
@@ -1541,7 +1623,7 @@ export function buildTrendPullbackDiagnostics({
     } else if (marketAssess.signal) {
       statusCode = 'SIGNAL READY';
       signal = marketAssess.signal;
-      reason = `SIGNAL READY (${marketAssess.signal} @ ${marketAssess.lots.toFixed(2)} lots, SL ${marketAssess.slPips}p / TP ${marketAssess.tpPips}p)`;
+      reason = `SIGNAL READY (${marketAssess.signal} @ ${marketAssess.lots} lots, SL ${marketAssess.slPips}p / TP ${marketAssess.tpPips}p)`;
     } else {
       const latestSignal = evalRes?.signals.find((s) => s.barIndex === idx1);
       if (macdStatus === 'BULL CROSS' || macdStatus === 'BEAR CROSS') {
@@ -1596,7 +1678,7 @@ export function buildTrendPullbackDiagnostics({
       serverHour: sessionCheck.serverHour,
       sessionStatus,
       spreadPoints,
-      maxSpreadPoints: config.maxSpreadPoints,
+      maxSpreadPoints: effectiveMaxSpreadPoints,
       spreadOk,
       close1,
       ema200_1,

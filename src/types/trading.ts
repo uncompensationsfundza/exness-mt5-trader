@@ -43,8 +43,18 @@ export interface Candle {
   volume?: number;
 }
 
+export type SymbolAvailabilityStatus =
+  | 'AVAILABLE'
+  | 'WAITING_QUOTE'
+  | 'MARKET_CLOSED'
+  | 'TRADING_DISABLED'
+  | 'CLOSE_ONLY'
+  | 'SELECT_FAILED'
+  | 'MISSING';
+
 export interface MarketSymbol {
   symbol: string;
+  canonicalBase?: string;
   displayName: string;
   category: 'Metals' | 'Forex' | 'Crypto';
   decimals: number;
@@ -65,6 +75,8 @@ export interface MarketSymbol {
   tickValue?: number;
   tickValueProfit?: number;
   tradeStopsLevel?: number;
+  visible?: boolean;
+  availabilityStatus?: SymbolAvailabilityStatus;
   tradable?: boolean;
   quotePending?: boolean;
   untradableReason?: string | null;

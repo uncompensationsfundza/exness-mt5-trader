@@ -9,8 +9,10 @@ import {
   MT5TerminalsResponse,
   OpenTrade,
   OrderSide,
+  SymbolAvailabilityStatus,
   Timeframe,
 } from '../types/trading';
+import { resolveSymbolPipSize } from './riskProtection';
 
 export interface BridgeOrderRequest {
   symbol: string;
@@ -196,6 +198,10 @@ export class MT5BridgeClient {
       const bid = Number(s.bid ?? 0);
       const ask = Number(s.ask ?? 0);
       const spreadPips = Number(s.spread_pips ?? 0);
+      const pipSize =
+        s.pip_size !== undefined && Number.isFinite(Number(s.pip_size)) && Number(s.pip_size) > 0
+          ? Number(s.pip_size)
+          : resolveSymbolPipSize({ symbol: sym, decimals: digits, point });
       const computedSpreadPoints =
         s.spread_points !== undefined && Number.isFinite(Number(s.spread_points))
           ? Number(s.spread_points)
@@ -205,10 +211,11 @@ export class MT5BridgeClient {
 
       return {
         symbol: sym,
+        canonicalBase: s.canonical_base ? String(s.canonical_base) : undefined,
         displayName: String(s.description || sym),
         category,
         decimals: digits,
-        pipSize: point * 10,
+        pipSize,
         contractSize: Number(s.contract_size ?? 100000),
         spreadPips,
         spreadPoints: computedSpreadPoints,
@@ -225,6 +232,10 @@ export class MT5BridgeClient {
         tickValue: Number(s.tick_value ?? 0),
         tickValueProfit: Number(s.tick_value_profit ?? s.tick_value ?? 0),
         tradeStopsLevel: Number(s.trade_stops_level ?? 0),
+        visible: s.visible === undefined ? undefined : Boolean(s.visible),
+        availabilityStatus: s.availability_status
+          ? (String(s.availability_status) as SymbolAvailabilityStatus)
+          : undefined,
         tradable: Boolean(s.tradable),
         quotePending: Boolean(s.quote_pending),
         untradableReason: s.untradable_reason ? String(s.untradable_reason) : null,
