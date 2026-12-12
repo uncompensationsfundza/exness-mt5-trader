@@ -118,6 +118,9 @@ export interface OpenTrade {
   commission?: number;
   netProfit?: number;
   openedAt: string;
+  openTimeSec?: number;
+  openTimestampMs?: number;
+  comment?: string;
   source: 'AUTO' | 'MANUAL';
 }
 
@@ -131,7 +134,87 @@ export interface ClosedTrade extends OpenTrade {
     | 'Quick Take Profit'
     | 'Equity Goal Target'
     | 'Emergency Stop'
+    | 'Hedge Basket Target'
+    | 'Hedge Basket Protection'
+    | 'Hedge Orphan Close'
+    | 'Manual Basket Close'
     | 'MT5 History';
+}
+
+export type BasketExitPolicy = 'CLOSE_ALL' | 'CLOSE_ORIGINAL_FIRST' | 'CLOSE_HEDGE_FIRST';
+
+export type OrphanHedgeAction = 'CLOSE_IMMEDIATELY' | 'KEEP_OPEN';
+
+export type HedgeStatusState =
+  | 'MONITORING_ORIGINAL'
+  | 'ADVERSE_DETECTED'
+  | 'HEDGE_SUBMITTED'
+  | 'HEDGE_CONFIRMED'
+  | 'HEDGE_REJECTED'
+  | 'BASKET_ACTIVE'
+  | 'BASKET_CLOSED';
+
+export interface ImmediateHedgeConfig {
+  enabled: boolean;
+  observationSeconds: number;
+  adverseTriggerPipsByBase: Record<string, number>;
+  hedgeRatio: number;
+  maxHedgesPerPosition: number;
+  maxTotalOpenPositions: number;
+  maxSpreadPoints: number;
+  minFreeMargin: number;
+  retryLimit: number;
+  basketNetProfitTarget: number;
+  basketExitPolicy: BasketExitPolicy;
+  enableMaxBasketLoss: boolean;
+  maxBasketLoss: number;
+  orphanHedgeAction: OrphanHedgeAction;
+}
+
+export interface HedgeLegRecord {
+  ticket: number;
+  symbol: string;
+  side: OrderSide;
+  requestedLots: number;
+  filledLots: number;
+  entryPrice: number;
+  currentPrice: number;
+  floatingProfit: number;
+  openedAt: string;
+  openTimeSec?: number;
+  partialFill: boolean;
+  comment: string;
+  isOpen: boolean;
+}
+
+export interface HedgeBasket {
+  basketId: string;
+  dataSourceMode: DataSourceMode;
+  symbol: string;
+  canonicalBase: string;
+  originalTicket: number;
+  originalSide: OrderSide;
+  originalLots: number;
+  originalEntryPrice: number;
+  originalCurrentPrice: number;
+  originalFloatingProfit: number;
+  originalOpenTimeSec?: number;
+  originalOpenedAt: string;
+  originalComment: string;
+  originalOpen: boolean;
+  hedges: HedgeLegRecord[];
+  status: HedgeStatusState;
+  statusDetail: string;
+  rejectionReason: string | null;
+  retryCount: number;
+  adverseMovePips: number;
+  triggerPips: number;
+  currentHedgeRatio: number;
+  combinedNetPnL: number;
+  createdAt: string;
+  updatedAt: string;
+  closedAt?: string;
+  closeReason?: string;
 }
 
 export type LogLevel = 'success' | 'info' | 'warning' | 'error';

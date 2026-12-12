@@ -2,6 +2,7 @@ import {
   EmergencyEquityStopConfig,
   EquityKillSwitchConfig,
   FastProfitProtectionConfig,
+  ImmediateHedgeConfig,
   PivotEngulfingConfig,
   TradingSettings,
   TrendPullbackConfig,
@@ -23,6 +24,7 @@ export interface PersistedSettingsPayload {
   equityKillSwitch?: EquityKillSwitchConfig;
   emergencyEquityStop?: EmergencyEquityStopConfig;
   fastProfitProtection?: FastProfitProtectionConfig;
+  immediateHedge?: ImmediateHedgeConfig;
 }
 
 export interface LoadSettingsResponse {
@@ -224,5 +226,6 @@ export function buildSettingsSnapshotKey(payload: Omit<PersistedSettingsPayload,
     equityKillSwitch: payload.equityKillSwitch ?? undefined,
     emergencyEquityStop: payload.emergencyEquityStop ?? undefined,
     fastProfitProtection: payload.fastProfitProtection ?? undefined,
+    immediateHedge: payload.immediateHedge ?? undefined,
   });
 }

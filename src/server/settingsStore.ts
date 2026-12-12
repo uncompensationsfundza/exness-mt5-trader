@@ -5,6 +5,7 @@ import {
   EmergencyEquityStopConfig,
   EquityKillSwitchConfig,
   FastProfitProtectionConfig,
+  ImmediateHedgeConfig,
   PivotEngulfingConfig,
   Timeframe,
   TradingMode,
@@ -32,6 +33,10 @@ import {
   validateSlTpSettings,
 } from '../services/riskProtection';
 import { isApprovedInstrumentSymbol, symbolsMatchCanonical } from '../services/instrumentUniverse';
+import {
+  createDefaultImmediateHedgeConfig,
+  validateImmediateHedgeConfig,
+} from '../services/immediateHedgeManager';
 
 export interface PersistedAppSettings {
   version: 1;
@@ -50,6 +55,7 @@ export interface PersistedAppSettings {
   equityKillSwitch: EquityKillSwitchConfig;
   emergencyEquityStop?: EmergencyEquityStopConfig;
   fastProfitProtection: FastProfitProtectionConfig;
+  immediateHedge?: ImmediateHedgeConfig;
 }
 
 export interface LoadSettingsResult {
@@ -132,6 +138,7 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
     equityKillSwitch: { ...DEFAULT_EQUITY_KILL_SWITCH },
     emergencyEquityStop: { ...DEFAULT_EMERGENCY_EQUITY_STOP },
     fastProfitProtection: { ...DEFAULT_FAST_PROFIT_PROTECTION },
+    immediateHedge: createDefaultImmediateHedgeConfig(),
   };
 }
 
@@ -461,6 +468,21 @@ export function validatePersistedSettings(raw: unknown): {
     }
   }
 
+  let immediateHedge = defaults.immediateHedge ?? createDefaultImmediateHedgeConfig();
+  if (raw.immediateHedge !== undefined) {
+    if (isPlainObject(raw.immediateHedge)) {
+      const checkedHedge = validateImmediateHedgeConfig(raw.immediateHedge);
+      immediateHedge = checkedHedge.normalized;
+      for (const [k, msg] of Object.entries(checkedHedge.errors)) {
+        errors.push(`Invalid immediateHedge.${k}: ${msg}`);
+        warnings.push(`Invalid immediateHedge.${k}: ${msg}`);
+      }
+    } else {
+      warnings.push('Invalid immediateHedge object; using defaults');
+      errors.push('Invalid immediateHedge payload');
+    }
+  }
+
   const alreadyMigratedUnrestricted = raw.unrestrictedMarketHoursMigrated === true;
   let migrated = false;
   if (!alreadyMigratedUnrestricted && isPlainObject(raw.trendPullback)) {
@@ -524,6 +546,7 @@ export function validatePersistedSettings(raw: unknown): {
     isPlainObject(raw.equityKillSwitch) ||
     isPlainObject(raw.emergencyEquityStop) ||
     isPlainObject(raw.fastProfitProtection) ||
+    isPlainObject(raw.immediateHedge) ||
     raw.mt5TerminalPath !== undefined ||
     raw.manualLots !== undefined ||
     raw.selectedSymbol !== undefined ||
@@ -556,6 +579,7 @@ export function validatePersistedSettings(raw: unknown): {
       equityKillSwitch,
       emergencyEquityStop,
       fastProfitProtection,
+      immediateHedge,
     },
   };
 }

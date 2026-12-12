@@ -1499,6 +1499,76 @@ class TestMT5Bridge(unittest.TestCase):
             self.mock_mt5.order_calc_margin = orig_calc_margin  # type: ignore[method-assign]
             self.mock_mt5.positions.clear()
 
+    def test_21_hedge_comments_partial_fills_and_multi_position_matching(self) -> None:
+        orig_order_send = self.mock_mt5.order_send
+        try:
+            # 1. Place original BUY position on EURUSDm
+            code1, orig_res = self._req(
+                "/api/mt5/order",
+                method="POST",
+                body={
+                    "symbol": "EURUSDm",
+                    "side": "BUY",
+                    "lots": 0.40,
+                    "sl_pips": 0,
+                    "tp_pips": 0,
+                    "expected_mode": "DEMO",
+                    "source": "AUTO",
+                    "comment": "ExnessMT5Trader-AUTO",
+                    "client_order_id": "hedge-orig-1",
+                },
+            )
+            self.assertEqual(code1, 200)
+            orig_ticket = orig_res["position_ticket"]
+
+            # 2. Submit opposite SELL hedge with linked comment & simulate TRADE_RETCODE_DONE_PARTIAL (0.15 of 0.20 filled)
+            hedge_comment = f"MT5Trader-HEDGE-{orig_ticket}"
+
+            def partial_fill_order_send(request: Dict[str, Any]) -> Any:
+                res = orig_order_send(request)
+                if request.get("action") == br.TRADE_ACTION_DEAL and "position" not in request:
+                    for pos in self.mock_mt5.positions:
+                        if pos.ticket == res.order:
+                            pos.volume = 0.15
+                            break
+                    res.retcode = br.TRADE_RETCODE_DONE_PARTIAL
+                    res.comment = "Partial hedge fill"
+                return res
+
+            self.mock_mt5.order_send = partial_fill_order_send  # type: ignore[method-assign]
+            code2, hedge_res = self._req(
+                "/api/mt5/order",
+                method="POST",
+                body={
+                    "symbol": "EURUSDm",
+                    "side": "SELL",
+                    "lots": 0.20,
+                    "sl_pips": 0,
+                    "tp_pips": 0,
+                    "expected_mode": "DEMO",
+                    "source": "AUTO",
+                    "comment": hedge_comment,
+                    "client_order_id": "hedge-leg-1",
+                },
+            )
+            self.assertEqual(code2, 200)
+            self.assertNotEqual(hedge_res["position_ticket"], orig_ticket)
+            self.assertAlmostEqual(hedge_res["requested_lots"], 0.20, places=2)
+            self.assertAlmostEqual(hedge_res["lots"], 0.15, places=2)
+            self.assertTrue(hedge_res["partial_fill"])
+            self.assertEqual(hedge_res["position_comment"], hedge_comment[:31])
+
+            # 3. Verify GET /api/mt5/positions includes server_time and preserves exact comments on both legs
+            code3, pos_data = self._req("/api/mt5/positions")
+            self.assertEqual(code3, 200)
+            self.assertIn("server_time", pos_data)
+            by_ticket = {p["ticket"]: p for p in pos_data["positions"]}
+            self.assertEqual(by_ticket[orig_ticket]["comment"], "ExnessMT5Trader-AUTO")
+            self.assertEqual(by_ticket[hedge_res["position_ticket"]]["comment"], hedge_comment[:31])
+        finally:
+            self.mock_mt5.order_send = orig_order_send  # type: ignore[method-assign]
+            self.mock_mt5.positions.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

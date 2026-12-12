@@ -23,6 +23,7 @@ export interface BridgeOrderRequest {
   expectedMode: 'DEMO' | 'REAL';
   confirmReal: boolean;
   source: 'AUTO' | 'MANUAL';
+  comment?: string;
   clientOrderId: string;
 }
 
@@ -31,15 +32,20 @@ export interface BridgeOrderResponse {
   verified: boolean;
   retcode: number;
   comment: string;
+  position_comment?: string;
   order_ticket: number;
   deal_ticket: number;
   position_ticket: number;
   symbol: string;
   side: OrderSide;
+  requested_lots?: number;
   lots: number;
+  partial_fill?: boolean;
   entry_price: number;
   sl: number;
   tp: number;
+  open_time?: number;
+  server_time?: number;
   account_mode: 'DEMO' | 'REAL' | 'CONTEST' | 'UNKNOWN';
   margin_mode?: AccountMarginMode;
 }
@@ -267,9 +273,12 @@ export class MT5BridgeClient {
     return Array.isArray(raw.candles) ? raw.candles : [];
   }
 
-  async getPositions(): Promise<OpenTrade[]> {
-    const raw = await this.request<{ positions: Array<Record<string, unknown>> }>('/api/mt5/positions');
-    return raw.positions.map((p) => {
+  async getPositionsSnapshot(): Promise<{ positions: OpenTrade[]; serverTime?: number }> {
+    const raw = await this.request<{
+      positions: Array<Record<string, unknown>>;
+      server_time?: number;
+    }>('/api/mt5/positions');
+    const positions: OpenTrade[] = (Array.isArray(raw.positions) ? raw.positions : []).map((p) => {
       const profit = Number(p.profit || 0);
       const swap = Number(p.swap || 0);
       const commission = Number(p.commission || 0);
@@ -277,6 +286,13 @@ export class MT5BridgeClient {
         p.net_profit !== undefined && Number.isFinite(Number(p.net_profit))
           ? Number(p.net_profit)
           : Number((profit + swap + commission).toFixed(2));
+      const commentStr = String(p.comment || '').trim();
+      const isBotOrder =
+        commentStr.startsWith('ExnessMT5Trader-AUTO') ||
+        commentStr.startsWith('MT5Trader-AUTO') ||
+        commentStr.startsWith('MT5Trader-HEDGE') ||
+        commentStr.startsWith('ExnessMT5Trader-HEDGE');
+      const openTimeSec = p.time ? Number(p.time) : undefined;
       return {
         id: Number(p.ticket || 0),
         symbol: String(p.symbol || ''),
@@ -290,10 +306,24 @@ export class MT5BridgeClient {
         swap,
         commission,
         netProfit,
-        openedAt: p.time ? new Date(Number(p.time) * 1000).toLocaleString('en-GB') : '',
-        source: String(p.comment || '').includes('MANUAL') ? 'MANUAL' : 'AUTO',
+        openedAt: openTimeSec ? new Date(openTimeSec * 1000).toLocaleString('en-GB') : '',
+        openTimeSec,
+        comment: commentStr,
+        source: isBotOrder ? 'AUTO' : 'MANUAL',
       };
     });
+    return {
+      positions,
+      serverTime:
+        raw.server_time && Number.isFinite(Number(raw.server_time))
+          ? Number(raw.server_time)
+          : undefined,
+    };
+  }
+
+  async getPositions(): Promise<OpenTrade[]> {
+    const snap = await this.getPositionsSnapshot();
+    return snap.positions;
   }
 
   async getHistory(days = 7): Promise<ClosedTrade[]> {
@@ -329,6 +359,7 @@ export class MT5BridgeClient {
         expected_mode: req.expectedMode,
         confirm_real: req.confirmReal,
         source: req.source,
+        ...(req.comment ? { comment: req.comment } : {}),
         client_order_id: req.clientOrderId,
       }),
     });

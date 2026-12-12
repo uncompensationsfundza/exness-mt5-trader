@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   CandlestickChart as ChartIcon,
   Check,
   CheckCircle2,
@@ -17,12 +18,15 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  BasketExitPolicy,
   EmergencyEquityStopConfig,
   EquityGoalTargetAction,
   EquityKillSwitchConfig,
   EquityKillSwitchTargetType,
   FastProfitProtectionConfig,
+  ImmediateHedgeConfig,
   MarketSymbol,
+  OrphanHedgeAction,
   PivotEngulfingConfig,
   PivotTimeframe,
   StopLossMethod,
@@ -57,6 +61,17 @@ import {
   isApprovedInstrumentSymbol,
   symbolsMatchCanonical,
 } from '../services/instrumentUniverse';
+import {
+  DEFAULT_ADVERSE_TRIGGER_PIPS_BY_BASE,
+  MAX_HEDGES_PER_POSITION_CAP,
+  MAX_HEDGE_RATIO,
+  MAX_HEDGE_RETRY_LIMIT,
+  MIN_HEDGE_RATIO,
+  OBSERVATION_MAX_SECONDS,
+  OBSERVATION_MIN_SECONDS,
+  VALID_BASKET_EXIT_POLICIES,
+  VALID_ORPHAN_HEDGE_ACTIONS,
+} from '../services/immediateHedgeManager';
 
 interface SettingsViewProps {
   settings: TradingSettings;
@@ -78,6 +93,8 @@ interface SettingsViewProps {
     trailingDistancePips?: string;
     breakEvenActivationPips?: string;
   };
+  immediateHedge: ImmediateHedgeConfig;
+  immediateHedgeValidationErrors: Record<string, string>;
   mt5TerminalPath: string;
   bridgeConnected: boolean;
   connectedBrokerCompany?: string;
@@ -122,6 +139,11 @@ interface SettingsViewProps {
     key: K,
     value: FastProfitProtectionConfig[K]
   ) => void;
+  onUpdateImmediateHedge: <K extends keyof ImmediateHedgeConfig>(
+    key: K,
+    value: ImmediateHedgeConfig[K]
+  ) => void;
+  onResetImmediateHedgeDefaults: () => void;
   onConfirmResetKillSwitch: () => void;
   onUpdateMt5TerminalPath: (path: string) => void;
   onBrowseTerminalPath: () => void;
@@ -152,6 +174,17 @@ const TP_METHOD_LABELS: Record<TakeProfitMethod, string> = {
   PIVOT_LEVEL: 'Next Structural Pivot Level',
 };
 
+const BASKET_EXIT_LABELS: Record<BasketExitPolicy, string> = {
+  CLOSE_ALL: 'Close Both Original & Hedge Together',
+  CLOSE_ORIGINAL_FIRST: 'Close Original First, Then Hedge',
+  CLOSE_HEDGE_FIRST: 'Close Hedge First, Then Original',
+};
+
+const ORPHAN_HEDGE_LABELS: Record<OrphanHedgeAction, string> = {
+  CLOSE_IMMEDIATELY: 'Close Orphan Hedge Immediately',
+  KEEP_OPEN: 'Keep Open (Standard Protection)',
+};
+
 function formatSavedTime(iso: string | null): string {
   if (!iso) return '';
   const d = new Date(iso);
@@ -174,6 +207,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   emergencyEquityStopValidationErrors,
   fastProfitProtection,
   fastProfitValidationErrors,
+  immediateHedge,
+  immediateHedgeValidationErrors,
   mt5TerminalPath,
   bridgeConnected,
   connectedBrokerCompany,
@@ -197,6 +232,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateEmergencyEquityStop,
   onResetEmergencyEquityStop,
   onUpdateFastProfitProtection,
+  onUpdateImmediateHedge,
+  onResetImmediateHedgeDefaults,
   onConfirmResetKillSwitch,
   onUpdateMt5TerminalPath,
   onBrowseTerminalPath,
@@ -1335,6 +1372,410 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <p className="text-[11px] text-slate-400">
           Monitors live MT5 prices continuously across all strategies, enforces broker stop levels and precision, and strictly preserves Equity Kill-Switch, Emergency STOP, and DEMO/REAL controls.
         </p>
+      </div>
+
+      {/* Immediate Opposite-Trade Hedge Management (Position Management Layer) */}
+      <div className="bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-4 flex flex-col gap-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#253145] pb-2.5">
+          <div className="flex items-center gap-2.5">
+            <ArrowLeftRight
+              className={`w-4 h-4 ${immediateHedge.enabled ? 'text-sky-400' : 'text-slate-400'}`}
+            />
+            <h2 className="text-sm font-semibold text-white">
+              Immediate Opposite-Trade Hedge Management
+            </h2>
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                immediateHedge.enabled
+                  ? 'bg-sky-500/15 border-sky-400/50 text-sky-300'
+                  : 'bg-[#0e141e] border-[#32425c] text-slate-400'
+              }`}
+            >
+              {immediateHedge.enabled ? 'ENABLED · HEDGING ACCOUNTS ONLY' : 'DISABLED'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onResetImmediateHedgeDefaults}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#232e42] hover:bg-[#2d3b54] border border-[#3a4a66] text-[11px] text-slate-200 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset Hedge Defaults</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Enable Immediate Hedge Toggle"
+              onClick={() => onUpdateImmediateHedge('enabled', !immediateHedge.enabled)}
+              className={`px-3 py-1 rounded border text-xs font-semibold cursor-pointer transition-colors ${
+                immediateHedge.enabled
+                  ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                  : 'bg-[#0e141e] border-[#32425c] text-slate-300 hover:text-white'
+              }`}
+            >
+              Immediate Hedge: {immediateHedge.enabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+
+        {(marginMode === 'NETTING' || marginMode === 'EXCHANGE') && (
+          <div className="rounded border border-rose-500/50 bg-rose-950/60 px-3 py-2 text-xs text-rose-200 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>
+              <strong>Hedging Incompatible ({marginMode} Account):</strong> Opening an opposite order on the same symbol nets/closes the original trade. Immediate opposite-trade hedging automatically stays blocked on this account.
+            </span>
+          </div>
+        )}
+
+        <p className="text-[11px] text-slate-400 leading-relaxed">
+          Continuously monitors <strong>bot-managed AUTO positions</strong> via live MT5 bid/ask quotes (manual and third-party EA positions are excluded). After the observation delay, if adverse move reaches your instrument trigger, an opposite hedge is submitted within the next cycle without waiting for another signal or candle close.
+        </p>
+
+        {/* Core Timing, Sizing & Safety Controls */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Observation Period ({OBSERVATION_MIN_SECONDS}–{OBSERVATION_MAX_SECONDS}s)
+            </span>
+            <input
+              aria-label="Hedge Observation Period (seconds)"
+              type="number"
+              min={OBSERVATION_MIN_SECONDS}
+              max={OBSERVATION_MAX_SECONDS}
+              step={0.5}
+              value={immediateHedge.observationSeconds}
+              onChange={(e) =>
+                onUpdateImmediateHedge('observationSeconds', numValue(e.target.value, 5))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                immediateHedgeValidationErrors.observationSeconds
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {immediateHedgeValidationErrors.observationSeconds && (
+              <span className="text-[10px] text-rose-400">
+                {immediateHedgeValidationErrors.observationSeconds}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Hedge Ratio ({MIN_HEDGE_RATIO.toFixed(2)}–{MAX_HEDGE_RATIO.toFixed(2)}, Non-Martingale)
+            </span>
+            <input
+              aria-label="Hedge Volume Ratio"
+              type="number"
+              min={MIN_HEDGE_RATIO}
+              max={MAX_HEDGE_RATIO}
+              step={0.05}
+              value={immediateHedge.hedgeRatio}
+              onChange={(e) =>
+                onUpdateImmediateHedge('hedgeRatio', numValue(e.target.value, 0.5))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                immediateHedgeValidationErrors.hedgeRatio
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {immediateHedgeValidationErrors.hedgeRatio && (
+              <span className="text-[10px] text-rose-400">
+                {immediateHedgeValidationErrors.hedgeRatio}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Max Hedges Per Original (1–{MAX_HEDGES_PER_POSITION_CAP})
+            </span>
+            <input
+              aria-label="Max Hedges Per Original Position"
+              type="number"
+              min={1}
+              max={MAX_HEDGES_PER_POSITION_CAP}
+              step={1}
+              value={immediateHedge.maxHedgesPerPosition}
+              onChange={(e) =>
+                onUpdateImmediateHedge('maxHedgesPerPosition', Math.trunc(numValue(e.target.value, 1)))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                immediateHedgeValidationErrors.maxHedgesPerPosition
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {immediateHedgeValidationErrors.maxHedgesPerPosition && (
+              <span className="text-[10px] text-rose-400">
+                {immediateHedgeValidationErrors.maxHedgesPerPosition}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Max Total Open Positions</span>
+            <input
+              aria-label="Hedge Max Total Open Positions"
+              type="number"
+              min={1}
+              max={50}
+              step={1}
+              value={immediateHedge.maxTotalOpenPositions}
+              onChange={(e) =>
+                onUpdateImmediateHedge('maxTotalOpenPositions', Math.trunc(numValue(e.target.value, 10)))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                immediateHedgeValidationErrors.maxTotalOpenPositions
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {immediateHedgeValidationErrors.maxTotalOpenPositions && (
+              <span className="text-[10px] text-rose-400">
+                {immediateHedgeValidationErrors.maxTotalOpenPositions}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Max Spread Allowed (Points)</span>
+            <input
+              aria-label="Hedge Max Spread Points"
+              type="number"
+              min={1}
+              max={50000}
+              step={1}
+              value={immediateHedge.maxSpreadPoints}
+              onChange={(e) =>
+                onUpdateImmediateHedge('maxSpreadPoints', Math.trunc(numValue(e.target.value, 30)))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                immediateHedgeValidationErrors.maxSpreadPoints
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {immediateHedgeValidationErrors.maxSpreadPoints && (
+              <span className="text-[10px] text-rose-400">
+                {immediateHedgeValidationErrors.maxSpreadPoints}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Min Free Margin ({accountCurrency})
+            </span>
+            <input
+              aria-label="Hedge Min Free Margin"
+              type="number"
+              min={0}
+              step="1"
+              value={immediateHedge.minFreeMargin}
+              onChange={(e) =>
+                onUpdateImmediateHedge('minFreeMargin', numValue(e.target.value, 50))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                immediateHedgeValidationErrors.minFreeMargin
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {immediateHedgeValidationErrors.minFreeMargin && (
+              <span className="text-[10px] text-rose-400">
+                {immediateHedgeValidationErrors.minFreeMargin}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Order Retry Limit (0–{MAX_HEDGE_RETRY_LIMIT})
+            </span>
+            <input
+              aria-label="Hedge Retry Limit"
+              type="number"
+              min={0}
+              max={MAX_HEDGE_RETRY_LIMIT}
+              step={1}
+              value={immediateHedge.retryLimit}
+              onChange={(e) =>
+                onUpdateImmediateHedge('retryLimit', Math.trunc(numValue(e.target.value, 2)))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                immediateHedgeValidationErrors.retryLimit
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {immediateHedgeValidationErrors.retryLimit && (
+              <span className="text-[10px] text-rose-400">
+                {immediateHedgeValidationErrors.retryLimit}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Orphan Hedge Handling</span>
+            <select
+              aria-label="Orphan Hedge Handling"
+              value={immediateHedge.orphanHedgeAction}
+              onChange={(e) =>
+                onUpdateImmediateHedge('orphanHedgeAction', e.target.value as OrphanHedgeAction)
+              }
+              className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-1.5 text-white focus:outline-none focus:border-amber-400"
+            >
+              {VALID_ORPHAN_HEDGE_ACTIONS.map((act) => (
+                <option key={act} value={act}>
+                  {ORPHAN_HEDGE_LABELS[act]}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {/* Linked Basket Profit Target, Exit Policy & Max Basket Loss */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-3 border-t border-[#253145] text-xs">
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Basket Combined Net Profit Target ({accountCurrency})
+            </span>
+            <input
+              aria-label="Basket Net Profit Target"
+              type="number"
+              min={0.01}
+              step="0.25"
+              value={immediateHedge.basketNetProfitTarget}
+              onChange={(e) =>
+                onUpdateImmediateHedge('basketNetProfitTarget', numValue(e.target.value, 2.5))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                immediateHedgeValidationErrors.basketNetProfitTarget
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {immediateHedgeValidationErrors.basketNetProfitTarget && (
+              <span className="text-[10px] text-rose-400">
+                {immediateHedgeValidationErrors.basketNetProfitTarget}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Basket Exit Policy</span>
+            <select
+              aria-label="Basket Exit Policy"
+              value={immediateHedge.basketExitPolicy}
+              onChange={(e) =>
+                onUpdateImmediateHedge('basketExitPolicy', e.target.value as BasketExitPolicy)
+              }
+              className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-1.5 text-white focus:outline-none focus:border-amber-400"
+            >
+              {VALID_BASKET_EXIT_POLICIES.map((pol) => (
+                <option key={pol} value={pol}>
+                  {BASKET_EXIT_LABELS[pol]}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="bg-[#0e141e]/75 border border-[#253145] rounded p-2.5 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-300 font-medium">
+                Max Basket Loss Protection ({accountCurrency})
+              </span>
+              <button
+                type="button"
+                aria-label="Max Basket Loss Protection Toggle"
+                onClick={() =>
+                  onUpdateImmediateHedge('enableMaxBasketLoss', !immediateHedge.enableMaxBasketLoss)
+                }
+                className={`px-2 py-0.5 rounded border text-[10px] font-semibold cursor-pointer ${
+                  immediateHedge.enableMaxBasketLoss
+                    ? 'bg-rose-500/20 border-rose-400/60 text-rose-200'
+                    : 'bg-[#151d2b] border-[#32425c] text-slate-400'
+                }`}
+              >
+                {immediateHedge.enableMaxBasketLoss ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <input
+              aria-label="Max Basket Loss Amount"
+              type="number"
+              min={0.5}
+              step="1"
+              disabled={!immediateHedge.enableMaxBasketLoss}
+              value={immediateHedge.maxBasketLoss}
+              onChange={(e) =>
+                onUpdateImmediateHedge('maxBasketLoss', numValue(e.target.value, 50))
+              }
+              className={`bg-[#0e141e] border rounded px-2.5 py-1 text-white font-mono-num focus:outline-none ${
+                !immediateHedge.enableMaxBasketLoss
+                  ? 'border-[#253145] text-slate-500 cursor-not-allowed'
+                  : immediateHedgeValidationErrors.maxBasketLoss
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {immediateHedgeValidationErrors.maxBasketLoss && (
+              <span className="text-[10px] text-rose-400">
+                {immediateHedgeValidationErrors.maxBasketLoss}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Per-Instrument Adverse Movement Trigger Distance (pips) */}
+        <div className="pt-3 border-t border-[#253145] flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-200">
+              Adverse Movement Trigger Threshold per Instrument (pips)
+            </span>
+            <span className="text-[10px] text-slate-400">
+              Evaluated using exact MT5 symbol pip/point specification (Forex, Metals, Crypto)
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-xs">
+            {APPROVED_INSTRUMENT_BASES.map((base) => {
+              const val =
+                immediateHedge.adverseTriggerPipsByBase?.[base] ??
+                DEFAULT_ADVERSE_TRIGGER_PIPS_BY_BASE[base] ??
+                10;
+              const errKey = `trigger_${base}`;
+              return (
+                <label key={`hedge-trig-${base}`} className="flex flex-col gap-1">
+                  <span className="text-[11px] font-mono-num text-slate-300 font-semibold">
+                    {base}
+                  </span>
+                  <input
+                    aria-label={`${base} Adverse Trigger Pips`}
+                    type="number"
+                    min={0.5}
+                    max={50000}
+                    step={base === 'BTCUSD' || base === 'ETHUSD' ? 1 : 0.5}
+                    value={val}
+                    onChange={(e) => {
+                      const nextMap = {
+                        ...immediateHedge.adverseTriggerPipsByBase,
+                        [base]: numValue(e.target.value, DEFAULT_ADVERSE_TRIGGER_PIPS_BY_BASE[base] ?? 10),
+                      };
+                      onUpdateImmediateHedge('adverseTriggerPipsByBase', nextMap);
+                    }}
+                    className={`bg-[#0e141e] border rounded px-2 py-1 text-white font-mono-num focus:outline-none ${
+                      immediateHedgeValidationErrors[errKey]
+                        ? 'border-rose-500'
+                        : 'border-[#2f3d54] focus:border-amber-400'
+                    }`}
+                  />
+                </label>
+              );
+            })}
+          </div>
+        </div>
       </div>
 
       {/* Configurable EA Strategy: Trend-Pullback Confluence with Session & Spread Filter */}

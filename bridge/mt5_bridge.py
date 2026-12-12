@@ -59,6 +59,7 @@ SYMBOL_FILLING_IOC = 2
 
 TRADE_RETCODE_DONE = 10009
 TRADE_RETCODE_PLACED = 10008
+TRADE_RETCODE_DONE_PARTIAL = 10010
 TRADE_RETCODE_REQUOTE = 10004
 TRADE_RETCODE_REJECT = 10006
 TRADE_RETCODE_INVALID_VOLUME = 10014
@@ -1429,10 +1430,12 @@ class MT5BridgeService:
                         "commission": round(raw_commission, 2),
                         "net_profit": round(raw_profit + raw_swap + raw_commission, 2),
                         "time": int(_attr(p, "time", 0)),
+                        "time_msc": int(_attr(p, "time_msc", 0) or 0),
                         "comment": str(_attr(p, "comment", "")),
                     }
                 )
-            return 200, {"positions": positions}
+            clock = self._detect_broker_server_clock()
+            return 200, {"positions": positions, "server_time": clock["server_time"]}
 
     def get_history(self, days: int = 7) -> Tuple[int, Dict[str, Any]]:
         if not self.ensure_connected():
@@ -1618,7 +1621,15 @@ class MT5BridgeService:
                     "retcode": TRADE_RETCODE_NO_MONEY,
                 }
 
-            # 7. Send order to MT5
+            # 7. Send order to MT5 (snapshot pre-existing symbol tickets for safe hedge/partial verification)
+            pre_positions = self._mt5.positions_get(symbol=symbol) or []
+            pre_tickets = {int(_attr(p, "ticket", 0) or 0) for p in pre_positions}
+            custom_comment = payload.get("comment")
+            if isinstance(custom_comment, str) and custom_comment.strip():
+                order_comment_text = custom_comment.strip()[:31]
+            else:
+                order_comment_text = f"ExnessMT5Trader-{source}"[:31]
+
             filling_mode = _resolve_filling_mode(sym)
             request = {
                 "action": TRADE_ACTION_DEAL,
@@ -1629,7 +1640,7 @@ class MT5BridgeService:
                 "sl": sl_val,
                 "tp": tp_val,
                 "deviation": 20,
-                "comment": f"ExnessMT5Trader-{source}",
+                "comment": order_comment_text,
                 "type_time": ORDER_TIME_GTC,
                 "type_filling": filling_mode,
             }
@@ -1643,8 +1654,9 @@ class MT5BridgeService:
             comment = str(_attr(result, "comment", ""))
             order_ticket = int(_attr(result, "order", 0) or 0)
             deal_ticket = int(_attr(result, "deal", 0) or 0)
+            result_filled_vol = float(_attr(result, "volume", 0.0) or 0.0)
 
-            if retcode not in (TRADE_RETCODE_DONE, TRADE_RETCODE_PLACED):
+            if retcode not in (TRADE_RETCODE_DONE, TRADE_RETCODE_PLACED, TRADE_RETCODE_DONE_PARTIAL):
                 if retcode in (TRADE_RETCODE_MARKET_CLOSED, TRADE_RETCODE_TRADE_DISABLED):
                     tick_ts = int(_attr(tick, "time", 0) or 0)
                     self._market_closed_until[symbol] = (tick_ts, time.time() + 180.0)
@@ -1661,15 +1673,41 @@ class MT5BridgeService:
                     "comment": comment,
                 }
 
-            # 8. Verify resulting position in MT5
+            # 8. Verify resulting position in MT5 (supports hedging positions and partial fills)
             verified_positions = self._mt5.positions_get(symbol=symbol) or []
             matched_pos = None
             for pos in verified_positions:
-                if int(_attr(pos, "ticket", 0)) == order_ticket or (
-                    abs(float(_attr(pos, "volume", 0.0)) - normalized_volume) < 1e-6
+                p_ticket = int(_attr(pos, "ticket", 0) or 0)
+                p_identifier = int(_attr(pos, "identifier", 0) or 0)
+                if p_ticket == order_ticket or (deal_ticket > 0 and p_ticket == deal_ticket) or (
+                    order_ticket > 0 and p_identifier == order_ticket
                 ):
                     matched_pos = pos
                     break
+            if matched_pos is None:
+                for pos in verified_positions:
+                    p_ticket = int(_attr(pos, "ticket", 0) or 0)
+                    p_type = int(_attr(pos, "type", order_type))
+                    p_comment = str(_attr(pos, "comment", ""))
+                    if p_ticket not in pre_tickets and p_type == order_type and (
+                        not order_comment_text or p_comment == order_comment_text
+                    ):
+                        matched_pos = pos
+                        break
+            if matched_pos is None:
+                for pos in verified_positions:
+                    p_ticket = int(_attr(pos, "ticket", 0) or 0)
+                    p_type = int(_attr(pos, "type", order_type))
+                    if p_ticket not in pre_tickets and p_type == order_type:
+                        matched_pos = pos
+                        break
+            if matched_pos is None:
+                target_vol = result_filled_vol if result_filled_vol > 0 else normalized_volume
+                for pos in verified_positions:
+                    p_vol = float(_attr(pos, "volume", 0.0) or 0.0)
+                    if abs(p_vol - target_vol) < 1e-6 or abs(p_vol - normalized_volume) < 1e-6:
+                        matched_pos = pos
+                        break
 
             if matched_pos is None:
                 return 502, {
@@ -1678,20 +1716,30 @@ class MT5BridgeService:
                     "order_ticket": order_ticket,
                 }
 
+            actual_lots = round(float(_attr(matched_pos, "volume", result_filled_vol or normalized_volume)), vol_precision)
+            is_partial = bool(
+                retcode == TRADE_RETCODE_DONE_PARTIAL
+                or (actual_lots > 0 and actual_lots + 1e-9 < normalized_volume)
+            )
             exec_payload = {
                 "status": "executed",
                 "verified": True,
                 "retcode": retcode,
                 "comment": comment,
+                "position_comment": str(_attr(matched_pos, "comment", order_comment_text)),
                 "order_ticket": order_ticket,
                 "deal_ticket": deal_ticket,
                 "position_ticket": int(_attr(matched_pos, "ticket", order_ticket)),
                 "symbol": symbol,
                 "side": side,
-                "lots": round(float(_attr(matched_pos, "volume", normalized_volume)), vol_precision),
+                "requested_lots": normalized_volume,
+                "lots": actual_lots,
+                "partial_fill": is_partial,
                 "entry_price": float(_attr(matched_pos, "price_open", _attr(result, "price", price))),
                 "sl": float(_attr(matched_pos, "sl", sl_val)),
                 "tp": float(_attr(matched_pos, "tp", tp_val)),
+                "open_time": int(_attr(matched_pos, "time", int(_attr(tick, "time", 0) or 0)) or 0),
+                "server_time": int(_attr(tick, "time", 0) or 0),
                 "account_mode": actual_mode,
                 "margin_mode": _margin_mode_label(_attr(acct, "margin_mode")),
             }
@@ -1699,10 +1747,11 @@ class MT5BridgeService:
                 self._recent_orders[client_order_id] = (now, exec_payload)
 
             self.logger.info(
-                "Verified %s %s %s lots @ %.5f (ticket=%s, mode=%s)",
+                "Verified %s %s %s lots%s @ %.5f (ticket=%s, mode=%s)",
                 side,
                 symbol,
                 exec_payload["lots"],
+                f" (partial of {normalized_volume})" if is_partial else "",
                 exec_payload["entry_price"],
                 exec_payload["position_ticket"],
                 actual_mode,
@@ -1874,16 +1923,25 @@ class MT5BridgeService:
             }
             res = self._mt5.order_send(req)
             retcode = int(_attr(res, "retcode", -1))
-            if retcode != TRADE_RETCODE_DONE:
+            if retcode not in (TRADE_RETCODE_DONE, TRADE_RETCODE_DONE_PARTIAL):
                 return 422, {
                     "error": f"Failed to close #{ticket} (retcode {retcode}): {_attr(res, 'comment', '')}",
                     "retcode": retcode,
                 }
+            remaining = self._mt5.positions_get(ticket=ticket) or []
+            remaining_lots = (
+                round(float(_attr(remaining[0], "volume", 0.0) or 0.0), vol_precision)
+                if remaining
+                else 0.0
+            )
             return 200, {
-                "status": "closed",
+                "status": "partial_close" if remaining_lots > 0 else "closed",
                 "ticket": ticket,
                 "symbol": symbol,
                 "close_price": float(_attr(res, "price", close_price)),
+                "closed_lots": round(max(0.0, volume - remaining_lots), vol_precision),
+                "remaining_lots": remaining_lots,
+                "partial_close": remaining_lots > 0,
                 "retcode": retcode,
             }
 

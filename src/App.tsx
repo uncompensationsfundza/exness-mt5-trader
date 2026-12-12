@@ -31,6 +31,7 @@ import { AboutView } from './components/AboutView';
 import { BrokerConnectionModal } from './components/BrokerConnectionModal';
 import { CandlestickChart } from './components/CandlestickChart';
 import { PlatformMark } from './components/ExnessLogo';
+import { HedgeMonitorPanel } from './components/HedgeMonitorPanel';
 import { LogsView } from './components/LogsView';
 import { OpenTradesView } from './components/OpenTradesView';
 import { SettingsView } from './components/SettingsView';
@@ -103,6 +104,21 @@ import {
   validateFastProfitProtectionConfig,
   validateSlTpSettings,
 } from './services/riskProtection';
+import {
+  BOT_AUTO_COMMENT,
+  BOT_MANUAL_COMMENT,
+  buildHedgeOrderComment,
+  createDefaultImmediateHedgeConfig,
+  evaluateBasketExitDecision,
+  evaluateImmediateHedgeCandidates,
+  isHedgeOrderComment,
+  reconcileHedgeBaskets,
+  validateImmediateHedgeConfig,
+} from './services/immediateHedgeManager';
+import {
+  loadPersistedHedgeBasketsClient,
+  savePersistedHedgeBasketsClient,
+} from './services/hedgeBasketsClient';
 import { calculateCompliantLotSize, evaluateMarketStrategy } from './services/strategyEngine';
 import {
   AccountInfo,
@@ -114,6 +130,8 @@ import {
   EmergencyEquityStopConfig,
   EquityKillSwitchConfig,
   FastProfitProtectionConfig,
+  HedgeBasket,
+  ImmediateHedgeConfig,
   MarketSymbol,
   MT5TerminalInfo,
   NavTab,
@@ -289,6 +307,11 @@ export function App() {
   const [fastProfitProtection, setFastProfitProtection] = useState<FastProfitProtectionConfig>(() => ({
     ...DEFAULT_FAST_PROFIT_PROTECTION,
   }));
+  const [immediateHedge, setImmediateHedge] = useState<ImmediateHedgeConfig>(() =>
+    createDefaultImmediateHedgeConfig()
+  );
+  const [hedgeBaskets, setHedgeBaskets] = useState<HedgeBasket[]>([]);
+  const [hedgeAccountBlockedReason, setHedgeAccountBlockedReason] = useState<string | null>(null);
   const [showKillSwitchResetModal, setShowKillSwitchResetModal] = useState(false);
   const [pivotTrendCandles, setPivotTrendCandles] = useState<Record<string, Candle[]>>({});
   const [manualLots, setManualLots] = useState<number>(0.10);
@@ -307,14 +330,20 @@ export function App() {
   const nextSimTradeIdRef = useRef<number>(3);
   const autoTickCounterRef = useRef<number>(0);
   const isPollingBridgeRef = useRef<boolean>(false);
+  const isFastHedgeTickingRef = useRef<boolean>(false);
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
   const inFlightProtectionTicketsRef = useRef<Set<number>>(new Set());
+  const inFlightHedgeOriginalsRef = useRef<Set<number>>(new Set());
+  const inFlightBasketCloseRef = useRef<Set<string>>(new Set());
+  const positionFirstSeenMsRef = useRef<Map<number, number>>(new Map());
+  const hedgeLogCooldownRef = useRef<Map<string, number>>(new Map());
   const protectionCooldownRef = useRef<Map<string, number>>(new Map());
   const executeEquityGoalTargetActionRef = useRef<
     ((cfg: EquityKillSwitchConfig, equityAtTrigger: number) => Promise<void>) | null
   >(null);
 
   const hasHydratedSettingsRef = useRef<boolean>(false);
+  const hasHydratedBasketsRef = useRef<boolean>(false);
   const lastSavedSnapshotRef = useRef<string>('');
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestPayloadRef = useRef<PersistedSettingsPayload | null>(null);
@@ -327,9 +356,12 @@ export function App() {
   const equityKillSwitchRef = useRef<EquityKillSwitchConfig>(equityKillSwitch);
   const emergencyEquityStopRef = useRef<EmergencyEquityStopConfig>(emergencyEquityStop);
   const fastProfitProtectionRef = useRef<FastProfitProtectionConfig>(fastProfitProtection);
+  const immediateHedgeRef = useRef<ImmediateHedgeConfig>(immediateHedge);
+  const hedgeBasketsRef = useRef<HedgeBasket[]>(hedgeBaskets);
   const pivotTrendCandlesRef = useRef<Record<string, Candle[]>>(pivotTrendCandles);
   const marketsRef = useRef<MarketSymbol[]>(markets);
   const openTradesRef = useRef<OpenTrade[]>(openTrades);
+  const closedTradesRef = useRef<ClosedTrade[]>(closedTrades);
   const autoTradeRef = useRef<boolean>(autoTrade);
   const emergencyStoppedRef = useRef<boolean>(emergencyStopped);
   const scannerEnabledRef = useRef<boolean>(scannerEnabled);
@@ -362,9 +394,12 @@ export function App() {
   equityKillSwitchRef.current = equityKillSwitch;
   emergencyEquityStopRef.current = emergencyEquityStop;
   fastProfitProtectionRef.current = fastProfitProtection;
+  immediateHedgeRef.current = immediateHedge;
+  hedgeBasketsRef.current = hedgeBaskets;
   pivotTrendCandlesRef.current = pivotTrendCandles;
   marketsRef.current = markets;
   openTradesRef.current = openTrades;
+  closedTradesRef.current = closedTrades;
   autoTradeRef.current = autoTrade;
   emergencyStoppedRef.current = emergencyStopped;
   scannerEnabledRef.current = scannerEnabled;
@@ -443,8 +478,22 @@ export function App() {
         if (expiresAt <= now) protectionCooldownRef.current.delete(k);
       }
 
+      const hedgedLegTickets = new Set<number>();
+      for (const b of hedgeBasketsRef.current) {
+        if (b.status !== 'BASKET_CLOSED' && b.hedges.some((h) => h.isOpen)) {
+          hedgedLegTickets.add(b.originalTicket);
+          for (const h of b.hedges) {
+            if (h.isOpen) hedgedLegTickets.add(h.ticket);
+          }
+        }
+      }
+
       for (const trade of positions) {
         if (inFlightProtectionTicketsRef.current.has(trade.id)) continue;
+        // Let Basket Management govern active hedged baskets rather than closing individual legs independently
+        if (hedgedLegTickets.has(trade.id) || isHedgeOrderComment(trade.comment)) {
+          continue;
+        }
         const market =
           liveMarkets.find((m) => m.symbol === trade.symbol) ||
           liveMarkets.find((m) => m.symbol.toLowerCase() === trade.symbol.toLowerCase());
@@ -525,6 +574,557 @@ export function App() {
     [appendLog]
   );
 
+  const runImmediateHedgeCycle = useCallback(
+    async (params: {
+      positions: OpenTrade[];
+      history: ClosedTrade[];
+      liveMarkets: MarketSymbol[];
+      account: { freeMargin: number; tradeAllowed: boolean; marginMode?: AccountInfo['marginMode'] } | null;
+      mode: DataSourceMode;
+      serverTimeSec?: number;
+    }) => {
+      const cfg = immediateHedgeRef.current;
+      const cfgCheck = validateImmediateHedgeConfig(cfg);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      // Ensure active session positions keep a first-seen timestamp
+      const activeIds = new Set(params.positions.map((p) => p.id));
+      for (const existingId of positionFirstSeenMsRef.current.keys()) {
+        if (!activeIds.has(existingId)) {
+          positionFirstSeenMsRef.current.delete(existingId);
+        }
+      }
+      const enrichedPositions = params.positions.map((p) => {
+        let seenMs = p.openTimestampMs ?? positionFirstSeenMsRef.current.get(p.id);
+        if (!seenMs) {
+          seenMs = nowMs;
+          positionFirstSeenMsRef.current.set(p.id, seenMs);
+        }
+        return { ...p, openTimestampMs: seenMs };
+      });
+
+      const hasActiveBaskets = hedgeBasketsRef.current.some((b) => b.status !== 'BASKET_CLOSED');
+      if (!cfg.enabled && !hasActiveBaskets) {
+        setHedgeAccountBlockedReason(null);
+        return;
+      }
+
+      let nextBaskets = reconcileHedgeBaskets({
+        existingBaskets: hedgeBasketsRef.current,
+        openTrades: enrichedPositions,
+        closedTrades: params.history,
+        markets: params.liveMarkets,
+        config: cfg,
+        dataSourceMode: params.mode,
+        nowIso,
+      });
+
+      const logThrottled = (
+        key: string,
+        message: string,
+        level: ActivityLogItem['level'],
+        icon: ActivityLogItem['iconType'],
+        cooldownMs = 15000
+      ) => {
+        const exp = hedgeLogCooldownRef.current.get(key) ?? 0;
+        if (exp <= Date.now()) {
+          hedgeLogCooldownRef.current.set(key, Date.now() + cooldownMs);
+          appendLog(message, level, icon);
+        }
+      };
+
+      const closeTicketSafe = async (
+        ticket: number,
+        closeCategory: ClosedTrade['closeReason'],
+        commentTag: string
+      ) => {
+        if (params.mode === 'LIVE_MT5') {
+          try {
+            await bridgeClientRef.current.closePosition(ticket, {
+              expectedMode: accountModeRef.current,
+              confirmReal: realConfirmedRef.current,
+              comment: commentTag,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '';
+            if (!/not found|404/i.test(msg)) {
+              throw err;
+            }
+          }
+          return;
+        }
+
+        setOpenTrades((prev) => {
+          const target = prev.find((t) => t.id === ticket);
+          if (!target) return prev;
+          const mkt =
+            params.liveMarkets.find((m) => m.symbol === target.symbol) ||
+            marketsRef.current.find((m) => m.symbol === target.symbol);
+          const closePrice = mkt ? (target.type === 'BUY' ? mkt.bid : mkt.ask) : target.entryPrice;
+          setSimBalance((b) => Number((b + target.profit).toFixed(2)));
+          setClosedTrades((hist) => [
+            {
+              ...target,
+              closePrice,
+              closedAt: formatTimestamp(new Date()),
+              closeReason: closeCategory,
+            },
+            ...hist,
+          ]);
+          return prev.filter((t) => t.id !== ticket);
+        });
+      };
+
+      // 1. Evaluate basket exits (profit target, max basket loss, orphan hedge handling)
+      if (!emergencyStoppedRef.current && !(accountModeRef.current === 'REAL' && !realConfirmedRef.current)) {
+        for (let i = 0; i < nextBaskets.length; i++) {
+          const b = nextBaskets[i];
+          if (b.status === 'BASKET_CLOSED') continue;
+          if (inFlightBasketCloseRef.current.has(b.basketId)) continue;
+
+          const exitDecision = evaluateBasketExitDecision(b, cfg);
+          if (!exitDecision.shouldExit || exitDecision.orderedTicketsToClose.length === 0) continue;
+
+          inFlightBasketCloseRef.current.add(b.basketId);
+          try {
+            for (const ticket of exitDecision.orderedTicketsToClose) {
+              await closeTicketSafe(ticket, exitDecision.closeCategory, exitDecision.closeCategory);
+            }
+            nextBaskets[i] = {
+              ...b,
+              originalOpen: false,
+              hedges: b.hedges.map((h) => ({ ...h, isOpen: false })),
+              status: 'BASKET_CLOSED',
+              statusDetail: exitDecision.reason,
+              closeReason: exitDecision.reason,
+              closedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            };
+            appendLog(
+              `Basket Closed (${b.symbol} #${b.originalTicket}): ${exitDecision.reason}`,
+              exitDecision.closeCategory === 'Hedge Basket Protection' ? 'warning' : 'success',
+              'check'
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Basket exit close failed';
+            logThrottled(
+              `basket-exit-err:${b.basketId}`,
+              `Basket Exit Error (${b.symbol} #${b.originalTicket}): ${msg}`,
+              'error',
+              'stop',
+              5000
+            );
+          } finally {
+            inFlightBasketCloseRef.current.delete(b.basketId);
+          }
+        }
+      }
+
+      // 2. Evaluate new Immediate Hedge triggers on eligible bot-managed open positions
+      if (cfg.enabled && cfgCheck.valid && !(accountModeRef.current === 'REAL' && !realConfirmedRef.current)) {
+        const evalRes = evaluateImmediateHedgeCandidates({
+          config: cfg,
+          dataSourceMode: params.mode,
+          marginMode: params.account?.marginMode ?? bridgeStatus?.marginMode,
+          tradeAllowed: params.account?.tradeAllowed ?? true,
+          freeMargin: params.account?.freeMargin ?? null,
+          openTrades: enrichedPositions,
+          markets: params.liveMarkets,
+          baskets: nextBaskets,
+          nowMs,
+          brokerServerTimeSec: params.serverTimeSec,
+          inFlightOriginals: inFlightHedgeOriginalsRef.current,
+          emergencyStopped: emergencyStoppedRef.current,
+        });
+
+        setHedgeAccountBlockedReason(evalRes.accountBlockedReason);
+        if (evalRes.accountBlockedReason) {
+          logThrottled(
+            `hedge-acct-block:${evalRes.accountBlockedReason}`,
+            evalRes.accountBlockedReason,
+            'warning',
+            'stop',
+            30000
+          );
+        }
+
+        const basketIdxByOrig = new Map<number, number>();
+        nextBaskets.forEach((b, idx) => basketIdxByOrig.set(b.originalTicket, idx));
+        const upsertBasket = (updatedBasket: HedgeBasket) => {
+          const idx = basketIdxByOrig.get(updatedBasket.originalTicket);
+          if (idx !== undefined) {
+            nextBaskets[idx] = updatedBasket;
+          } else {
+            basketIdxByOrig.set(updatedBasket.originalTicket, nextBaskets.length);
+            nextBaskets.push(updatedBasket);
+          }
+        };
+
+        for (const decision of evalRes.decisions) {
+          if (decision.action !== 'READY_TO_HEDGE') {
+            if (decision.action === 'BLOCKED') {
+              logThrottled(
+                `hedge-blocked:${decision.originalTrade.id}:${decision.reason}`,
+                `Hedge Blocked (#${decision.originalTrade.id} ${decision.originalTrade.symbol}): ${decision.reason}`,
+                'warning',
+                'stop',
+                15000
+              );
+            }
+            upsertBasket(decision.basket);
+            continue;
+          }
+
+          const orig = decision.originalTrade;
+          if (inFlightHedgeOriginalsRef.current.has(orig.id)) continue;
+
+          inFlightHedgeOriginalsRef.current.add(orig.id);
+          const submittedBasket: HedgeBasket = {
+            ...decision.basket,
+            status: 'HEDGE_SUBMITTED',
+            statusDetail: `Submitting ${decision.oppositeSide} hedge (${decision.hedgeLots.toFixed(2)} lots)`,
+            rejectionReason: null,
+            updatedAt: new Date().toISOString(),
+          };
+          upsertBasket(submittedBasket);
+          hedgeBasketsRef.current = nextBaskets;
+          setHedgeBaskets([...nextBaskets]);
+
+          appendLog(
+            `Adverse movement detected on ${orig.type} #${orig.id} (${orig.symbol}, ${decision.adversePips.toFixed(
+              1
+            )} pips) — Hedge order submitted (${decision.oppositeSide} ${decision.hedgeLots.toFixed(2)} lots)`,
+            'warning',
+            'order'
+          );
+
+          try {
+            if (params.mode === 'LIVE_MT5') {
+              const client = bridgeClientRef.current;
+              const [freshSnap, freshAcct, freshSymResp] = await Promise.all([
+                client.getPositionsSnapshot(),
+                client.getAccount(),
+                client.getSymbols(20, '', [orig.symbol]),
+              ]);
+              const freshOrig = freshSnap.positions.find((p) => p.id === orig.id);
+              if (!freshOrig) {
+                const closedEarly: HedgeBasket = {
+                  ...submittedBasket,
+                  originalOpen: false,
+                  status: 'BASKET_CLOSED',
+                  statusDetail: 'Original position closed before hedge execution',
+                  closeReason: 'Original position closed before hedge execution',
+                  closedAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                };
+                upsertBasket(closedEarly);
+                appendLog(
+                  `Hedge Aborted (#${orig.id} ${orig.symbol}): Original position closed before hedge order submission`,
+                  'info',
+                  'info'
+                );
+                continue;
+              }
+
+              const freshMarket =
+                freshSymResp.symbols.find((m) => m.symbol === orig.symbol) ||
+                params.liveMarkets.find((m) => m.symbol === orig.symbol);
+
+              if (!freshMarket) {
+                throw new Error(`Live quotes unavailable for ${orig.symbol}`);
+              }
+
+              // Re-confirm adverse trigger, spread, permissions, and margin right before order_send
+              const recheck = evaluateImmediateHedgeCandidates({
+                config: cfg,
+                dataSourceMode: 'LIVE_MT5',
+                marginMode: freshAcct.marginMode,
+                tradeAllowed: freshAcct.tradeAllowed,
+                freeMargin: freshAcct.freeMargin,
+                openTrades: freshSnap.positions.map((p) => ({
+                  ...p,
+                  openTimestampMs:
+                    p.openTimestampMs ?? positionFirstSeenMsRef.current.get(p.id) ?? nowMs,
+                })),
+                markets: [freshMarket],
+                baskets: nextBaskets.map((b) =>
+                  b.originalTicket === orig.id ? { ...b, status: 'ADVERSE_DETECTED' } : b
+                ),
+                nowMs: Date.now(),
+                brokerServerTimeSec: freshSnap.serverTime ?? params.serverTimeSec,
+                inFlightOriginals: new Set(),
+                emergencyStopped: emergencyStoppedRef.current,
+              });
+              const recheckDecision = recheck.decisions.find(
+                (d) => d.originalTrade.id === orig.id
+              );
+              if (!recheckDecision || recheckDecision.action !== 'READY_TO_HEDGE') {
+                const abortReason = recheckDecision?.reason || 'Pre-execution recheck aborted';
+                upsertBasket({
+                  ...submittedBasket,
+                  status: recheckDecision?.status ?? 'MONITORING_ORIGINAL',
+                  statusDetail: abortReason,
+                  rejectionReason:
+                    recheckDecision?.status === 'HEDGE_REJECTED' ? abortReason : null,
+                  updatedAt: new Date().toISOString(),
+                });
+                continue;
+              }
+
+              const hedgeComment = buildHedgeOrderComment(orig.id);
+              const res = await client.placeOrder({
+                symbol: freshMarket.symbol,
+                side: recheckDecision.oppositeSide,
+                lots: recheckDecision.hedgeLots,
+                slPips: 0,
+                tpPips: 0,
+                expectedMode: accountModeRef.current,
+                confirmReal: realConfirmedRef.current,
+                source: 'AUTO',
+                comment: hedgeComment,
+                clientOrderId: `hedge:${orig.id}:${submittedBasket.retryCount}:${Date.now()}`,
+              });
+
+              const filledLots = res.lots;
+              const requestedLots = res.requested_lots ?? recheckDecision.hedgeLots;
+              const isPartial = Boolean(res.partial_fill);
+              positionFirstSeenMsRef.current.set(res.position_ticket, Date.now());
+
+              const newLeg = {
+                ticket: res.position_ticket,
+                symbol: res.symbol,
+                side: res.side,
+                requestedLots,
+                filledLots,
+                entryPrice: res.entry_price,
+                currentPrice: res.entry_price,
+                floatingProfit: 0,
+                openedAt: formatTimestamp(new Date()),
+                openTimeSec: res.open_time,
+                partialFill: isPartial,
+                comment: res.position_comment || hedgeComment,
+                isOpen: true,
+              };
+
+              const updatedHedges = [...submittedBasket.hedges, newLeg];
+              const openHedgeLots = updatedHedges
+                .filter((h) => h.isOpen)
+                .reduce((s, h) => s + h.filledLots, 0);
+
+              upsertBasket({
+                ...submittedBasket,
+                hedges: updatedHedges,
+                status: 'HEDGE_CONFIRMED',
+                statusDetail: isPartial
+                  ? `Hedge confirmed (partial fill ${filledLots}/${requestedLots} lots)`
+                  : `Hedge #${res.position_ticket} confirmed (${filledLots.toFixed(2)} lots)`,
+                rejectionReason: null,
+                currentHedgeRatio:
+                  orig.lots > 0 ? Number((openHedgeLots / orig.lots).toFixed(2)) : 0,
+                updatedAt: new Date().toISOString(),
+              });
+
+              appendLog(
+                `Hedge confirmed: ${res.side} #${res.position_ticket} (${filledLots.toFixed(2)} lots${
+                  isPartial ? ` partial of ${requestedLots.toFixed(2)}` : ''
+                }) @ ${res.entry_price.toFixed(freshMarket.decimals)} linked to #${orig.id}`,
+                'success',
+                'check'
+              );
+            } else {
+              // SIMULATION execution
+              const simOrigStillOpen = openTradesRef.current.some((t) => t.id === orig.id);
+              if (!simOrigStillOpen) {
+                upsertBasket({
+                  ...submittedBasket,
+                  originalOpen: false,
+                  status: 'BASKET_CLOSED',
+                  statusDetail: 'Original position closed before hedge execution',
+                  closeReason: 'Original position closed before hedge execution',
+                  closedAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                });
+                continue;
+              }
+              const simMarket =
+                params.liveMarkets.find((m) => m.symbol === orig.symbol) ||
+                marketsRef.current.find((m) => m.symbol === orig.symbol);
+              if (!simMarket) throw new Error(`Missing market ${orig.symbol}`);
+
+              const entryPx =
+                decision.oppositeSide === 'BUY' ? simMarket.ask : simMarket.bid;
+              const hedgeTicketId = nextSimTradeIdRef.current++;
+              const hedgeComment = buildHedgeOrderComment(orig.id);
+              const initProfit = Number(
+                (-(simMarket.spreadPips * decision.hedgeLots * 0.5)).toFixed(2)
+              );
+              const simHedgeTrade: OpenTrade = {
+                id: hedgeTicketId,
+                symbol: simMarket.symbol,
+                type: decision.oppositeSide,
+                lots: decision.hedgeLots,
+                entryPrice: Number(entryPx.toFixed(simMarket.decimals)),
+                currentPrice: Number(entryPx.toFixed(simMarket.decimals)),
+                sl: 0,
+                tp: 0,
+                profit: initProfit,
+                netProfit: initProfit,
+                openedAt: formatTimestamp(new Date()),
+                openTimestampMs: Date.now(),
+                comment: hedgeComment,
+                source: 'AUTO',
+              };
+              positionFirstSeenMsRef.current.set(hedgeTicketId, Date.now());
+              setOpenTrades((prev) => [simHedgeTrade, ...prev]);
+
+              const updatedHedges = [
+                ...submittedBasket.hedges,
+                {
+                  ticket: hedgeTicketId,
+                  symbol: simMarket.symbol,
+                  side: decision.oppositeSide,
+                  requestedLots: decision.hedgeLots,
+                  filledLots: decision.hedgeLots,
+                  entryPrice: simHedgeTrade.entryPrice,
+                  currentPrice: simHedgeTrade.entryPrice,
+                  floatingProfit: initProfit,
+                  openedAt: simHedgeTrade.openedAt,
+                  partialFill: false,
+                  comment: hedgeComment,
+                  isOpen: true,
+                },
+              ];
+              const openHedgeLots = updatedHedges
+                .filter((h) => h.isOpen)
+                .reduce((s, h) => s + h.filledLots, 0);
+
+              upsertBasket({
+                ...submittedBasket,
+                hedges: updatedHedges,
+                status: 'HEDGE_CONFIRMED',
+                statusDetail: `[SIM] Hedge #${hedgeTicketId} confirmed (${decision.hedgeLots.toFixed(2)} lots)`,
+                rejectionReason: null,
+                currentHedgeRatio:
+                  orig.lots > 0 ? Number((openHedgeLots / orig.lots).toFixed(2)) : 0,
+                combinedNetPnL: Number((submittedBasket.originalFloatingProfit + initProfit).toFixed(2)),
+                updatedAt: new Date().toISOString(),
+              });
+              appendLog(
+                `[SIM] Hedge confirmed: ${decision.oppositeSide} #${hedgeTicketId} (${decision.hedgeLots.toFixed(
+                  2
+                )} lots) @ ${simHedgeTrade.entryPrice.toFixed(simMarket.decimals)} linked to #${orig.id}`,
+                'success',
+                'check'
+              );
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Hedge order rejected by broker';
+            const nextRetry = submittedBasket.retryCount + 1;
+            upsertBasket({
+              ...submittedBasket,
+              retryCount: nextRetry,
+              status: 'HEDGE_REJECTED',
+              statusDetail: msg,
+              rejectionReason: msg,
+              updatedAt: new Date().toISOString(),
+            });
+            appendLog(`Hedge Rejected (#${orig.id} ${orig.symbol}): ${msg}`, 'error', 'stop');
+          } finally {
+            inFlightHedgeOriginalsRef.current.delete(orig.id);
+          }
+        }
+      } else {
+        setHedgeAccountBlockedReason(null);
+      }
+
+      hedgeBasketsRef.current = nextBaskets;
+      setHedgeBaskets(nextBaskets);
+    },
+    [appendLog, bridgeStatus?.marginMode]
+  );
+
+  const handleCloseHedgeBasket = useCallback(
+    async (basketId: string) => {
+      const target = hedgeBasketsRef.current.find((b) => b.basketId === basketId);
+      if (!target || inFlightBasketCloseRef.current.has(basketId)) return;
+
+      const ticketsToClose = [
+        ...(target.originalOpen ? [target.originalTicket] : []),
+        ...target.hedges.filter((h) => h.isOpen).map((h) => h.ticket),
+      ];
+      if (ticketsToClose.length === 0) return;
+
+      inFlightBasketCloseRef.current.add(basketId);
+      try {
+        if (dataSourceModeRef.current === 'LIVE_MT5') {
+          for (const ticket of ticketsToClose) {
+            try {
+              await bridgeClientRef.current.closePosition(ticket, {
+                expectedMode: accountModeRef.current,
+                confirmReal: realConfirmedRef.current,
+                comment: 'ManualBasketClose',
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : '';
+              if (!/not found|404/i.test(msg)) throw err;
+            }
+          }
+        } else {
+          const closeSet = new Set(ticketsToClose);
+          setOpenTrades((prev) => {
+            const closing = prev.filter((t) => closeSet.has(t.id));
+            let realized = 0;
+            const nowStr = formatTimestamp(new Date());
+            const closedList: ClosedTrade[] = closing.map((t) => {
+              realized += t.profit;
+              const m = marketsRef.current.find((mk) => mk.symbol === t.symbol);
+              return {
+                ...t,
+                closePrice: m ? (t.type === 'BUY' ? m.bid : m.ask) : t.entryPrice,
+                closedAt: nowStr,
+                closeReason: 'Manual Basket Close',
+              };
+            });
+            if (closedList.length > 0) {
+              setSimBalance((b) => Number((b + realized).toFixed(2)));
+              setClosedTrades((hist) => [...closedList, ...hist]);
+            }
+            return prev.filter((t) => !closeSet.has(t.id));
+          });
+        }
+
+        const updated = hedgeBasketsRef.current.map((b) =>
+          b.basketId === basketId
+            ? {
+                ...b,
+                originalOpen: false,
+                hedges: b.hedges.map((h) => ({ ...h, isOpen: false })),
+                status: 'BASKET_CLOSED' as const,
+                statusDetail: 'Manually closed by user',
+                closeReason: 'Manual Basket Close',
+                closedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              }
+            : b
+        );
+        hedgeBasketsRef.current = updated;
+        setHedgeBaskets(updated);
+        appendLog(
+          `Closed Hedge Basket (${target.symbol} #${target.originalTicket})`,
+          'info',
+          'order'
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to close hedge basket';
+        appendLog(`Close Basket Failed (${target.symbol}): ${msg}`, 'error', 'stop');
+      } finally {
+        inFlightBasketCloseRef.current.delete(basketId);
+      }
+    },
+    [appendLog]
+  );
+
   // Sync full live snapshot from local MT5 Bridge
   const syncFromLiveBridge = useCallback(
     async (overrides?: {
@@ -571,12 +1171,13 @@ export function App() {
           new Set([...buildPrioritySymbolRequests(activeSelectedSymbol), ...openPosSymbols])
         );
 
-        const [acct, symResp, positions, history] = await Promise.all([
+        const [acct, symResp, posSnap, history] = await Promise.all([
           client.getAccount(),
           client.getSymbols(120, '', prioritySymbols),
-          client.getPositions(),
+          client.getPositionsSnapshot(),
           client.getHistory(7),
         ]);
+        const positions = posSnap.positions;
 
         // Ensure open positions (even on removed instruments) keep live quotes/specs for protection
         let liveProtectionMarkets = [...symResp.symbols];
@@ -830,6 +1431,14 @@ export function App() {
         });
 
         await runLiveFastProfitProtection(positions, liveProtectionMarkets);
+        await runImmediateHedgeCycle({
+          positions,
+          history,
+          liveMarkets: liveProtectionMarkets,
+          account: acct,
+          mode: 'LIVE_MT5',
+          serverTimeSec: posSnap.serverTime ?? (brokerNowSec > 0 ? brokerNowSec : undefined),
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Lost connection to local MT5 bridge';
         setBridgeError(msg);
@@ -841,7 +1450,7 @@ export function App() {
         isPollingBridgeRef.current = false;
       }
     },
-    [appendLog, runLiveFastProfitProtection]
+    [appendLog, runLiveFastProfitProtection, runImmediateHedgeCycle]
   );
 
   // Hydrate persisted settings before probing local MT5 bridge on startup
@@ -891,6 +1500,9 @@ export function App() {
           const restoredFastProfit = restored.fastProfitProtection
             ? validateFastProfitProtectionConfig(restored.fastProfitProtection).normalized
             : { ...DEFAULT_FAST_PROFIT_PROTECTION };
+          const restoredImmediateHedge = restored.immediateHedge
+            ? validateImmediateHedgeConfig(restored.immediateHedge).normalized
+            : createDefaultImmediateHedgeConfig();
 
           selectedSymbolRef.current = restored.selectedSymbol;
           mt5TerminalPathRef.current = restoredTerminalPath;
@@ -900,6 +1512,7 @@ export function App() {
           equityKillSwitchRef.current = restoredKillSwitch;
           emergencyEquityStopRef.current = restoredEmergencyStop;
           fastProfitProtectionRef.current = restoredFastProfit;
+          immediateHedgeRef.current = restoredImmediateHedge;
           hydratedOverrides = {
             selectedSymbol: restored.selectedSymbol,
             settings: restored.settings,
@@ -921,6 +1534,7 @@ export function App() {
             equityKillSwitch: restoredKillSwitch,
             emergencyEquityStop: restoredEmergencyStop,
             fastProfitProtection: restoredFastProfit,
+            immediateHedge: restoredImmediateHedge,
           });
           lastSavedSnapshotRef.current = restoredSnapshotKey;
           latestPayloadRef.current = {
@@ -931,6 +1545,7 @@ export function App() {
             equityKillSwitch: restoredKillSwitch,
             emergencyEquityStop: restoredEmergencyStop,
             fastProfitProtection: restoredFastProfit,
+            immediateHedge: restoredImmediateHedge,
           };
           pendingUnsavedRef.current = false;
 
@@ -942,6 +1557,7 @@ export function App() {
           setEmergencyEquityStop(restoredEmergencyStop);
           setInlineNextTarget(String(restoredKillSwitch.targetAmount));
           setFastProfitProtection(restoredFastProfit);
+          setImmediateHedge(restoredImmediateHedge);
           setManualLots(restored.manualLots);
           setSelectedSymbol(restored.selectedSymbol);
           setScannerEnabled(restored.scannerEnabled);
@@ -1020,8 +1636,17 @@ export function App() {
             equityKillSwitch: DEFAULT_EQUITY_KILL_SWITCH,
             emergencyEquityStop: DEFAULT_EMERGENCY_EQUITY_STOP,
             fastProfitProtection: DEFAULT_FAST_PROFIT_PROTECTION,
+            immediateHedge: createDefaultImmediateHedgeConfig(),
           });
         }
+
+        // Load persisted hedge baskets cleanly across restarts
+        const restoredBaskets = await loadPersistedHedgeBasketsClient().catch(() => []);
+        if (!cancelled && Array.isArray(restoredBaskets) && restoredBaskets.length > 0) {
+          hedgeBasketsRef.current = restoredBaskets;
+          setHedgeBaskets(restoredBaskets);
+        }
+        hasHydratedBasketsRef.current = true;
       } catch {
         // Keep safe defaults if local storage read fails
       } finally {
@@ -1387,8 +2012,10 @@ export function App() {
             expectedMode: accountMode,
             confirmReal: realConfirmed,
             source,
+            comment: source === 'MANUAL' ? BOT_MANUAL_COMMENT : BOT_AUTO_COMMENT,
             clientOrderId,
           });
+          positionFirstSeenMsRef.current.set(res.position_ticket, Date.now());
           appendLog(
             `Verified ${res.side} #${res.position_ticket}: ${res.symbol} (${res.lots.toFixed(
               2
@@ -1459,6 +2086,7 @@ export function App() {
               ).toFixed(market.decimals)
             );
 
+      const simOpenMs = Date.now();
       const newTrade: OpenTrade = {
         id: nextSimTradeIdRef.current++,
         symbol: market.symbol,
@@ -1469,8 +2097,11 @@ export function App() {
         tp,
         profit: Number((-(market.spreadPips * lots * 0.5)).toFixed(2)),
         openedAt: formatTimestamp(new Date()),
+        openTimestampMs: simOpenMs,
+        comment: source === 'MANUAL' ? BOT_MANUAL_COMMENT : BOT_AUTO_COMMENT,
         source,
       };
+      positionFirstSeenMsRef.current.set(newTrade.id, simOpenMs);
 
       setOpenTrades((prev) => [newTrade, ...prev]);
       appendLog(
@@ -1791,6 +2422,13 @@ export function App() {
     setFastProfitProtection((prev) => ({ ...prev, [key]: value }));
   };
 
+  const updateImmediateHedgeSetting = <K extends keyof ImmediateHedgeConfig>(
+    key: K,
+    value: ImmediateHedgeConfig[K]
+  ) => {
+    setImmediateHedge((prev) => ({ ...prev, [key]: value }));
+  };
+
   const pivotValidation = useMemo(
     () => validatePivotEngulfingConfig(pivotEngulfing),
     [pivotEngulfing]
@@ -1804,6 +2442,11 @@ export function App() {
   const fastProfitValidation = useMemo(
     () => validateFastProfitProtectionConfig(fastProfitProtection),
     [fastProfitProtection]
+  );
+
+  const immediateHedgeValidation = useMemo(
+    () => validateImmediateHedgeConfig(immediateHedge),
+    [immediateHedge]
   );
 
   // Immediately re-evaluate scanner scores & biases on settings change (never places any trade)
@@ -1861,6 +2504,7 @@ export function App() {
       equityKillSwitch,
       emergencyEquityStop,
       fastProfitProtection,
+      immediateHedge,
     }),
     [
       mt5TerminalPath,
@@ -1875,6 +2519,7 @@ export function App() {
       equityKillSwitch,
       emergencyEquityStop,
       fastProfitProtection,
+      immediateHedge,
     ]
   );
 
@@ -1941,6 +2586,20 @@ export function App() {
           const firstErr =
             Object.values(fastCheck.errors)[0] ||
             'Fix invalid Fast Profit Protection pips (1-100) before saving';
+          setSaveSettingsError(firstErr);
+          if (source === 'manual') {
+            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
+          }
+          return;
+        }
+      }
+
+      if (payload.immediateHedge) {
+        const hedgeCheck = validateImmediateHedgeConfig(payload.immediateHedge);
+        if (!hedgeCheck.valid) {
+          const firstErr =
+            Object.values(hedgeCheck.errors)[0] ||
+            'Fix invalid Immediate Hedge Management parameters before saving';
           setSaveSettingsError(firstErr);
           if (source === 'manual') {
             appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
@@ -2292,7 +2951,8 @@ export function App() {
       !slTpValidation.valid ||
       !killSwitchValidation.valid ||
       !emergencyEquityStopValidation.valid ||
-      !fastProfitValidation.valid
+      !fastProfitValidation.valid ||
+      !immediateHedgeValidation.valid
     ) {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
@@ -2324,8 +2984,15 @@ export function App() {
     killSwitchValidation.valid,
     emergencyEquityStopValidation.valid,
     fastProfitValidation.valid,
+    immediateHedgeValidation.valid,
     performSaveSettings,
   ]);
+
+  // Persist hedge basket state automatically across restarts
+  useEffect(() => {
+    if (!hasHydratedBasketsRef.current) return;
+    void savePersistedHedgeBasketsClient(hedgeBaskets);
+  }, [hedgeBaskets]);
 
   // Immediately evaluate Fast Profit Protection on existing live MT5 open positions when settings change
   useEffect(() => {
@@ -2373,6 +3040,9 @@ export function App() {
         ).valid &&
         validateTrendPullbackConfig(
           latestPayloadRef.current.trendPullback ?? DEFAULT_TREND_PULLBACK_CONFIG
+        ).valid &&
+        validateImmediateHedgeConfig(
+          latestPayloadRef.current.immediateHedge ?? createDefaultImmediateHedgeConfig()
         ).valid
       ) {
         flushPersistedSettingsOnUnload(latestPayloadRef.current);
@@ -2595,6 +3265,94 @@ export function App() {
     };
   }, [dataSourceMode, simBalance, syncFromLiveBridge, executeOrder, appendLog]);
 
+  // Fast Sub-Second Live MT5 Position & Hedge Monitoring Loop (~500ms while positions or baskets exist)
+  const hasActiveHedgeBaskets = useMemo(
+    () => hedgeBaskets.some((b) => b.status !== 'BASKET_CLOSED'),
+    [hedgeBaskets]
+  );
+
+  useEffect(() => {
+    if (
+      dataSourceMode !== 'LIVE_MT5' ||
+      !bridgeStatus?.mt5Connected ||
+      (!immediateHedge.enabled && !hasActiveHedgeBaskets) ||
+      (openTrades.length === 0 && !hasActiveHedgeBaskets)
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let fastTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const fastTick = async () => {
+      if (cancelled) return;
+      if (!isPollingBridgeRef.current && !isFastHedgeTickingRef.current) {
+        isFastHedgeTickingRef.current = true;
+        try {
+          const client = bridgeClientRef.current;
+          const openSyms = Array.from(
+            new Set(openTradesRef.current.map((t) => t.symbol).filter(Boolean))
+          );
+          const [posSnap, acct, symResp] = await Promise.all([
+            client.getPositionsSnapshot(),
+            client.getAccount(),
+            openSyms.length > 0
+              ? client.getSymbols(Math.max(30, openSyms.length), '', openSyms)
+              : Promise.resolve({ symbols: [] as MarketSymbol[] }),
+          ]);
+          if (cancelled) return;
+
+          const mergedMarkets = [...positionMarketsRef.current];
+          for (const s of symResp.symbols) {
+            const idx = mergedMarkets.findIndex((m) => m.symbol === s.symbol);
+            if (idx >= 0) {
+              mergedMarkets[idx] = { ...mergedMarkets[idx], ...s, candles: mergedMarkets[idx].candles };
+            } else {
+              mergedMarkets.push(s);
+            }
+          }
+          positionMarketsRef.current = mergedMarkets;
+
+          setLiveAccount(acct);
+          setOpenTrades(posSnap.positions);
+          if (posSnap.serverTime && posSnap.serverTime > 1_000_000_000) {
+            setBridgeServerTimeSec(posSnap.serverTime);
+          }
+
+          await runImmediateHedgeCycle({
+            positions: posSnap.positions,
+            history: closedTradesRef.current,
+            liveMarkets: mergedMarkets,
+            account: acct,
+            mode: 'LIVE_MT5',
+            serverTimeSec: posSnap.serverTime ?? brokerClockAnchorRef.current?.serverTimeSec,
+          });
+        } catch {
+          // Regular 1.5s poll handles bridge disconnect telemetry cleanly
+        } finally {
+          isFastHedgeTickingRef.current = false;
+        }
+      }
+
+      if (!cancelled) {
+        fastTimer = setTimeout(() => void fastTick(), 500);
+      }
+    };
+
+    fastTimer = setTimeout(() => void fastTick(), 500);
+    return () => {
+      cancelled = true;
+      if (fastTimer) clearTimeout(fastTimer);
+    };
+  }, [
+    dataSourceMode,
+    bridgeStatus?.mt5Connected,
+    immediateHedge.enabled,
+    hasActiveHedgeBaskets,
+    openTrades.length,
+    runImmediateHedgeCycle,
+  ]);
+
   // Preview Simulation Loop (runs only when LIVE_MT5 bridge is not active)
   useEffect(() => {
     if (dataSourceMode === 'LIVE_MT5') {
@@ -2602,109 +3360,131 @@ export function App() {
     }
 
     const simInterval = setInterval(() => {
-      setMarkets((prevMarkets) => {
-        const updated = prevMarkets.map((mkt) => {
-          const jitter = (Math.random() - 0.485) * mkt.pipSize * 2.1;
-          const nextBid = Number(Math.max(mkt.pipSize, mkt.bid + jitter).toFixed(mkt.decimals));
-          const nextAsk = Number((nextBid + mkt.spreadPips * mkt.pipSize).toFixed(mkt.decimals));
-          const nextDayChange = Number((mkt.dayChange + jitter).toFixed(mkt.decimals));
-          const baseOpen = mkt.candles[0]?.open || nextBid;
-          const nextPct = Number((((nextBid - baseOpen) / baseOpen) * 100).toFixed(2));
+      const updated = marketsRef.current.map((mkt) => {
+        const jitter = (Math.random() - 0.485) * mkt.pipSize * 2.1;
+        const nextBid = Number(Math.max(mkt.pipSize, mkt.bid + jitter).toFixed(mkt.decimals));
+        const nextAsk = Number((nextBid + mkt.spreadPips * mkt.pipSize).toFixed(mkt.decimals));
+        const nextDayChange = Number((mkt.dayChange + jitter).toFixed(mkt.decimals));
+        const baseOpen = mkt.candles[0]?.open || nextBid;
+        const nextPct = Number((((nextBid - baseOpen) / baseOpen) * 100).toFixed(2));
 
-          const candles = [...mkt.candles];
-          const last = candles[candles.length - 1];
-          if (last) {
-            candles[candles.length - 1] = {
-              ...last,
-              close: nextBid,
-              high: Number(Math.max(last.high, nextBid).toFixed(mkt.decimals)),
-              low: Number(Math.min(last.low, nextBid).toFixed(mkt.decimals)),
-            };
-          }
-          const enriched = {
-            ...mkt,
-            bid: nextBid,
-            ask: nextAsk,
-            dayChange: nextDayChange,
-            dayChangePct: nextPct,
-            candles,
+        const candles = [...mkt.candles];
+        const last = candles[candles.length - 1];
+        if (last) {
+          candles[candles.length - 1] = {
+            ...last,
+            close: nextBid,
+            high: Number(Math.max(last.high, nextBid).toFixed(mkt.decimals)),
+            low: Number(Math.min(last.low, nextBid).toFixed(mkt.decimals)),
           };
-          const evalRes = evaluateSelectedStrategy(
-            enriched,
-            settings,
-            pivotEngulfing,
-            pivotTrendCandles,
-            simBalance,
-            manualLots,
-            trendPullback
-          );
-          return {
-            ...enriched,
-            confluenceScore: evalRes.score,
-            bias: evalRes.bias,
-          };
-        });
+        }
+        const enriched = {
+          ...mkt,
+          bid: nextBid,
+          ask: nextAsk,
+          dayChange: nextDayChange,
+          dayChangePct: nextPct,
+          candles,
+        };
+        const evalRes = evaluateSelectedStrategy(
+          enriched,
+          settingsRef.current,
+          pivotEngulfingRef.current,
+          pivotTrendCandlesRef.current,
+          simBalanceRef.current,
+          manualLotsRef.current,
+          trendPullbackRef.current
+        );
+        return {
+          ...enriched,
+          confluenceScore: evalRes.score,
+          bias: evalRes.bias,
+        };
+      });
+      setMarkets(updated);
 
-        setOpenTrades((prevTrades) => {
-          const canManageSim =
-            !emergencyStoppedRef.current &&
-            !(accountModeRef.current === 'REAL' && !realConfirmedRef.current) &&
-            fastProfitValidation.valid &&
-            (fastProfitProtection.enableQuickTakeProfit ||
-              fastProfitProtection.enableTrailingProfit ||
-              fastProfitProtection.enableBreakEven);
+      const canManageSim =
+        !emergencyStoppedRef.current &&
+        !(accountModeRef.current === 'REAL' && !realConfirmedRef.current) &&
+        fastProfitValidation.valid &&
+        (fastProfitProtectionRef.current.enableQuickTakeProfit ||
+          fastProfitProtectionRef.current.enableTrailingProfit ||
+          fastProfitProtectionRef.current.enableBreakEven);
 
-          const nextTrades: OpenTrade[] = [];
-          const quickClosed: ClosedTrade[] = [];
-          let realizedQuickProfit = 0;
-
-          for (const t of prevTrades) {
-            const m = updated.find((x) => x.symbol === t.symbol);
-            if (!m) {
-              nextTrades.push(t);
-              continue;
-            }
-            const nextProfit = calcSimTradeProfit(t, m);
-            const refreshed: OpenTrade = {
-              ...t,
-              currentPrice: t.type === 'BUY' ? m.bid : m.ask,
-              profit: nextProfit,
-              netProfit: Number((nextProfit + (t.swap ?? 0) + (t.commission ?? 0)).toFixed(2)),
-            };
-
-            if (canManageSim) {
-              const decision = evaluatePositionFastProfitProtection({
-                trade: refreshed,
-                market: m,
-                config: fastProfitProtection,
-              });
-              if (decision.action === 'CLOSE_QUICK_TP') {
-                const closePrice = refreshed.type === 'BUY' ? m.bid : m.ask;
-                realizedQuickProfit += decision.netFloatingProfit;
-                quickClosed.push({
-                  ...refreshed,
-                  closePrice,
-                  closedAt: formatTimestamp(new Date()),
-                  closeReason: 'Quick Take Profit',
-                });
-                appendLog(`[SIM] ${decision.reason}`, 'success', 'check');
-                continue;
-              }
-              if (decision.action === 'MODIFY_SL') {
-                refreshed.sl = decision.nextSl;
-              }
-            }
-            nextTrades.push(refreshed);
+      const hedgedLegTickets = new Set<number>();
+      for (const b of hedgeBasketsRef.current) {
+        if (b.status !== 'BASKET_CLOSED' && b.hedges.some((h) => h.isOpen)) {
+          hedgedLegTickets.add(b.originalTicket);
+          for (const h of b.hedges) {
+            if (h.isOpen) hedgedLegTickets.add(h.ticket);
           }
+        }
+      }
 
-          if (quickClosed.length > 0) {
-            setSimBalance((b) => Number((b + realizedQuickProfit).toFixed(2)));
-            setClosedTrades((hist) => [...quickClosed, ...hist]);
+      const nextTrades: OpenTrade[] = [];
+      const quickClosed: ClosedTrade[] = [];
+      let realizedQuickProfit = 0;
+
+      for (const t of openTradesRef.current) {
+        const m = updated.find((x) => x.symbol === t.symbol);
+        if (!m) {
+          nextTrades.push(t);
+          continue;
+        }
+        const nextProfit = calcSimTradeProfit(t, m);
+        const refreshed: OpenTrade = {
+          ...t,
+          currentPrice: t.type === 'BUY' ? m.bid : m.ask,
+          profit: nextProfit,
+          netProfit: Number((nextProfit + (t.swap ?? 0) + (t.commission ?? 0)).toFixed(2)),
+        };
+
+        if (canManageSim && !hedgedLegTickets.has(refreshed.id) && !isHedgeOrderComment(refreshed.comment)) {
+          const decision = evaluatePositionFastProfitProtection({
+            trade: refreshed,
+            market: m,
+            config: fastProfitProtectionRef.current,
+          });
+          if (decision.action === 'CLOSE_QUICK_TP') {
+            const closePrice = refreshed.type === 'BUY' ? m.bid : m.ask;
+            realizedQuickProfit += decision.netFloatingProfit;
+            quickClosed.push({
+              ...refreshed,
+              closePrice,
+              closedAt: formatTimestamp(new Date()),
+              closeReason: 'Quick Take Profit',
+            });
+            appendLog(`[SIM] ${decision.reason}`, 'success', 'check');
+            continue;
           }
-          return nextTrades;
-        });
+          if (decision.action === 'MODIFY_SL') {
+            refreshed.sl = decision.nextSl;
+          }
+        }
+        nextTrades.push(refreshed);
+      }
 
-        return updated;
+      setOpenTrades(nextTrades);
+      if (quickClosed.length > 0) {
+        setSimBalance((b) => Number((b + realizedQuickProfit).toFixed(2)));
+        setClosedTrades((hist) => [...quickClosed, ...hist]);
+      }
+
+      const simFloating = nextTrades.reduce((s, tr) => s + tr.profit, 0);
+      const simUsedMargin = nextTrades.reduce((s, tr) => s + tr.lots * 37.6, 0);
+      const simFreeMargin = Number(
+        Math.max(0, simBalanceRef.current + realizedQuickProfit + simFloating - simUsedMargin).toFixed(2)
+      );
+      void runImmediateHedgeCycle({
+        positions: nextTrades,
+        history: quickClosed.length > 0 ? [...quickClosed, ...closedTradesRef.current] : closedTradesRef.current,
+        liveMarkets: updated,
+        account: {
+          freeMargin: simFreeMargin,
+          tradeAllowed: true,
+          marginMode: 'HEDGING',
+        },
+        mode: 'SIMULATION',
       });
 
       if (
@@ -2806,6 +3586,7 @@ export function App() {
     emergencyStopped,
     scannerEnabled,
     killSwitchEvaluation.canExecuteAutoTrade,
+    fastProfitValidation.valid,
     markets,
     openTrades,
     settings,
@@ -2816,6 +3597,7 @@ export function App() {
     manualLots,
     executeOrder,
     appendLog,
+    runImmediateHedgeCycle,
   ]);
 
   const displayedAccount = useMemo(() => {
@@ -3752,6 +4534,20 @@ export function App() {
                   />
                 )}
 
+                {(immediateHedge.enabled || hasActiveHedgeBaskets || Boolean(hedgeAccountBlockedReason)) && (
+                  <HedgeMonitorPanel
+                    config={immediateHedge}
+                    baskets={hedgeBaskets}
+                    accountCurrency={displayedAccount.currency}
+                    marginMode={displayedAccount.marginMode}
+                    accountBlockedReason={hedgeAccountBlockedReason}
+                    markets={markets}
+                    onCloseBasket={(basketId) => void handleCloseHedgeBasket(basketId)}
+                    onOpenSettings={() => setActiveTab('settings')}
+                    compact
+                  />
+                )}
+
                 {/* BOTTOM ROW: Open Trades | Trading Activity Log */}
                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5">
                   <section className="xl:col-span-7 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
@@ -3919,6 +4715,11 @@ export function App() {
                 selectedSymbol={activeMarket.symbol}
                 accountCurrency={displayedAccount.currency}
                 marginMode={displayedAccount.marginMode}
+                immediateHedge={immediateHedge}
+                hedgeBaskets={hedgeBaskets}
+                hedgeAccountBlockedReason={hedgeAccountBlockedReason}
+                onCloseHedgeBasket={(basketId) => void handleCloseHedgeBasket(basketId)}
+                onOpenHedgeSettings={() => setActiveTab('settings')}
                 onSelectSymbol={setSelectedSymbol}
                 manualLots={manualLots}
                 onChangeLots={setManualLots}
@@ -3944,6 +4745,8 @@ export function App() {
                 emergencyEquityStopValidationErrors={emergencyEquityStopValidation.errors}
                 fastProfitProtection={fastProfitProtection}
                 fastProfitValidationErrors={fastProfitValidation.errors}
+                immediateHedge={immediateHedge}
+                immediateHedgeValidationErrors={immediateHedgeValidation.errors}
                 mt5TerminalPath={mt5TerminalPath}
                 bridgeConnected={isLiveConnected}
                 connectedBrokerCompany={displayedAccount.company}
@@ -3967,6 +4770,11 @@ export function App() {
                 onUpdateEmergencyEquityStop={handleUpdateEmergencyEquityStop}
                 onResetEmergencyEquityStop={handleResetEmergencyEquityStop}
                 onUpdateFastProfitProtection={updateFastProfitSetting}
+                onUpdateImmediateHedge={updateImmediateHedgeSetting}
+                onResetImmediateHedgeDefaults={() => {
+                  setImmediateHedge(createDefaultImmediateHedgeConfig());
+                  appendLog('Immediate Hedge Management settings reset to defaults', 'info', 'info');
+                }}
                 onConfirmResetKillSwitch={handleConfirmResetKillSwitch}
                 onUpdateMt5TerminalPath={setMt5TerminalPath}
                 onBrowseTerminalPath={() => void handleBrowseTerminalPath()}
@@ -4030,6 +4838,7 @@ export function App() {
                     prev.triggered ? prev : { ...DEFAULT_EMERGENCY_EQUITY_STOP }
                   );
                   setFastProfitProtection({ ...DEFAULT_FAST_PROFIT_PROTECTION });
+                  setImmediateHedge(createDefaultImmediateHedgeConfig());
                   setManualLots(0.1);
                   setSelectedSymbol('XAUUSDm');
                   setScannerEnabled(true);
