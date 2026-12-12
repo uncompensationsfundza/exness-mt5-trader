@@ -752,7 +752,10 @@ class MT5BridgeService:
                     return 400, {
                         "error": f"Selected MetaTrader 5 terminal executable was not found: {cleaned}"
                     }
-                self._selected_terminal_path = str(resolved)
+                try:
+                    self._selected_terminal_path = str(resolved.resolve())
+                except OSError:
+                    self._selected_terminal_path = str(resolved)
             else:
                 self._selected_terminal_path = ""
 
