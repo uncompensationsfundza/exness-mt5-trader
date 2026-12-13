@@ -291,7 +291,10 @@ export class MT5BridgeClient {
         commentStr.startsWith('ExnessMT5Trader-AUTO') ||
         commentStr.startsWith('MT5Trader-AUTO') ||
         commentStr.startsWith('MT5Trader-HEDGE') ||
-        commentStr.startsWith('ExnessMT5Trader-HEDGE');
+        commentStr.startsWith('ExnessMT5Trader-HEDGE') ||
+        commentStr.startsWith('MT5-REC-') ||
+        commentStr.startsWith('MT5Trader-REC-') ||
+        commentStr.startsWith('ExnessMT5Trader-REC');
       const openTimeSec = p.time ? Number(p.time) : undefined;
       return {
         id: Number(p.ticket || 0),

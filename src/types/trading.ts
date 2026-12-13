@@ -138,6 +138,10 @@ export interface ClosedTrade extends OpenTrade {
     | 'Hedge Basket Protection'
     | 'Hedge Orphan Close'
     | 'Manual Basket Close'
+    | 'Recovery Basket Target'
+    | 'Recovery Max Loss Limit'
+    | 'Recovery Orphan Close'
+    | 'Manual Recovery Close'
     | 'MT5 History';
 }
 
@@ -210,6 +214,91 @@ export interface HedgeBasket {
   adverseMovePips: number;
   triggerPips: number;
   currentHedgeRatio: number;
+  combinedNetPnL: number;
+  createdAt: string;
+  updatedAt: string;
+  closedAt?: string;
+  closeReason?: string;
+}
+
+export type RecoveryLossTriggerMode = 'LOSS_AMOUNT' | 'ADVERSE_PIPS';
+
+export type RecoveryLotSizingMode = 'MATCH_ORIGINAL' | 'FIXED_LOTS';
+
+export type RecoveryOrphanAction = 'CLOSE_IMMEDIATELY' | 'KEEP_UNTIL_TARGET';
+
+export type RecoveryStatusState =
+  | 'MONITORING_ORIGINAL'
+  | 'LOSS_TRIGGER_REACHED'
+  | 'RECOVERY_SUBMITTED'
+  | 'RECOVERY_ACTIVE'
+  | 'RECOVERY_REJECTED'
+  | 'RECOVERY_CLOSED';
+
+export interface AutomaticRecoveryConfig {
+  enabled: boolean;
+  martingaleEnabled: false;
+  lossTriggerMode: RecoveryLossTriggerMode;
+  triggerLossAmount: number;
+  triggerAdversePips: number;
+  tradesPerBatch: number;
+  lotSizingMode: RecoveryLotSizingMode;
+  fixedRecoveryLots: number;
+  maxBatches: number;
+  batchStepLossAmount: number;
+  batchStepPips: number;
+  basketProfitTarget: number;
+  enableMaxBasketLoss: boolean;
+  maxBasketLoss: number;
+  maxTotalOpenPositions: number;
+  maxSpreadPoints: number;
+  minFreeMargin: number;
+  includeManualTrades: boolean;
+  orphanAction: RecoveryOrphanAction;
+}
+
+export interface RecoveryLegRecord {
+  ticket: number;
+  batchNumber: number;
+  legIndex: number;
+  symbol: string;
+  side: OrderSide;
+  requestedLots: number;
+  filledLots: number;
+  entryPrice: number;
+  currentPrice: number;
+  floatingProfit: number;
+  openedAt: string;
+  openTimeSec?: number;
+  partialFill: boolean;
+  comment: string;
+  isOpen: boolean;
+}
+
+export interface RecoveryBasket {
+  basketId: string;
+  dataSourceMode: DataSourceMode;
+  symbol: string;
+  canonicalBase: string;
+  originalTicket: number;
+  originalSide: OrderSide;
+  originalLots: number;
+  originalEntryPrice: number;
+  originalCurrentPrice: number;
+  originalFloatingProfit: number;
+  originalOpenTimeSec?: number;
+  originalOpenedAt: string;
+  originalComment: string;
+  originalOpen: boolean;
+  batchesOpened: number;
+  lastBatchAtMs?: number;
+  lastBatchEntryCombinedPnL?: number;
+  lastBatchAdversePips?: number;
+  legs: RecoveryLegRecord[];
+  status: RecoveryStatusState;
+  statusDetail: string;
+  rejectionReason: string | null;
+  adverseMovePips: number;
   combinedNetPnL: number;
   createdAt: string;
   updatedAt: string;

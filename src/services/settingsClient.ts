@@ -1,4 +1,5 @@
 import {
+  AutomaticRecoveryConfig,
   EmergencyEquityStopConfig,
   EquityKillSwitchConfig,
   FastProfitProtectionConfig,
@@ -25,6 +26,7 @@ export interface PersistedSettingsPayload {
   emergencyEquityStop?: EmergencyEquityStopConfig;
   fastProfitProtection?: FastProfitProtectionConfig;
   immediateHedge?: ImmediateHedgeConfig;
+  automaticRecovery?: AutomaticRecoveryConfig;
 }
 
 export interface LoadSettingsResponse {
@@ -227,5 +229,6 @@ export function buildSettingsSnapshotKey(payload: Omit<PersistedSettingsPayload,
     emergencyEquityStop: payload.emergencyEquityStop ?? undefined,
     fastProfitProtection: payload.fastProfitProtection ?? undefined,
     immediateHedge: payload.immediateHedge ?? undefined,
+    automaticRecovery: payload.automaticRecovery ?? undefined,
   });
 }

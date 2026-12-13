@@ -9,6 +9,7 @@ import {
   Link2,
   OctagonAlert,
   Play,
+  RefreshCw,
   RotateCcw,
   Save,
   ShieldAlert,
@@ -18,6 +19,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  AutomaticRecoveryConfig,
   BasketExitPolicy,
   EmergencyEquityStopConfig,
   EquityGoalTargetAction,
@@ -29,6 +31,9 @@ import {
   OrphanHedgeAction,
   PivotEngulfingConfig,
   PivotTimeframe,
+  RecoveryLossTriggerMode,
+  RecoveryLotSizingMode,
+  RecoveryOrphanAction,
   StopLossMethod,
   StrategyTimeframe,
   TakeProfitMethod,
@@ -72,6 +77,15 @@ import {
   VALID_BASKET_EXIT_POLICIES,
   VALID_ORPHAN_HEDGE_ACTIONS,
 } from '../services/immediateHedgeManager';
+import {
+  RECOVERY_MAX_BATCHES_CAP,
+  RECOVERY_MAX_TRADES_PER_BATCH,
+  RECOVERY_MIN_BATCHES,
+  RECOVERY_MIN_TRADES_PER_BATCH,
+  VALID_RECOVERY_LOT_MODES,
+  VALID_RECOVERY_ORPHAN_ACTIONS,
+  VALID_RECOVERY_TRIGGER_MODES,
+} from '../services/automaticRecoveryManager';
 
 interface SettingsViewProps {
   settings: TradingSettings;
@@ -95,6 +109,8 @@ interface SettingsViewProps {
   };
   immediateHedge: ImmediateHedgeConfig;
   immediateHedgeValidationErrors: Record<string, string>;
+  automaticRecovery: AutomaticRecoveryConfig;
+  automaticRecoveryValidationErrors: Record<string, string>;
   mt5TerminalPath: string;
   bridgeConnected: boolean;
   connectedBrokerCompany?: string;
@@ -144,6 +160,11 @@ interface SettingsViewProps {
     value: ImmediateHedgeConfig[K]
   ) => void;
   onResetImmediateHedgeDefaults: () => void;
+  onUpdateAutomaticRecovery: <K extends keyof AutomaticRecoveryConfig>(
+    key: K,
+    value: AutomaticRecoveryConfig[K]
+  ) => void;
+  onResetAutomaticRecoveryDefaults: () => void;
   onConfirmResetKillSwitch: () => void;
   onUpdateMt5TerminalPath: (path: string) => void;
   onBrowseTerminalPath: () => void;
@@ -209,6 +230,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   fastProfitValidationErrors,
   immediateHedge,
   immediateHedgeValidationErrors,
+  automaticRecovery,
+  automaticRecoveryValidationErrors,
   mt5TerminalPath,
   bridgeConnected,
   connectedBrokerCompany,
@@ -234,6 +257,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateFastProfitProtection,
   onUpdateImmediateHedge,
   onResetImmediateHedgeDefaults,
+  onUpdateAutomaticRecovery,
+  onResetAutomaticRecoveryDefaults,
   onConfirmResetKillSwitch,
   onUpdateMt5TerminalPath,
   onBrowseTerminalPath,
@@ -258,6 +283,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     ...Object.values(fastProfitValidationErrors).filter((v): v is string => Boolean(v)),
     ...Object.values(pivotValidationErrors).filter((v): v is string => Boolean(v)),
     ...Object.values(trendPullbackValidationErrors).filter((v): v is string => Boolean(v)),
+    ...Object.values(immediateHedgeValidationErrors).filter((v): v is string => Boolean(v)),
+    ...Object.values(automaticRecoveryValidationErrors).filter((v): v is string => Boolean(v)),
   ];
   const hasValidationErrors = validationErrorList.length > 0;
   const isPivotStrategySelected = settings.strategy === 'Pivot Engulfing';
@@ -1774,6 +1801,519 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </label>
               );
             })}
+          </div>
+        </div>
+      </div>
+
+      {/* Automatic Recovery Trade System (Separate from Immediate Hedge Management) */}
+      <div className="bg-gradient-to-b from-[#1c212d] to-[#131823] border border-[#3a3628] rounded-md p-4 flex flex-col gap-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#2c2b26] pb-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <RefreshCw
+              className={`w-4 h-4 ${automaticRecovery.enabled ? 'text-amber-400' : 'text-slate-400'}`}
+            />
+            <h2 className="text-sm font-semibold text-white">
+              Automatic Recovery Trade System
+            </h2>
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                automaticRecovery.enabled
+                  ? 'bg-amber-500/15 border-amber-400/50 text-amber-200'
+                  : 'bg-[#0e141e] border-[#32425c] text-slate-400'
+              }`}
+            >
+              {automaticRecovery.enabled
+                ? `ENABLED · ${automaticRecovery.tradesPerBatch} TRADES/BATCH · MAX ${automaticRecovery.maxBatches} BATCHES`
+                : 'DISABLED'}
+            </span>
+            <span className="text-[10px] font-semibold px-2 py-0.5 rounded border bg-[#0e141e] border-slate-600/70 text-slate-300">
+              Martingale: OFF (Locked)
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onResetAutomaticRecoveryDefaults}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#232e42] hover:bg-[#2d3b54] border border-[#3a4a66] text-[11px] text-slate-200 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset Recovery Defaults</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Enable Automatic Recovery Toggle"
+              onClick={() => onUpdateAutomaticRecovery('enabled', !automaticRecovery.enabled)}
+              className={`px-3 py-1 rounded border text-xs font-semibold cursor-pointer transition-colors ${
+                automaticRecovery.enabled
+                  ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                  : 'bg-[#0e141e] border-[#32425c] text-slate-300 hover:text-white'
+              }`}
+            >
+              Auto Recovery: {automaticRecovery.enabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+
+        {(marginMode === 'NETTING' || marginMode === 'EXCHANGE') && (
+          <div className="rounded border border-rose-500/50 bg-rose-950/60 px-3 py-2 text-xs text-rose-200 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>
+              <strong>Recovery Basket Incompatible ({marginMode} Account):</strong> Opening opposite trades on the same instrument closes/nets the original trade on {marginMode} accounts. Automatic Recovery stays blocked automatically.
+            </span>
+          </div>
+        )}
+
+        <p className="text-[11px] text-slate-400 leading-relaxed">
+          Operates <strong>separately from Immediate Hedge Management</strong>. When an original position hits your configurable loss trigger, this system opens{' '}
+          <strong>{RECOVERY_MIN_TRADES_PER_BATCH}–{RECOVERY_MAX_TRADES_PER_BATCH} opposite-direction recovery trades</strong> on the same symbol (Martingale stays strictly{' '}
+          <strong>OFF</strong>), allows up to <strong>{automaticRecovery.maxBatches}</strong> recovery batches, and immediately closes <strong>ALL</strong> trades in the basket once combined net profit reaches your target or hits your max basket-loss limit.
+        </p>
+
+        {/* Core Trigger, Trades per Batch, Lots, and Batches */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Loss Trigger Mode</span>
+            <select
+              aria-label="Recovery Loss Trigger Mode"
+              value={automaticRecovery.lossTriggerMode}
+              onChange={(e) =>
+                onUpdateAutomaticRecovery('lossTriggerMode', e.target.value as RecoveryLossTriggerMode)
+              }
+              className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-1.5 text-white focus:outline-none focus:border-amber-400"
+            >
+              {VALID_RECOVERY_TRIGGER_MODES.map((m) => (
+                <option key={m} value={m}>
+                  {m === 'LOSS_AMOUNT'
+                    ? `Loss Amount (${accountCurrency})`
+                    : 'Adverse Price Move (Pips)'}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {automaticRecovery.lossTriggerMode === 'LOSS_AMOUNT' ? (
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300 font-medium">
+                Trigger Loss Amount ({accountCurrency})
+              </span>
+              <input
+                aria-label="Recovery Trigger Loss Amount"
+                type="number"
+                min={0.5}
+                step="0.5"
+                value={automaticRecovery.triggerLossAmount}
+                onChange={(e) =>
+                  onUpdateAutomaticRecovery('triggerLossAmount', numValue(e.target.value, 10))
+                }
+                className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                  automaticRecoveryValidationErrors.triggerLossAmount
+                    ? 'border-rose-500'
+                    : 'border-[#2f3d54] focus:border-amber-400'
+                }`}
+              />
+              {automaticRecoveryValidationErrors.triggerLossAmount && (
+                <span className="text-[10px] text-rose-400">
+                  {automaticRecoveryValidationErrors.triggerLossAmount}
+                </span>
+              )}
+            </label>
+          ) : (
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300 font-medium">Trigger Adverse Move (pips)</span>
+              <input
+                aria-label="Recovery Trigger Adverse Pips"
+                type="number"
+                min={1}
+                step={0.5}
+                value={automaticRecovery.triggerAdversePips}
+                onChange={(e) =>
+                  onUpdateAutomaticRecovery('triggerAdversePips', numValue(e.target.value, 15))
+                }
+                className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                  automaticRecoveryValidationErrors.triggerAdversePips
+                    ? 'border-rose-500'
+                    : 'border-[#2f3d54] focus:border-amber-400'
+                }`}
+              />
+              {automaticRecoveryValidationErrors.triggerAdversePips && (
+                <span className="text-[10px] text-rose-400">
+                  {automaticRecoveryValidationErrors.triggerAdversePips}
+                </span>
+              )}
+            </label>
+          )}
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Recovery Trades Per Batch ({RECOVERY_MIN_TRADES_PER_BATCH}–{RECOVERY_MAX_TRADES_PER_BATCH})
+            </span>
+            <select
+              aria-label="Recovery Trades Per Batch"
+              value={automaticRecovery.tradesPerBatch}
+              onChange={(e) =>
+                onUpdateAutomaticRecovery('tradesPerBatch', Number(e.target.value))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                automaticRecoveryValidationErrors.tradesPerBatch
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            >
+              {Array.from(
+                { length: RECOVERY_MAX_TRADES_PER_BATCH - RECOVERY_MIN_TRADES_PER_BATCH + 1 },
+                (_, idx) => RECOVERY_MIN_TRADES_PER_BATCH + idx
+              ).map((count) => (
+                <option key={`rec-count-${count}`} value={count}>
+                  {count} Opposite Trades{count === 5 ? ' (Default)' : ''}
+                </option>
+              ))}
+            </select>
+            {automaticRecoveryValidationErrors.tradesPerBatch && (
+              <span className="text-[10px] text-rose-400">
+                {automaticRecoveryValidationErrors.tradesPerBatch}
+              </span>
+            )}
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Max Recovery Batches ({RECOVERY_MIN_BATCHES}–{RECOVERY_MAX_BATCHES_CAP})
+            </span>
+            <input
+              aria-label="Recovery Max Batches"
+              type="number"
+              min={RECOVERY_MIN_BATCHES}
+              max={RECOVERY_MAX_BATCHES_CAP}
+              step={1}
+              value={automaticRecovery.maxBatches}
+              onChange={(e) =>
+                onUpdateAutomaticRecovery('maxBatches', Math.trunc(numValue(e.target.value, 3)))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                automaticRecoveryValidationErrors.maxBatches
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {automaticRecoveryValidationErrors.maxBatches && (
+              <span className="text-[10px] text-rose-400">
+                {automaticRecoveryValidationErrors.maxBatches}
+              </span>
+            )}
+          </label>
+
+          {/* Adjustable Lot Sizing (Default: Match Original Trade Lots) */}
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Recovery Lot Size Mode</span>
+            <select
+              aria-label="Recovery Lot Sizing Mode"
+              value={automaticRecovery.lotSizingMode}
+              onChange={(e) =>
+                onUpdateAutomaticRecovery('lotSizingMode', e.target.value as RecoveryLotSizingMode)
+              }
+              className="bg-[#0e141e] border border-[#2f3d54] rounded px-3 py-1.5 text-white focus:outline-none focus:border-amber-400"
+            >
+              {VALID_RECOVERY_LOT_MODES.map((m) => (
+                <option key={m} value={m}>
+                  {m === 'MATCH_ORIGINAL'
+                    ? 'Match Original Trade Lots (Default)'
+                    : 'Custom Fixed Recovery Lot Size'}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">
+              Custom Recovery Lots{' '}
+              {automaticRecovery.lotSizingMode === 'MATCH_ORIGINAL' ? '(Using Original Lots)' : ''}
+            </span>
+            <input
+              aria-label="Recovery Fixed Lot Size"
+              type="number"
+              min={0.01}
+              max={100}
+              step={0.01}
+              disabled={automaticRecovery.lotSizingMode === 'MATCH_ORIGINAL'}
+              value={automaticRecovery.fixedRecoveryLots}
+              onChange={(e) =>
+                onUpdateAutomaticRecovery('fixedRecoveryLots', numValue(e.target.value, 0.01))
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 font-mono-num focus:outline-none ${
+                automaticRecovery.lotSizingMode === 'MATCH_ORIGINAL'
+                  ? 'border-[#253145] text-slate-500 cursor-not-allowed'
+                  : automaticRecoveryValidationErrors.fixedRecoveryLots
+                  ? 'border-rose-500 text-white'
+                  : 'border-[#2f3d54] text-white focus:border-amber-400'
+              }`}
+            />
+            {automaticRecoveryValidationErrors.fixedRecoveryLots && (
+              <span className="text-[10px] text-rose-400">
+                {automaticRecoveryValidationErrors.fixedRecoveryLots}
+              </span>
+            )}
+          </label>
+
+          {automaticRecovery.lossTriggerMode === 'LOSS_AMOUNT' ? (
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300 font-medium">
+                Extra Loss Step Between Batches ({accountCurrency})
+              </span>
+              <input
+                aria-label="Recovery Batch Loss Step Amount"
+                type="number"
+                min={0.5}
+                step="0.5"
+                value={automaticRecovery.batchStepLossAmount}
+                onChange={(e) =>
+                  onUpdateAutomaticRecovery('batchStepLossAmount', numValue(e.target.value, 10))
+                }
+                className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                  automaticRecoveryValidationErrors.batchStepLossAmount
+                    ? 'border-rose-500'
+                    : 'border-[#2f3d54] focus:border-amber-400'
+                }`}
+              />
+              {automaticRecoveryValidationErrors.batchStepLossAmount && (
+                <span className="text-[10px] text-rose-400">
+                  {automaticRecoveryValidationErrors.batchStepLossAmount}
+                </span>
+              )}
+            </label>
+          ) : (
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300 font-medium">
+                Extra Pip Step Between Batches (pips)
+              </span>
+              <input
+                aria-label="Recovery Batch Pip Step"
+                type="number"
+                min={1}
+                step={0.5}
+                value={automaticRecovery.batchStepPips}
+                onChange={(e) =>
+                  onUpdateAutomaticRecovery('batchStepPips', numValue(e.target.value, 15))
+                }
+                className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                  automaticRecoveryValidationErrors.batchStepPips
+                    ? 'border-rose-500'
+                    : 'border-[#2f3d54] focus:border-amber-400'
+                }`}
+              />
+              {automaticRecoveryValidationErrors.batchStepPips && (
+                <span className="text-[10px] text-rose-400">
+                  {automaticRecoveryValidationErrors.batchStepPips}
+                </span>
+              )}
+            </label>
+          )}
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300 font-medium">Max Total Open Positions</span>
+            <input
+              aria-label="Recovery Max Total Open Positions"
+              type="number"
+              min={3}
+              max={200}
+              step={1}
+              value={automaticRecovery.maxTotalOpenPositions}
+              onChange={(e) =>
+                onUpdateAutomaticRecovery(
+                  'maxTotalOpenPositions',
+                  Math.trunc(numValue(e.target.value, 25))
+                )
+              }
+              className={`bg-[#0e141e] border rounded px-3 py-1.5 text-white font-mono-num focus:outline-none ${
+                automaticRecoveryValidationErrors.maxTotalOpenPositions
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {automaticRecoveryValidationErrors.maxTotalOpenPositions && (
+              <span className="text-[10px] text-rose-400">
+                {automaticRecoveryValidationErrors.maxTotalOpenPositions}
+              </span>
+            )}
+          </label>
+        </div>
+
+        {/* Basket Profit Target, Max Basket-Loss Limit & Guardrails */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-3 border-t border-[#2c2b26] text-xs">
+          <div className="bg-[#0e141e]/75 border border-[#253145] rounded p-2.5 flex flex-col gap-1.5">
+            <span className="text-slate-300 font-medium">
+              Combined Basket Profit Target ({accountCurrency})
+            </span>
+            <div className="flex items-center gap-2">
+              <input
+                aria-label="Recovery Basket Profit Target"
+                type="number"
+                min={0.1}
+                step="0.5"
+                value={automaticRecovery.basketProfitTarget}
+                onChange={(e) =>
+                  onUpdateAutomaticRecovery('basketProfitTarget', numValue(e.target.value, 5))
+                }
+                className={`w-28 bg-[#0e141e] border rounded px-2.5 py-1 text-white font-mono-num focus:outline-none ${
+                  automaticRecoveryValidationErrors.basketProfitTarget
+                    ? 'border-rose-500'
+                    : 'border-[#2f3d54] focus:border-amber-400'
+                }`}
+              />
+              <div className="flex flex-wrap gap-1">
+                {[1, 2, 5, 10, 25].map((preset) => (
+                  <button
+                    key={`rec-target-${preset}`}
+                    type="button"
+                    onClick={() => onUpdateAutomaticRecovery('basketProfitTarget', preset)}
+                    className={`px-2 py-0.5 rounded border text-[10px] font-mono-num font-semibold cursor-pointer ${
+                      automaticRecovery.basketProfitTarget === preset
+                        ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                        : 'bg-[#151d2b] border-[#32425c] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    ${preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {automaticRecoveryValidationErrors.basketProfitTarget ? (
+              <span className="text-[10px] text-rose-400">
+                {automaticRecoveryValidationErrors.basketProfitTarget}
+              </span>
+            ) : (
+              <span className="text-[10px] text-slate-400">
+                Closes ALL winning &amp; losing trades in the basket once net P&amp;L reaches +{automaticRecovery.basketProfitTarget.toFixed(2)} {accountCurrency}.
+              </span>
+            )}
+          </div>
+
+          <div className="bg-[#0e141e]/75 border border-[#253145] rounded p-2.5 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-300 font-medium">
+                Max Basket-Loss Limit ({accountCurrency})
+              </span>
+              <button
+                type="button"
+                aria-label="Recovery Max Basket Loss Toggle"
+                onClick={() =>
+                  onUpdateAutomaticRecovery(
+                    'enableMaxBasketLoss',
+                    !automaticRecovery.enableMaxBasketLoss
+                  )
+                }
+                className={`px-2 py-0.5 rounded border text-[10px] font-semibold cursor-pointer ${
+                  automaticRecovery.enableMaxBasketLoss
+                    ? 'bg-rose-500/20 border-rose-400/60 text-rose-200'
+                    : 'bg-[#151d2b] border-[#32425c] text-slate-400'
+                }`}
+              >
+                {automaticRecovery.enableMaxBasketLoss ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <input
+              aria-label="Recovery Max Basket Loss Amount"
+              type="number"
+              min={1}
+              step="1"
+              disabled={!automaticRecovery.enableMaxBasketLoss}
+              value={automaticRecovery.maxBasketLoss}
+              onChange={(e) =>
+                onUpdateAutomaticRecovery('maxBasketLoss', numValue(e.target.value, 100))
+              }
+              className={`bg-[#0e141e] border rounded px-2.5 py-1 text-white font-mono-num focus:outline-none ${
+                !automaticRecovery.enableMaxBasketLoss
+                  ? 'border-[#253145] text-slate-500 cursor-not-allowed'
+                  : automaticRecoveryValidationErrors.maxBasketLoss
+                  ? 'border-rose-500'
+                  : 'border-[#2f3d54] focus:border-amber-400'
+              }`}
+            />
+            {automaticRecoveryValidationErrors.maxBasketLoss ? (
+              <span className="text-[10px] text-rose-400">
+                {automaticRecoveryValidationErrors.maxBasketLoss}
+              </span>
+            ) : (
+              <span className="text-[10px] text-slate-400">
+                Closes ALL positions in the recovery basket if combined drawdown hits -{automaticRecovery.maxBasketLoss.toFixed(2)} {accountCurrency}.
+              </span>
+            )}
+          </div>
+
+          <div className="bg-[#0e141e]/75 border border-[#253145] rounded p-2.5 grid grid-cols-2 gap-2">
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300 font-medium">Max Spread (Pts)</span>
+              <input
+                aria-label="Recovery Max Spread Points"
+                type="number"
+                min={1}
+                max={50000}
+                step={1}
+                value={automaticRecovery.maxSpreadPoints}
+                onChange={(e) =>
+                  onUpdateAutomaticRecovery(
+                    'maxSpreadPoints',
+                    Math.trunc(numValue(e.target.value, 30))
+                  )
+                }
+                className="bg-[#0e141e] border border-[#2f3d54] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300 font-medium">Min Free Margin</span>
+              <input
+                aria-label="Recovery Min Free Margin"
+                type="number"
+                min={0}
+                step="1"
+                value={automaticRecovery.minFreeMargin}
+                onChange={(e) =>
+                  onUpdateAutomaticRecovery('minFreeMargin', numValue(e.target.value, 50))
+                }
+                className="bg-[#0e141e] border border-[#2f3d54] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 col-span-2">
+              <span className="text-slate-300 font-medium">Original Trade Scope &amp; Orphan Handling</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  aria-label="Recovery Include Manual Trades Toggle"
+                  onClick={() =>
+                    onUpdateAutomaticRecovery(
+                      'includeManualTrades',
+                      !automaticRecovery.includeManualTrades
+                    )
+                  }
+                  className={`px-2 py-1 rounded border text-[10px] font-semibold cursor-pointer ${
+                    automaticRecovery.includeManualTrades
+                      ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                      : 'bg-[#151d2b] border-[#32425c] text-slate-300'
+                  }`}
+                >
+                  {automaticRecovery.includeManualTrades ? 'AUTO + MANUAL' : 'AUTO Trades Only'}
+                </button>
+                <select
+                  aria-label="Recovery Orphan Handling"
+                  value={automaticRecovery.orphanAction}
+                  onChange={(e) =>
+                    onUpdateAutomaticRecovery(
+                      'orphanAction',
+                      e.target.value as RecoveryOrphanAction
+                    )
+                  }
+                  className="bg-[#0e141e] border border-[#2f3d54] rounded px-1.5 py-1 text-[10px] text-white focus:outline-none focus:border-amber-400"
+                >
+                  {VALID_RECOVERY_ORPHAN_ACTIONS.map((act) => (
+                    <option key={act} value={act}>
+                      {act === 'CLOSE_IMMEDIATELY' ? 'Close Orphan Legs' : 'Keep Until Target'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </label>
           </div>
         </div>
       </div>

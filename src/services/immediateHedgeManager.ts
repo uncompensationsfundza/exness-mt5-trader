@@ -373,9 +373,19 @@ export function isBotAutoComment(comment?: string | null): boolean {
   return c.startsWith(BOT_AUTO_COMMENT) || c.startsWith('MT5Trader-AUTO');
 }
 
+export function isRecoveryTaggedComment(comment?: string | null): boolean {
+  const c = String(comment || '').trim();
+  if (!c) return false;
+  return (
+    c.startsWith('MT5-REC-') ||
+    c.startsWith('MT5Trader-REC-') ||
+    c.startsWith('ExnessMT5Trader-REC')
+  );
+}
+
 /**
  * Only positions opened automatically by THIS bot (AUTO comment, not MANUAL,
- * not a hedge leg, and not opened by an external EA/human) may be hedged.
+ * not a hedge or recovery leg, and not opened by an external EA/human) may be hedged.
  */
 export function isEligibleBotOriginalTrade(
   trade: OpenTrade,
@@ -384,7 +394,7 @@ export function isEligibleBotOriginalTrade(
   if (trade.source !== 'AUTO') {
     return false;
   }
-  if (isHedgeOrderComment(trade.comment)) {
+  if (isHedgeOrderComment(trade.comment) || isRecoveryTaggedComment(trade.comment)) {
     return false;
   }
   // Never treat a known hedge leg ticket as a new original position
@@ -550,6 +560,7 @@ export interface HedgeEvaluationContext {
   nowMs: number;
   brokerServerTimeSec?: number;
   inFlightOriginals: Set<number>;
+  activeRecoveryOriginals?: Set<number>;
   emergencyStopped: boolean;
 }
 
@@ -794,6 +805,7 @@ export function evaluateImmediateHedgeCandidates(
     nowMs,
     brokerServerTimeSec,
     inFlightOriginals,
+    activeRecoveryOriginals,
     emergencyStopped,
   } = ctx;
 
@@ -823,6 +835,9 @@ export function evaluateImmediateHedgeCandidates(
   }
 
   for (const trade of openTrades) {
+    if (activeRecoveryOriginals?.has(trade.id)) {
+      continue;
+    }
     if (!isEligibleBotOriginalTrade(trade, baskets)) {
       continue;
     }

@@ -34,6 +34,7 @@ import { PlatformMark } from './components/ExnessLogo';
 import { HedgeMonitorPanel } from './components/HedgeMonitorPanel';
 import { LogsView } from './components/LogsView';
 import { OpenTradesView } from './components/OpenTradesView';
+import { RecoveryMonitorPanel } from './components/RecoveryMonitorPanel';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { TrendPullbackDiagnosticsPanel } from './components/TrendPullbackDiagnosticsPanel';
@@ -119,10 +120,24 @@ import {
   loadPersistedHedgeBasketsClient,
   savePersistedHedgeBasketsClient,
 } from './services/hedgeBasketsClient';
+import {
+  buildRecoveryOrderComment,
+  createDefaultAutomaticRecoveryConfig,
+  evaluateRecoveryCandidates,
+  evaluateRecoveryExitDecision,
+  isRecoveryOrderComment,
+  reconcileRecoveryBaskets,
+  validateAutomaticRecoveryConfig,
+} from './services/automaticRecoveryManager';
+import {
+  loadPersistedRecoveryBasketsClient,
+  savePersistedRecoveryBasketsClient,
+} from './services/recoveryBasketsClient';
 import { calculateCompliantLotSize, evaluateMarketStrategy } from './services/strategyEngine';
 import {
   AccountInfo,
   ActivityLogItem,
+  AutomaticRecoveryConfig,
   BridgeStatus,
   Candle,
   ClosedTrade,
@@ -138,6 +153,8 @@ import {
   OpenTrade,
   OrderSide,
   PivotEngulfingConfig,
+  RecoveryBasket,
+  RecoveryLegRecord,
   Timeframe,
   TradingMode,
   TradingSettings,
@@ -312,6 +329,13 @@ export function App() {
   );
   const [hedgeBaskets, setHedgeBaskets] = useState<HedgeBasket[]>([]);
   const [hedgeAccountBlockedReason, setHedgeAccountBlockedReason] = useState<string | null>(null);
+  const [automaticRecovery, setAutomaticRecovery] = useState<AutomaticRecoveryConfig>(() =>
+    createDefaultAutomaticRecoveryConfig()
+  );
+  const [recoveryBaskets, setRecoveryBaskets] = useState<RecoveryBasket[]>([]);
+  const [recoveryAccountBlockedReason, setRecoveryAccountBlockedReason] = useState<string | null>(
+    null
+  );
   const [showKillSwitchResetModal, setShowKillSwitchResetModal] = useState(false);
   const [pivotTrendCandles, setPivotTrendCandles] = useState<Record<string, Candle[]>>({});
   const [manualLots, setManualLots] = useState<number>(0.10);
@@ -335,8 +359,11 @@ export function App() {
   const inFlightProtectionTicketsRef = useRef<Set<number>>(new Set());
   const inFlightHedgeOriginalsRef = useRef<Set<number>>(new Set());
   const inFlightBasketCloseRef = useRef<Set<string>>(new Set());
+  const inFlightRecoveryOriginalsRef = useRef<Set<number>>(new Set());
+  const inFlightRecoveryCloseRef = useRef<Set<string>>(new Set());
   const positionFirstSeenMsRef = useRef<Map<number, number>>(new Map());
   const hedgeLogCooldownRef = useRef<Map<string, number>>(new Map());
+  const recoveryLogCooldownRef = useRef<Map<string, number>>(new Map());
   const protectionCooldownRef = useRef<Map<string, number>>(new Map());
   const executeEquityGoalTargetActionRef = useRef<
     ((cfg: EquityKillSwitchConfig, equityAtTrigger: number) => Promise<void>) | null
@@ -344,6 +371,7 @@ export function App() {
 
   const hasHydratedSettingsRef = useRef<boolean>(false);
   const hasHydratedBasketsRef = useRef<boolean>(false);
+  const hasHydratedRecoveryBasketsRef = useRef<boolean>(false);
   const lastSavedSnapshotRef = useRef<string>('');
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestPayloadRef = useRef<PersistedSettingsPayload | null>(null);
@@ -358,6 +386,8 @@ export function App() {
   const fastProfitProtectionRef = useRef<FastProfitProtectionConfig>(fastProfitProtection);
   const immediateHedgeRef = useRef<ImmediateHedgeConfig>(immediateHedge);
   const hedgeBasketsRef = useRef<HedgeBasket[]>(hedgeBaskets);
+  const automaticRecoveryRef = useRef<AutomaticRecoveryConfig>(automaticRecovery);
+  const recoveryBasketsRef = useRef<RecoveryBasket[]>(recoveryBaskets);
   const pivotTrendCandlesRef = useRef<Record<string, Candle[]>>(pivotTrendCandles);
   const marketsRef = useRef<MarketSymbol[]>(markets);
   const openTradesRef = useRef<OpenTrade[]>(openTrades);
@@ -396,6 +426,8 @@ export function App() {
   fastProfitProtectionRef.current = fastProfitProtection;
   immediateHedgeRef.current = immediateHedge;
   hedgeBasketsRef.current = hedgeBaskets;
+  automaticRecoveryRef.current = automaticRecovery;
+  recoveryBasketsRef.current = recoveryBaskets;
   pivotTrendCandlesRef.current = pivotTrendCandles;
   marketsRef.current = markets;
   openTradesRef.current = openTrades;
@@ -488,10 +520,25 @@ export function App() {
         }
       }
 
+      const recoveryLegTickets = new Set<number>();
+      for (const rb of recoveryBasketsRef.current) {
+        if (rb.status !== 'RECOVERY_CLOSED' && rb.legs.some((l) => l.isOpen)) {
+          recoveryLegTickets.add(rb.originalTicket);
+          for (const leg of rb.legs) {
+            if (leg.isOpen) recoveryLegTickets.add(leg.ticket);
+          }
+        }
+      }
+
       for (const trade of positions) {
         if (inFlightProtectionTicketsRef.current.has(trade.id)) continue;
-        // Let Basket Management govern active hedged baskets rather than closing individual legs independently
-        if (hedgedLegTickets.has(trade.id) || isHedgeOrderComment(trade.comment)) {
+        // Let Basket Management govern active hedged & recovery baskets rather than closing legs independently
+        if (
+          hedgedLegTickets.has(trade.id) ||
+          isHedgeOrderComment(trade.comment) ||
+          recoveryLegTickets.has(trade.id) ||
+          isRecoveryOrderComment(trade.comment)
+        ) {
           continue;
         }
         const market =
@@ -723,6 +770,11 @@ export function App() {
 
       // 2. Evaluate new Immediate Hedge triggers on eligible bot-managed open positions
       if (cfg.enabled && cfgCheck.valid && !(accountModeRef.current === 'REAL' && !realConfirmedRef.current)) {
+        const activeRecoveryOriginals = new Set<number>(
+          recoveryBasketsRef.current
+            .filter((rb) => rb.status !== 'RECOVERY_CLOSED' && rb.legs.length > 0)
+            .map((rb) => rb.originalTicket)
+        );
         const evalRes = evaluateImmediateHedgeCandidates({
           config: cfg,
           dataSourceMode: params.mode,
@@ -735,6 +787,7 @@ export function App() {
           nowMs,
           brokerServerTimeSec: params.serverTimeSec,
           inFlightOriginals: inFlightHedgeOriginalsRef.current,
+          activeRecoveryOriginals,
           emergencyStopped: emergencyStoppedRef.current,
         });
 
@@ -1125,6 +1178,574 @@ export function App() {
     [appendLog]
   );
 
+  const runAutomaticRecoveryCycle = useCallback(
+    async (params: {
+      positions: OpenTrade[];
+      history: ClosedTrade[];
+      liveMarkets: MarketSymbol[];
+      account: { freeMargin: number; tradeAllowed: boolean; marginMode?: AccountInfo['marginMode'] } | null;
+      mode: DataSourceMode;
+    }) => {
+      const cfg = automaticRecoveryRef.current;
+      const cfgCheck = validateAutomaticRecoveryConfig(cfg);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      const hasActiveBaskets = recoveryBasketsRef.current.some(
+        (b) => b.status !== 'RECOVERY_CLOSED'
+      );
+      if (!cfg.enabled && !hasActiveBaskets) {
+        setRecoveryAccountBlockedReason(null);
+        return;
+      }
+
+      const nextBaskets = reconcileRecoveryBaskets({
+        existingBaskets: recoveryBasketsRef.current,
+        openTrades: params.positions,
+        closedTrades: params.history,
+        markets: params.liveMarkets,
+        dataSourceMode: params.mode,
+        config: cfg,
+        nowIso,
+      });
+
+      const logThrottled = (
+        key: string,
+        message: string,
+        level: ActivityLogItem['level'],
+        icon: ActivityLogItem['iconType'],
+        cooldownMs = 15000
+      ) => {
+        const exp = recoveryLogCooldownRef.current.get(key) ?? 0;
+        if (exp <= Date.now()) {
+          recoveryLogCooldownRef.current.set(key, Date.now() + cooldownMs);
+          appendLog(message, level, icon);
+        }
+      };
+
+      const closeTicketSafe = async (
+        ticket: number,
+        closeCategory: ClosedTrade['closeReason'],
+        commentTag: string
+      ) => {
+        if (params.mode === 'LIVE_MT5') {
+          try {
+            await bridgeClientRef.current.closePosition(ticket, {
+              expectedMode: accountModeRef.current,
+              confirmReal: realConfirmedRef.current,
+              comment: commentTag,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '';
+            if (!/not found|404/i.test(msg)) {
+              throw err;
+            }
+          }
+          return;
+        }
+
+        setOpenTrades((prev) => {
+          const target = prev.find((t) => t.id === ticket);
+          if (!target) return prev;
+          const mkt =
+            params.liveMarkets.find((m) => m.symbol === target.symbol) ||
+            marketsRef.current.find((m) => m.symbol === target.symbol);
+          const closePrice = mkt ? (target.type === 'BUY' ? mkt.bid : mkt.ask) : target.entryPrice;
+          setSimBalance((b) => Number((b + target.profit).toFixed(2)));
+          setClosedTrades((hist) => [
+            {
+              ...target,
+              closePrice,
+              closedAt: formatTimestamp(new Date()),
+              closeReason: closeCategory,
+            },
+            ...hist,
+          ]);
+          return prev.filter((t) => t.id !== ticket);
+        });
+      };
+
+      // 1. Evaluate basket exits (Combined Net Profit Target, Max Basket Loss Limit, Orphan Close)
+      if (
+        !emergencyStoppedRef.current &&
+        !(accountModeRef.current === 'REAL' && !realConfirmedRef.current)
+      ) {
+        for (let i = 0; i < nextBaskets.length; i++) {
+          const b = nextBaskets[i];
+          if (b.status === 'RECOVERY_CLOSED') continue;
+          if (inFlightRecoveryCloseRef.current.has(b.basketId)) continue;
+
+          const exitDecision = evaluateRecoveryExitDecision(b, cfg);
+          if (!exitDecision.shouldExit || exitDecision.orderedTicketsToClose.length === 0) continue;
+
+          inFlightRecoveryCloseRef.current.add(b.basketId);
+          try {
+            for (const ticket of exitDecision.orderedTicketsToClose) {
+              await closeTicketSafe(ticket, exitDecision.closeCategory, exitDecision.closeCategory);
+            }
+            nextBaskets[i] = {
+              ...b,
+              originalOpen: false,
+              legs: b.legs.map((l) => ({ ...l, isOpen: false })),
+              status: 'RECOVERY_CLOSED',
+              statusDetail: exitDecision.reason,
+              closeReason: exitDecision.reason,
+              closedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            };
+            appendLog(
+              `Recovery Basket Closed (${b.symbol} #${b.originalTicket}): ${exitDecision.reason}`,
+              exitDecision.closeCategory === 'Recovery Basket Target' ? 'success' : 'warning',
+              'check'
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Recovery basket close failed';
+            logThrottled(
+              `recovery-exit-err:${b.basketId}`,
+              `Recovery Basket Exit Error (${b.symbol} #${b.originalTicket}): ${msg}`,
+              'error',
+              'stop',
+              5000
+            );
+          } finally {
+            inFlightRecoveryCloseRef.current.delete(b.basketId);
+          }
+        }
+      }
+
+      // 2. Evaluate new Automatic Recovery batches on eligible losing original positions
+      if (
+        cfg.enabled &&
+        cfgCheck.valid &&
+        !(accountModeRef.current === 'REAL' && !realConfirmedRef.current)
+      ) {
+        const evalRes = evaluateRecoveryCandidates({
+          config: cfg,
+          dataSourceMode: params.mode,
+          marginMode: params.account?.marginMode ?? bridgeStatus?.marginMode,
+          tradeAllowed: params.account?.tradeAllowed ?? true,
+          freeMargin: params.account?.freeMargin ?? null,
+          openTrades: params.positions,
+          markets: params.liveMarkets,
+          baskets: nextBaskets,
+          hedgeBaskets: hedgeBasketsRef.current,
+          nowMs,
+          inFlightOriginals: inFlightRecoveryOriginalsRef.current,
+          emergencyStopped: emergencyStoppedRef.current,
+        });
+
+        setRecoveryAccountBlockedReason(evalRes.accountBlockedReason);
+        if (evalRes.accountBlockedReason) {
+          logThrottled(
+            `recovery-acct-block:${evalRes.accountBlockedReason}`,
+            evalRes.accountBlockedReason,
+            'warning',
+            'stop',
+            30000
+          );
+        }
+
+        const basketIdxByOrig = new Map<number, number>();
+        nextBaskets.forEach((b, idx) => basketIdxByOrig.set(b.originalTicket, idx));
+        const upsertBasket = (updatedBasket: RecoveryBasket) => {
+          const idx = basketIdxByOrig.get(updatedBasket.originalTicket);
+          if (idx !== undefined) {
+            nextBaskets[idx] = updatedBasket;
+          } else {
+            basketIdxByOrig.set(updatedBasket.originalTicket, nextBaskets.length);
+            nextBaskets.push(updatedBasket);
+          }
+        };
+
+        for (const decision of evalRes.decisions) {
+          if (decision.action !== 'READY_FOR_BATCH') {
+            if (decision.action === 'BLOCKED') {
+              logThrottled(
+                `recovery-blocked:${decision.originalTrade.id}:${decision.reason}`,
+                `Automatic Recovery Blocked (#${decision.originalTrade.id} ${decision.originalTrade.symbol}): ${decision.reason}`,
+                'warning',
+                'stop',
+                15000
+              );
+            }
+            upsertBasket(decision.basket);
+            continue;
+          }
+
+          const orig = decision.originalTrade;
+          if (inFlightRecoveryOriginalsRef.current.has(orig.id)) continue;
+
+          inFlightRecoveryOriginalsRef.current.add(orig.id);
+          const batchComment = buildRecoveryOrderComment(orig.id, decision.nextBatchNumber);
+          const submittedBasket: RecoveryBasket = {
+            ...decision.basket,
+            status: 'RECOVERY_SUBMITTED',
+            statusDetail: `Opening Recovery Batch ${decision.nextBatchNumber}/${cfg.maxBatches} (${decision.tradesToOpen}x ${decision.oppositeSide} @ ${decision.lotsPerTrade.toFixed(2)} lots)`,
+            rejectionReason: null,
+            updatedAt: new Date().toISOString(),
+          };
+          upsertBasket(submittedBasket);
+          recoveryBasketsRef.current = nextBaskets;
+          setRecoveryBaskets([...nextBaskets]);
+
+          appendLog(
+            `Automatic Recovery triggered on ${orig.type} #${orig.id} (${orig.symbol}) — opening Batch ${decision.nextBatchNumber}/${cfg.maxBatches}: ${decision.tradesToOpen}x ${decision.oppositeSide} @ ${decision.lotsPerTrade.toFixed(2)} lots (Martingale OFF)`,
+            'warning',
+            'order'
+          );
+
+          const openedBatchLegs: RecoveryLegRecord[] = [];
+          try {
+            if (params.mode === 'LIVE_MT5') {
+              const client = bridgeClientRef.current;
+              const [freshSnap, freshAcct, freshSymResp] = await Promise.all([
+                client.getPositionsSnapshot(),
+                client.getAccount(),
+                client.getSymbols(20, '', [orig.symbol]),
+              ]);
+              const freshOrig = freshSnap.positions.find((p) => p.id === orig.id);
+              if (!freshOrig) {
+                upsertBasket({
+                  ...submittedBasket,
+                  originalOpen: false,
+                  status: submittedBasket.legs.some((l) => l.isOpen)
+                    ? 'RECOVERY_ACTIVE'
+                    : 'RECOVERY_CLOSED',
+                  statusDetail: 'Original position closed before recovery batch execution',
+                  closeReason: submittedBasket.legs.some((l) => l.isOpen)
+                    ? undefined
+                    : 'Original position closed before recovery batch execution',
+                  closedAt: submittedBasket.legs.some((l) => l.isOpen)
+                    ? undefined
+                    : new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                });
+                continue;
+              }
+
+              const freshMarket =
+                freshSymResp.symbols.find((m) => m.symbol === orig.symbol) ||
+                params.liveMarkets.find((m) => m.symbol === orig.symbol);
+              if (!freshMarket) {
+                throw new Error(`Live quotes unavailable for ${orig.symbol}`);
+              }
+
+              const recheck = evaluateRecoveryCandidates({
+                config: cfg,
+                dataSourceMode: 'LIVE_MT5',
+                marginMode: freshAcct.marginMode,
+                tradeAllowed: freshAcct.tradeAllowed,
+                freeMargin: freshAcct.freeMargin,
+                openTrades: freshSnap.positions,
+                markets: [freshMarket],
+                baskets: nextBaskets.map((b) =>
+                  b.originalTicket === orig.id ? { ...b, status: 'LOSS_TRIGGER_REACHED' } : b
+                ),
+                hedgeBaskets: hedgeBasketsRef.current,
+                nowMs: Date.now(),
+                inFlightOriginals: new Set(),
+                emergencyStopped: emergencyStoppedRef.current,
+              });
+              const recheckDecision = recheck.decisions.find((d) => d.originalTrade.id === orig.id);
+              if (!recheckDecision || recheckDecision.action !== 'READY_FOR_BATCH') {
+                const abortReason = recheckDecision?.reason || 'Pre-execution recheck aborted';
+                upsertBasket({
+                  ...submittedBasket,
+                  status: recheckDecision?.status ?? 'MONITORING_ORIGINAL',
+                  statusDetail: abortReason,
+                  rejectionReason:
+                    recheckDecision?.status === 'RECOVERY_REJECTED' ? abortReason : null,
+                  updatedAt: new Date().toISOString(),
+                });
+                continue;
+              }
+
+              for (let legIdx = 0; legIdx < recheckDecision.tradesToOpen; legIdx++) {
+                const res = await client.placeOrder({
+                  symbol: freshMarket.symbol,
+                  side: recheckDecision.oppositeSide,
+                  lots: recheckDecision.lotsPerTrade,
+                  slPips: 0,
+                  tpPips: 0,
+                  expectedMode: accountModeRef.current,
+                  confirmReal: realConfirmedRef.current,
+                  source: 'AUTO',
+                  comment: batchComment,
+                  clientOrderId: `recovery:${orig.id}:b${recheckDecision.nextBatchNumber}:i${legIdx}:${Date.now()}`,
+                });
+
+                const filledLots = res.lots;
+                const requestedLots = res.requested_lots ?? recheckDecision.lotsPerTrade;
+                const isPartial = Boolean(res.partial_fill);
+                positionFirstSeenMsRef.current.set(res.position_ticket, Date.now());
+
+                openedBatchLegs.push({
+                  ticket: res.position_ticket,
+                  batchNumber: recheckDecision.nextBatchNumber,
+                  legIndex: legIdx + 1,
+                  symbol: res.symbol,
+                  side: res.side,
+                  requestedLots,
+                  filledLots,
+                  entryPrice: res.entry_price,
+                  currentPrice: res.entry_price,
+                  floatingProfit: 0,
+                  openedAt: formatTimestamp(new Date()),
+                  openTimeSec: res.open_time,
+                  partialFill: isPartial,
+                  comment: res.position_comment || batchComment,
+                  isOpen: true,
+                });
+              }
+
+              const allLegs = [...submittedBasket.legs, ...openedBatchLegs];
+              upsertBasket({
+                ...submittedBasket,
+                batchesOpened: recheckDecision.nextBatchNumber,
+                legs: allLegs,
+                status: 'RECOVERY_ACTIVE',
+                statusDetail: `Batch ${recheckDecision.nextBatchNumber}/${cfg.maxBatches} opened (${openedBatchLegs.length}x ${recheckDecision.oppositeSide})`,
+                rejectionReason: null,
+                lastBatchAtMs: Date.now(),
+                lastBatchEntryCombinedPnL: submittedBasket.combinedNetPnL,
+                lastBatchAdversePips: recheckDecision.adversePips,
+                updatedAt: new Date().toISOString(),
+              });
+
+              appendLog(
+                `Recovery Batch ${recheckDecision.nextBatchNumber}/${cfg.maxBatches} confirmed: ${openedBatchLegs.length}x ${recheckDecision.oppositeSide} ${freshMarket.symbol} @ ${recheckDecision.lotsPerTrade.toFixed(
+                  2
+                )} lots linked to #${orig.id}`,
+                'success',
+                'check'
+              );
+            } else {
+              // SIMULATION execution
+              const simOrigStillOpen = openTradesRef.current.some((t) => t.id === orig.id);
+              if (!simOrigStillOpen) {
+                upsertBasket({
+                  ...submittedBasket,
+                  originalOpen: false,
+                  status: submittedBasket.legs.some((l) => l.isOpen)
+                    ? 'RECOVERY_ACTIVE'
+                    : 'RECOVERY_CLOSED',
+                  statusDetail: 'Original position closed before recovery batch execution',
+                  closeReason: submittedBasket.legs.some((l) => l.isOpen)
+                    ? undefined
+                    : 'Original position closed before recovery batch execution',
+                  closedAt: submittedBasket.legs.some((l) => l.isOpen)
+                    ? undefined
+                    : new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                });
+                continue;
+              }
+              const simMarket =
+                params.liveMarkets.find((m) => m.symbol === orig.symbol) ||
+                marketsRef.current.find((m) => m.symbol === orig.symbol);
+              if (!simMarket) throw new Error(`Missing market ${orig.symbol}`);
+
+              const entryPx = decision.oppositeSide === 'BUY' ? simMarket.ask : simMarket.bid;
+              const simOpenedTrades: OpenTrade[] = [];
+              let batchInitProfit = 0;
+
+              for (let legIdx = 0; legIdx < decision.tradesToOpen; legIdx++) {
+                const legTicketId = nextSimTradeIdRef.current++;
+                const initProfit = Number(
+                  (-(simMarket.spreadPips * decision.lotsPerTrade * 0.5)).toFixed(2)
+                );
+                batchInitProfit += initProfit;
+                const simLegTrade: OpenTrade = {
+                  id: legTicketId,
+                  symbol: simMarket.symbol,
+                  type: decision.oppositeSide,
+                  lots: decision.lotsPerTrade,
+                  entryPrice: Number(entryPx.toFixed(simMarket.decimals)),
+                  currentPrice: Number(entryPx.toFixed(simMarket.decimals)),
+                  sl: 0,
+                  tp: 0,
+                  profit: initProfit,
+                  netProfit: initProfit,
+                  openedAt: formatTimestamp(new Date()),
+                  openTimestampMs: Date.now(),
+                  comment: batchComment,
+                  source: 'AUTO',
+                };
+                positionFirstSeenMsRef.current.set(legTicketId, Date.now());
+                simOpenedTrades.push(simLegTrade);
+                openedBatchLegs.push({
+                  ticket: legTicketId,
+                  batchNumber: decision.nextBatchNumber,
+                  legIndex: legIdx + 1,
+                  symbol: simMarket.symbol,
+                  side: decision.oppositeSide,
+                  requestedLots: decision.lotsPerTrade,
+                  filledLots: decision.lotsPerTrade,
+                  entryPrice: simLegTrade.entryPrice,
+                  currentPrice: simLegTrade.entryPrice,
+                  floatingProfit: initProfit,
+                  openedAt: simLegTrade.openedAt,
+                  partialFill: false,
+                  comment: batchComment,
+                  isOpen: true,
+                });
+              }
+
+              setOpenTrades((prev) => [...simOpenedTrades, ...prev]);
+              const allLegs = [...submittedBasket.legs, ...openedBatchLegs];
+              const nextCombined = Number(
+                (
+                  submittedBasket.originalFloatingProfit +
+                  allLegs.reduce((s, l) => s + l.floatingProfit, 0)
+                ).toFixed(2)
+              );
+
+              upsertBasket({
+                ...submittedBasket,
+                batchesOpened: decision.nextBatchNumber,
+                legs: allLegs,
+                status: 'RECOVERY_ACTIVE',
+                statusDetail: `[SIM] Batch ${decision.nextBatchNumber}/${cfg.maxBatches} opened (${openedBatchLegs.length}x ${decision.oppositeSide})`,
+                rejectionReason: null,
+                combinedNetPnL: nextCombined,
+                lastBatchAtMs: Date.now(),
+                lastBatchEntryCombinedPnL: Number(
+                  (submittedBasket.combinedNetPnL + batchInitProfit).toFixed(2)
+                ),
+                lastBatchAdversePips: decision.adversePips,
+                updatedAt: new Date().toISOString(),
+              });
+
+              appendLog(
+                `[SIM] Recovery Batch ${decision.nextBatchNumber}/${cfg.maxBatches} opened: ${openedBatchLegs.length}x ${decision.oppositeSide} ${simMarket.symbol} @ ${decision.lotsPerTrade.toFixed(
+                  2
+                )} lots linked to #${orig.id}`,
+                'success',
+                'check'
+              );
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Recovery batch rejected by broker';
+            const allLegs = [...submittedBasket.legs, ...openedBatchLegs];
+            const anyPlaced = openedBatchLegs.length > 0;
+            upsertBasket({
+              ...submittedBasket,
+              batchesOpened: anyPlaced ? decision.nextBatchNumber : submittedBasket.batchesOpened,
+              legs: allLegs,
+              status: anyPlaced ? 'RECOVERY_ACTIVE' : 'RECOVERY_REJECTED',
+              statusDetail: anyPlaced
+                ? `Partial batch (${openedBatchLegs.length}/${decision.tradesToOpen} legs): ${msg}`
+                : msg,
+              rejectionReason: msg,
+              lastBatchAtMs: anyPlaced ? Date.now() : submittedBasket.lastBatchAtMs,
+              lastBatchEntryCombinedPnL: anyPlaced
+                ? submittedBasket.combinedNetPnL
+                : submittedBasket.lastBatchEntryCombinedPnL,
+              lastBatchAdversePips: anyPlaced
+                ? decision.adversePips
+                : submittedBasket.lastBatchAdversePips,
+              updatedAt: new Date().toISOString(),
+            });
+            appendLog(
+              `Automatic Recovery Error (#${orig.id} ${orig.symbol}): ${msg}`,
+              'error',
+              'stop'
+            );
+          } finally {
+            inFlightRecoveryOriginalsRef.current.delete(orig.id);
+          }
+        }
+      } else {
+        setRecoveryAccountBlockedReason(null);
+      }
+
+      recoveryBasketsRef.current = nextBaskets;
+      setRecoveryBaskets(nextBaskets);
+    },
+    [appendLog, bridgeStatus?.marginMode]
+  );
+
+  const handleCloseRecoveryBasket = useCallback(
+    async (basketId: string) => {
+      const target = recoveryBasketsRef.current.find((b) => b.basketId === basketId);
+      if (!target || inFlightRecoveryCloseRef.current.has(basketId)) return;
+
+      const ticketsToClose = [
+        ...(target.originalOpen ? [target.originalTicket] : []),
+        ...target.legs.filter((l) => l.isOpen).map((l) => l.ticket),
+      ];
+      if (ticketsToClose.length === 0) return;
+
+      inFlightRecoveryCloseRef.current.add(basketId);
+      try {
+        if (dataSourceModeRef.current === 'LIVE_MT5') {
+          for (const ticket of ticketsToClose) {
+            try {
+              await bridgeClientRef.current.closePosition(ticket, {
+                expectedMode: accountModeRef.current,
+                confirmReal: realConfirmedRef.current,
+                comment: 'Manual Recovery Close',
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : '';
+              if (!/not found|404/i.test(msg)) throw err;
+            }
+          }
+        } else {
+          const closeSet = new Set(ticketsToClose);
+          setOpenTrades((prev) => {
+            const closing = prev.filter((t) => closeSet.has(t.id));
+            let realized = 0;
+            const nowStr = formatTimestamp(new Date());
+            const closedList: ClosedTrade[] = closing.map((t) => {
+              realized += t.profit;
+              const m = marketsRef.current.find((mk) => mk.symbol === t.symbol);
+              return {
+                ...t,
+                closePrice: m ? (t.type === 'BUY' ? m.bid : m.ask) : t.entryPrice,
+                closedAt: nowStr,
+                closeReason: 'Manual Recovery Close',
+              };
+            });
+            if (closedList.length > 0) {
+              setSimBalance((b) => Number((b + realized).toFixed(2)));
+              setClosedTrades((hist) => [...closedList, ...hist]);
+            }
+            return prev.filter((t) => !closeSet.has(t.id));
+          });
+        }
+
+        const updated = recoveryBasketsRef.current.map((b) =>
+          b.basketId === basketId
+            ? {
+                ...b,
+                originalOpen: false,
+                legs: b.legs.map((l) => ({ ...l, isOpen: false })),
+                status: 'RECOVERY_CLOSED' as const,
+                statusDetail: 'Manually closed by user',
+                closeReason: 'Manual Recovery Close',
+                closedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              }
+            : b
+        );
+        recoveryBasketsRef.current = updated;
+        setRecoveryBaskets(updated);
+        appendLog(
+          `Closed Recovery Basket (${target.symbol} #${target.originalTicket})`,
+          'info',
+          'order'
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to close recovery basket';
+        appendLog(`Close Recovery Basket Failed (${target.symbol}): ${msg}`, 'error', 'stop');
+      } finally {
+        inFlightRecoveryCloseRef.current.delete(basketId);
+      }
+    },
+    [appendLog]
+  );
+
   // Sync full live snapshot from local MT5 Bridge
   const syncFromLiveBridge = useCallback(
     async (overrides?: {
@@ -1439,6 +2060,13 @@ export function App() {
           mode: 'LIVE_MT5',
           serverTimeSec: posSnap.serverTime ?? (brokerNowSec > 0 ? brokerNowSec : undefined),
         });
+        await runAutomaticRecoveryCycle({
+          positions,
+          history,
+          liveMarkets: liveProtectionMarkets,
+          account: acct,
+          mode: 'LIVE_MT5',
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Lost connection to local MT5 bridge';
         setBridgeError(msg);
@@ -1450,7 +2078,7 @@ export function App() {
         isPollingBridgeRef.current = false;
       }
     },
-    [appendLog, runLiveFastProfitProtection, runImmediateHedgeCycle]
+    [appendLog, runLiveFastProfitProtection, runImmediateHedgeCycle, runAutomaticRecoveryCycle]
   );
 
   // Hydrate persisted settings before probing local MT5 bridge on startup
@@ -1503,6 +2131,9 @@ export function App() {
           const restoredImmediateHedge = restored.immediateHedge
             ? validateImmediateHedgeConfig(restored.immediateHedge).normalized
             : createDefaultImmediateHedgeConfig();
+          const restoredAutomaticRecovery = restored.automaticRecovery
+            ? validateAutomaticRecoveryConfig(restored.automaticRecovery).normalized
+            : createDefaultAutomaticRecoveryConfig();
 
           selectedSymbolRef.current = restored.selectedSymbol;
           mt5TerminalPathRef.current = restoredTerminalPath;
@@ -1513,6 +2144,7 @@ export function App() {
           emergencyEquityStopRef.current = restoredEmergencyStop;
           fastProfitProtectionRef.current = restoredFastProfit;
           immediateHedgeRef.current = restoredImmediateHedge;
+          automaticRecoveryRef.current = restoredAutomaticRecovery;
           hydratedOverrides = {
             selectedSymbol: restored.selectedSymbol,
             settings: restored.settings,
@@ -1535,6 +2167,7 @@ export function App() {
             emergencyEquityStop: restoredEmergencyStop,
             fastProfitProtection: restoredFastProfit,
             immediateHedge: restoredImmediateHedge,
+            automaticRecovery: restoredAutomaticRecovery,
           });
           lastSavedSnapshotRef.current = restoredSnapshotKey;
           latestPayloadRef.current = {
@@ -1546,6 +2179,7 @@ export function App() {
             emergencyEquityStop: restoredEmergencyStop,
             fastProfitProtection: restoredFastProfit,
             immediateHedge: restoredImmediateHedge,
+            automaticRecovery: restoredAutomaticRecovery,
           };
           pendingUnsavedRef.current = false;
 
@@ -1558,6 +2192,7 @@ export function App() {
           setInlineNextTarget(String(restoredKillSwitch.targetAmount));
           setFastProfitProtection(restoredFastProfit);
           setImmediateHedge(restoredImmediateHedge);
+          setAutomaticRecovery(restoredAutomaticRecovery);
           setManualLots(restored.manualLots);
           setSelectedSymbol(restored.selectedSymbol);
           setScannerEnabled(restored.scannerEnabled);
@@ -1637,16 +2272,25 @@ export function App() {
             emergencyEquityStop: DEFAULT_EMERGENCY_EQUITY_STOP,
             fastProfitProtection: DEFAULT_FAST_PROFIT_PROTECTION,
             immediateHedge: createDefaultImmediateHedgeConfig(),
+            automaticRecovery: createDefaultAutomaticRecoveryConfig(),
           });
         }
 
-        // Load persisted hedge baskets cleanly across restarts
-        const restoredBaskets = await loadPersistedHedgeBasketsClient().catch(() => []);
+        // Load persisted hedge & recovery baskets cleanly across restarts
+        const [restoredBaskets, restoredRecoveryBaskets] = await Promise.all([
+          loadPersistedHedgeBasketsClient().catch(() => []),
+          loadPersistedRecoveryBasketsClient().catch(() => []),
+        ]);
         if (!cancelled && Array.isArray(restoredBaskets) && restoredBaskets.length > 0) {
           hedgeBasketsRef.current = restoredBaskets;
           setHedgeBaskets(restoredBaskets);
         }
         hasHydratedBasketsRef.current = true;
+        if (!cancelled && Array.isArray(restoredRecoveryBaskets) && restoredRecoveryBaskets.length > 0) {
+          recoveryBasketsRef.current = restoredRecoveryBaskets;
+          setRecoveryBaskets(restoredRecoveryBaskets);
+        }
+        hasHydratedRecoveryBasketsRef.current = true;
       } catch {
         // Keep safe defaults if local storage read fails
       } finally {
@@ -2429,6 +3073,13 @@ export function App() {
     setImmediateHedge((prev) => ({ ...prev, [key]: value }));
   };
 
+  const updateAutomaticRecoverySetting = <K extends keyof AutomaticRecoveryConfig>(
+    key: K,
+    value: AutomaticRecoveryConfig[K]
+  ) => {
+    setAutomaticRecovery((prev) => ({ ...prev, [key]: value, martingaleEnabled: false }));
+  };
+
   const pivotValidation = useMemo(
     () => validatePivotEngulfingConfig(pivotEngulfing),
     [pivotEngulfing]
@@ -2447,6 +3098,11 @@ export function App() {
   const immediateHedgeValidation = useMemo(
     () => validateImmediateHedgeConfig(immediateHedge),
     [immediateHedge]
+  );
+
+  const automaticRecoveryValidation = useMemo(
+    () => validateAutomaticRecoveryConfig(automaticRecovery),
+    [automaticRecovery]
   );
 
   // Immediately re-evaluate scanner scores & biases on settings change (never places any trade)
@@ -2505,6 +3161,7 @@ export function App() {
       emergencyEquityStop,
       fastProfitProtection,
       immediateHedge,
+      automaticRecovery,
     }),
     [
       mt5TerminalPath,
@@ -2520,6 +3177,7 @@ export function App() {
       emergencyEquityStop,
       fastProfitProtection,
       immediateHedge,
+      automaticRecovery,
     ]
   );
 
@@ -2600,6 +3258,20 @@ export function App() {
           const firstErr =
             Object.values(hedgeCheck.errors)[0] ||
             'Fix invalid Immediate Hedge Management parameters before saving';
+          setSaveSettingsError(firstErr);
+          if (source === 'manual') {
+            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
+          }
+          return;
+        }
+      }
+
+      if (payload.automaticRecovery) {
+        const recCheck = validateAutomaticRecoveryConfig(payload.automaticRecovery);
+        if (!recCheck.valid) {
+          const firstErr =
+            Object.values(recCheck.errors)[0] ||
+            'Fix invalid Automatic Recovery Trade System parameters before saving';
           setSaveSettingsError(firstErr);
           if (source === 'manual') {
             appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
@@ -2952,7 +3624,8 @@ export function App() {
       !killSwitchValidation.valid ||
       !emergencyEquityStopValidation.valid ||
       !fastProfitValidation.valid ||
-      !immediateHedgeValidation.valid
+      !immediateHedgeValidation.valid ||
+      !automaticRecoveryValidation.valid
     ) {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
@@ -2985,6 +3658,7 @@ export function App() {
     emergencyEquityStopValidation.valid,
     fastProfitValidation.valid,
     immediateHedgeValidation.valid,
+    automaticRecoveryValidation.valid,
     performSaveSettings,
   ]);
 
@@ -2993,6 +3667,12 @@ export function App() {
     if (!hasHydratedBasketsRef.current) return;
     void savePersistedHedgeBasketsClient(hedgeBaskets);
   }, [hedgeBaskets]);
+
+  // Persist automatic recovery basket state cleanly across restarts
+  useEffect(() => {
+    if (!hasHydratedRecoveryBasketsRef.current) return;
+    void savePersistedRecoveryBasketsClient(recoveryBaskets);
+  }, [recoveryBaskets]);
 
   // Immediately evaluate Fast Profit Protection on existing live MT5 open positions when settings change
   useEffect(() => {
@@ -3043,6 +3723,9 @@ export function App() {
         ).valid &&
         validateImmediateHedgeConfig(
           latestPayloadRef.current.immediateHedge ?? createDefaultImmediateHedgeConfig()
+        ).valid &&
+        validateAutomaticRecoveryConfig(
+          latestPayloadRef.current.automaticRecovery ?? createDefaultAutomaticRecoveryConfig()
         ).valid
       ) {
         flushPersistedSettingsOnUnload(latestPayloadRef.current);
@@ -3265,18 +3948,25 @@ export function App() {
     };
   }, [dataSourceMode, simBalance, syncFromLiveBridge, executeOrder, appendLog]);
 
-  // Fast Sub-Second Live MT5 Position & Hedge Monitoring Loop (~500ms while positions or baskets exist)
+  // Fast Sub-Second Live MT5 Position, Hedge & Recovery Monitoring Loop (~500ms while positions or baskets exist)
   const hasActiveHedgeBaskets = useMemo(
     () => hedgeBaskets.some((b) => b.status !== 'BASKET_CLOSED'),
     [hedgeBaskets]
+  );
+  const hasActiveRecoveryBaskets = useMemo(
+    () => recoveryBaskets.some((b) => b.status !== 'RECOVERY_CLOSED'),
+    [recoveryBaskets]
   );
 
   useEffect(() => {
     if (
       dataSourceMode !== 'LIVE_MT5' ||
       !bridgeStatus?.mt5Connected ||
-      (!immediateHedge.enabled && !hasActiveHedgeBaskets) ||
-      (openTrades.length === 0 && !hasActiveHedgeBaskets)
+      (!immediateHedge.enabled &&
+        !hasActiveHedgeBaskets &&
+        !automaticRecovery.enabled &&
+        !hasActiveRecoveryBaskets) ||
+      (openTrades.length === 0 && !hasActiveHedgeBaskets && !hasActiveRecoveryBaskets)
     ) {
       return;
     }
@@ -3327,6 +4017,13 @@ export function App() {
             mode: 'LIVE_MT5',
             serverTimeSec: posSnap.serverTime ?? brokerClockAnchorRef.current?.serverTimeSec,
           });
+          await runAutomaticRecoveryCycle({
+            positions: posSnap.positions,
+            history: closedTradesRef.current,
+            liveMarkets: mergedMarkets,
+            account: acct,
+            mode: 'LIVE_MT5',
+          });
         } catch {
           // Regular 1.5s poll handles bridge disconnect telemetry cleanly
         } finally {
@@ -3349,8 +4046,11 @@ export function App() {
     bridgeStatus?.mt5Connected,
     immediateHedge.enabled,
     hasActiveHedgeBaskets,
+    automaticRecovery.enabled,
+    hasActiveRecoveryBaskets,
     openTrades.length,
     runImmediateHedgeCycle,
+    runAutomaticRecoveryCycle,
   ]);
 
   // Preview Simulation Loop (runs only when LIVE_MT5 bridge is not active)
@@ -3421,6 +4121,16 @@ export function App() {
         }
       }
 
+      const recoveryLegTickets = new Set<number>();
+      for (const rb of recoveryBasketsRef.current) {
+        if (rb.status !== 'RECOVERY_CLOSED' && rb.legs.some((l) => l.isOpen)) {
+          recoveryLegTickets.add(rb.originalTicket);
+          for (const leg of rb.legs) {
+            if (leg.isOpen) recoveryLegTickets.add(leg.ticket);
+          }
+        }
+      }
+
       const nextTrades: OpenTrade[] = [];
       const quickClosed: ClosedTrade[] = [];
       let realizedQuickProfit = 0;
@@ -3439,7 +4149,13 @@ export function App() {
           netProfit: Number((nextProfit + (t.swap ?? 0) + (t.commission ?? 0)).toFixed(2)),
         };
 
-        if (canManageSim && !hedgedLegTickets.has(refreshed.id) && !isHedgeOrderComment(refreshed.comment)) {
+        if (
+          canManageSim &&
+          !hedgedLegTickets.has(refreshed.id) &&
+          !isHedgeOrderComment(refreshed.comment) &&
+          !recoveryLegTickets.has(refreshed.id) &&
+          !isRecoveryOrderComment(refreshed.comment)
+        ) {
           const decision = evaluatePositionFastProfitProtection({
             trade: refreshed,
             market: m,
@@ -3475,9 +4191,22 @@ export function App() {
       const simFreeMargin = Number(
         Math.max(0, simBalanceRef.current + realizedQuickProfit + simFloating - simUsedMargin).toFixed(2)
       );
+      const simHistory =
+        quickClosed.length > 0 ? [...quickClosed, ...closedTradesRef.current] : closedTradesRef.current;
       void runImmediateHedgeCycle({
         positions: nextTrades,
-        history: quickClosed.length > 0 ? [...quickClosed, ...closedTradesRef.current] : closedTradesRef.current,
+        history: simHistory,
+        liveMarkets: updated,
+        account: {
+          freeMargin: simFreeMargin,
+          tradeAllowed: true,
+          marginMode: 'HEDGING',
+        },
+        mode: 'SIMULATION',
+      });
+      void runAutomaticRecoveryCycle({
+        positions: nextTrades,
+        history: simHistory,
         liveMarkets: updated,
         account: {
           freeMargin: simFreeMargin,
@@ -3598,6 +4327,7 @@ export function App() {
     executeOrder,
     appendLog,
     runImmediateHedgeCycle,
+    runAutomaticRecoveryCycle,
   ]);
 
   const displayedAccount = useMemo(() => {
@@ -4548,6 +5278,22 @@ export function App() {
                   />
                 )}
 
+                {(automaticRecovery.enabled ||
+                  hasActiveRecoveryBaskets ||
+                  Boolean(recoveryAccountBlockedReason)) && (
+                  <RecoveryMonitorPanel
+                    config={automaticRecovery}
+                    baskets={recoveryBaskets}
+                    accountCurrency={displayedAccount.currency}
+                    marginMode={displayedAccount.marginMode}
+                    accountBlockedReason={recoveryAccountBlockedReason}
+                    markets={markets}
+                    onCloseBasket={(basketId) => void handleCloseRecoveryBasket(basketId)}
+                    onOpenSettings={() => setActiveTab('settings')}
+                    compact
+                  />
+                )}
+
                 {/* BOTTOM ROW: Open Trades | Trading Activity Log */}
                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5">
                   <section className="xl:col-span-7 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
@@ -4720,6 +5466,11 @@ export function App() {
                 hedgeAccountBlockedReason={hedgeAccountBlockedReason}
                 onCloseHedgeBasket={(basketId) => void handleCloseHedgeBasket(basketId)}
                 onOpenHedgeSettings={() => setActiveTab('settings')}
+                automaticRecovery={automaticRecovery}
+                recoveryBaskets={recoveryBaskets}
+                recoveryAccountBlockedReason={recoveryAccountBlockedReason}
+                onCloseRecoveryBasket={(basketId) => void handleCloseRecoveryBasket(basketId)}
+                onOpenRecoverySettings={() => setActiveTab('settings')}
                 onSelectSymbol={setSelectedSymbol}
                 manualLots={manualLots}
                 onChangeLots={setManualLots}
@@ -4747,6 +5498,8 @@ export function App() {
                 fastProfitValidationErrors={fastProfitValidation.errors}
                 immediateHedge={immediateHedge}
                 immediateHedgeValidationErrors={immediateHedgeValidation.errors}
+                automaticRecovery={automaticRecovery}
+                automaticRecoveryValidationErrors={automaticRecoveryValidation.errors}
                 mt5TerminalPath={mt5TerminalPath}
                 bridgeConnected={isLiveConnected}
                 connectedBrokerCompany={displayedAccount.company}
@@ -4774,6 +5527,15 @@ export function App() {
                 onResetImmediateHedgeDefaults={() => {
                   setImmediateHedge(createDefaultImmediateHedgeConfig());
                   appendLog('Immediate Hedge Management settings reset to defaults', 'info', 'info');
+                }}
+                onUpdateAutomaticRecovery={updateAutomaticRecoverySetting}
+                onResetAutomaticRecoveryDefaults={() => {
+                  setAutomaticRecovery(createDefaultAutomaticRecoveryConfig());
+                  appendLog(
+                    'Automatic Recovery Trade System settings reset to defaults',
+                    'info',
+                    'info'
+                  );
                 }}
                 onConfirmResetKillSwitch={handleConfirmResetKillSwitch}
                 onUpdateMt5TerminalPath={setMt5TerminalPath}
@@ -4839,6 +5601,7 @@ export function App() {
                   );
                   setFastProfitProtection({ ...DEFAULT_FAST_PROFIT_PROTECTION });
                   setImmediateHedge(createDefaultImmediateHedgeConfig());
+                  setAutomaticRecovery(createDefaultAutomaticRecoveryConfig());
                   setManualLots(0.1);
                   setSelectedSymbol('XAUUSDm');
                   setScannerEnabled(true);

@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
+  AutomaticRecoveryConfig,
   EmergencyEquityStopConfig,
   EquityKillSwitchConfig,
   FastProfitProtectionConfig,
@@ -37,6 +38,10 @@ import {
   createDefaultImmediateHedgeConfig,
   validateImmediateHedgeConfig,
 } from '../services/immediateHedgeManager';
+import {
+  createDefaultAutomaticRecoveryConfig,
+  validateAutomaticRecoveryConfig,
+} from '../services/automaticRecoveryManager';
 
 export interface PersistedAppSettings {
   version: 1;
@@ -56,6 +61,7 @@ export interface PersistedAppSettings {
   emergencyEquityStop?: EmergencyEquityStopConfig;
   fastProfitProtection: FastProfitProtectionConfig;
   immediateHedge?: ImmediateHedgeConfig;
+  automaticRecovery?: AutomaticRecoveryConfig;
 }
 
 export interface LoadSettingsResult {
@@ -139,6 +145,7 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
     emergencyEquityStop: { ...DEFAULT_EMERGENCY_EQUITY_STOP },
     fastProfitProtection: { ...DEFAULT_FAST_PROFIT_PROTECTION },
     immediateHedge: createDefaultImmediateHedgeConfig(),
+    automaticRecovery: createDefaultAutomaticRecoveryConfig(),
   };
 }
 
@@ -483,6 +490,21 @@ export function validatePersistedSettings(raw: unknown): {
     }
   }
 
+  let automaticRecovery = defaults.automaticRecovery ?? createDefaultAutomaticRecoveryConfig();
+  if (raw.automaticRecovery !== undefined) {
+    if (isPlainObject(raw.automaticRecovery)) {
+      const checkedRecovery = validateAutomaticRecoveryConfig(raw.automaticRecovery);
+      automaticRecovery = checkedRecovery.normalized;
+      for (const [k, msg] of Object.entries(checkedRecovery.errors)) {
+        errors.push(`Invalid automaticRecovery.${k}: ${msg}`);
+        warnings.push(`Invalid automaticRecovery.${k}: ${msg}`);
+      }
+    } else {
+      warnings.push('Invalid automaticRecovery object; using defaults');
+      errors.push('Invalid automaticRecovery payload');
+    }
+  }
+
   const alreadyMigratedUnrestricted = raw.unrestrictedMarketHoursMigrated === true;
   let migrated = false;
   if (!alreadyMigratedUnrestricted && isPlainObject(raw.trendPullback)) {
@@ -547,6 +569,7 @@ export function validatePersistedSettings(raw: unknown): {
     isPlainObject(raw.emergencyEquityStop) ||
     isPlainObject(raw.fastProfitProtection) ||
     isPlainObject(raw.immediateHedge) ||
+    isPlainObject(raw.automaticRecovery) ||
     raw.mt5TerminalPath !== undefined ||
     raw.manualLots !== undefined ||
     raw.selectedSymbol !== undefined ||
@@ -580,6 +603,7 @@ export function validatePersistedSettings(raw: unknown): {
       emergencyEquityStop,
       fastProfitProtection,
       immediateHedge,
+      automaticRecovery,
     },
   };
 }
