@@ -14,10 +14,10 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
@@ -29,7 +29,11 @@ jobs:
         run: |
           if (Test-Path "package-lock.json") {
             npm ci --legacy-peer-deps
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "npm ci failed; falling back to npm install --legacy-peer-deps"
+              npm install --legacy-peer-deps
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
           } else {
             npm install --legacy-peer-deps
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
