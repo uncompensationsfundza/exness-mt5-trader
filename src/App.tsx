@@ -116,12 +116,14 @@ import {
   validateSlTpSettings,
 } from './services/riskProtection';
 import {
+  assertOppositeDirection,
   BOT_AUTO_COMMENT,
   BOT_MANUAL_COMMENT,
   buildHedgeOrderComment,
   createDefaultImmediateHedgeConfig,
   evaluateBasketExitDecision,
   evaluateImmediateHedgeCandidates,
+  getOppositeSide,
   isHedgeOrderComment,
   reconcileHedgeBaskets,
   validateImmediateHedgeConfig,
@@ -909,6 +911,12 @@ export function App() {
               if (!freshMarket) {
                 throw new Error(`Live quotes unavailable for ${orig.symbol}`);
               }
+              if (!symbolsMatchCanonical(freshOrig.symbol, freshMarket.symbol)) {
+                throw new Error(
+                  `Hedge symbol mismatch: original #${freshOrig.id} is ${freshOrig.symbol}, market is ${freshMarket.symbol}`
+                );
+              }
+              const requiredOppositeSide = getOppositeSide(freshOrig.type);
 
               // Re-confirm adverse trigger, spread, permissions, and margin right before order_send
               const recheck = evaluateImmediateHedgeCandidates({
@@ -946,11 +954,16 @@ export function App() {
                 });
                 continue;
               }
+              assertOppositeDirection(
+                freshOrig.type,
+                recheckDecision.oppositeSide,
+                `Immediate Hedge (#${freshOrig.id})`
+              );
 
               const hedgeComment = buildHedgeOrderComment(orig.id);
               const res = await client.placeOrder({
                 symbol: freshMarket.symbol,
-                side: recheckDecision.oppositeSide,
+                side: requiredOppositeSide,
                 lots: recheckDecision.hedgeLots,
                 slPips: 0,
                 tpPips: 0,
@@ -958,8 +971,15 @@ export function App() {
                 confirmReal: realConfirmedRef.current,
                 source: 'AUTO',
                 comment: hedgeComment,
+                originalTicket: freshOrig.id,
+                oppositeOfSide: freshOrig.type,
                 clientOrderId: `hedge:${orig.id}:${submittedBasket.retryCount}:${Date.now()}`,
               });
+              assertOppositeDirection(
+                freshOrig.type,
+                res.side,
+                `Executed MT5 Hedge (#${freshOrig.id} -> #${res.position_ticket})`
+              );
 
               const filledLots = res.lots;
               const requestedLots = res.requested_lots ?? recheckDecision.hedgeLots;
@@ -989,6 +1009,7 @@ export function App() {
 
               upsertBasket({
                 ...submittedBasket,
+                originalSide: freshOrig.type,
                 hedges: updatedHedges,
                 status: 'HEDGE_CONFIRMED',
                 statusDetail: isPartial
@@ -1009,8 +1030,8 @@ export function App() {
               );
             } else {
               // SIMULATION execution
-              const simOrigStillOpen = openTradesRef.current.some((t) => t.id === orig.id);
-              if (!simOrigStillOpen) {
+              const simOrig = openTradesRef.current.find((t) => t.id === orig.id);
+              if (!simOrig) {
                 upsertBasket({
                   ...submittedBasket,
                   originalOpen: false,
@@ -1026,9 +1047,14 @@ export function App() {
                 params.liveMarkets.find((m) => m.symbol === orig.symbol) ||
                 marketsRef.current.find((m) => m.symbol === orig.symbol);
               if (!simMarket) throw new Error(`Missing market ${orig.symbol}`);
+              const simOppositeSide = getOppositeSide(simOrig.type);
+              assertOppositeDirection(
+                simOrig.type,
+                simOppositeSide,
+                `[SIM] Immediate Hedge (#${simOrig.id})`
+              );
 
-              const entryPx =
-                decision.oppositeSide === 'BUY' ? simMarket.ask : simMarket.bid;
+              const entryPx = simOppositeSide === 'BUY' ? simMarket.ask : simMarket.bid;
               const hedgeTicketId = nextSimTradeIdRef.current++;
               const hedgeComment = buildHedgeOrderComment(orig.id);
               const initProfit = Number(
@@ -1037,7 +1063,7 @@ export function App() {
               const simHedgeTrade: OpenTrade = {
                 id: hedgeTicketId,
                 symbol: simMarket.symbol,
-                type: decision.oppositeSide,
+                type: simOppositeSide,
                 lots: decision.hedgeLots,
                 entryPrice: Number(entryPx.toFixed(simMarket.decimals)),
                 currentPrice: Number(entryPx.toFixed(simMarket.decimals)),
@@ -1058,7 +1084,7 @@ export function App() {
                 {
                   ticket: hedgeTicketId,
                   symbol: simMarket.symbol,
-                  side: decision.oppositeSide,
+                  side: simOppositeSide,
                   requestedLots: decision.hedgeLots,
                   filledLots: decision.hedgeLots,
                   entryPrice: simHedgeTrade.entryPrice,
@@ -1076,6 +1102,7 @@ export function App() {
 
               upsertBasket({
                 ...submittedBasket,
+                originalSide: simOrig.type,
                 hedges: updatedHedges,
                 status: 'HEDGE_CONFIRMED',
                 statusDetail: `[SIM] Hedge #${hedgeTicketId} confirmed (${decision.hedgeLots.toFixed(2)} lots)`,
@@ -1086,7 +1113,7 @@ export function App() {
                 updatedAt: new Date().toISOString(),
               });
               appendLog(
-                `[SIM] Hedge confirmed: ${decision.oppositeSide} #${hedgeTicketId} (${decision.hedgeLots.toFixed(
+                `[SIM] Hedge confirmed: ${simOppositeSide} #${hedgeTicketId} (${decision.hedgeLots.toFixed(
                   2
                 )} lots) @ ${simHedgeTrade.entryPrice.toFixed(simMarket.decimals)} linked to #${orig.id}`,
                 'success',
@@ -1451,6 +1478,12 @@ export function App() {
               if (!freshMarket) {
                 throw new Error(`Live quotes unavailable for ${orig.symbol}`);
               }
+              if (!symbolsMatchCanonical(freshOrig.symbol, freshMarket.symbol)) {
+                throw new Error(
+                  `Recovery symbol mismatch: original #${freshOrig.id} is ${freshOrig.symbol}, market is ${freshMarket.symbol}`
+                );
+              }
+              const requiredOppositeSide = getOppositeSide(freshOrig.type);
 
               const recheck = evaluateRecoveryCandidates({
                 config: cfg,
@@ -1481,11 +1514,16 @@ export function App() {
                 });
                 continue;
               }
+              assertOppositeDirection(
+                freshOrig.type,
+                recheckDecision.oppositeSide,
+                `Automatic Recovery (#${freshOrig.id})`
+              );
 
               for (let legIdx = 0; legIdx < recheckDecision.tradesToOpen; legIdx++) {
                 const res = await client.placeOrder({
                   symbol: freshMarket.symbol,
-                  side: recheckDecision.oppositeSide,
+                  side: requiredOppositeSide,
                   lots: recheckDecision.lotsPerTrade,
                   slPips: 0,
                   tpPips: 0,
@@ -1493,8 +1531,15 @@ export function App() {
                   confirmReal: realConfirmedRef.current,
                   source: 'AUTO',
                   comment: batchComment,
+                  originalTicket: freshOrig.id,
+                  oppositeOfSide: freshOrig.type,
                   clientOrderId: `recovery:${orig.id}:b${recheckDecision.nextBatchNumber}:i${legIdx}:${Date.now()}`,
                 });
+                assertOppositeDirection(
+                  freshOrig.type,
+                  res.side,
+                  `Executed MT5 Recovery Leg (#${freshOrig.id} -> #${res.position_ticket})`
+                );
 
                 const filledLots = res.lots;
                 const requestedLots = res.requested_lots ?? recheckDecision.lotsPerTrade;
@@ -1523,6 +1568,7 @@ export function App() {
               const allLegs = [...submittedBasket.legs, ...openedBatchLegs];
               upsertBasket({
                 ...submittedBasket,
+                originalSide: freshOrig.type,
                 batchesOpened: recheckDecision.nextBatchNumber,
                 legs: allLegs,
                 status: 'RECOVERY_ACTIVE',
@@ -1543,8 +1589,8 @@ export function App() {
               );
             } else {
               // SIMULATION execution
-              const simOrigStillOpen = openTradesRef.current.some((t) => t.id === orig.id);
-              if (!simOrigStillOpen) {
+              const simOrig = openTradesRef.current.find((t) => t.id === orig.id);
+              if (!simOrig) {
                 upsertBasket({
                   ...submittedBasket,
                   originalOpen: false,
@@ -1566,8 +1612,14 @@ export function App() {
                 params.liveMarkets.find((m) => m.symbol === orig.symbol) ||
                 marketsRef.current.find((m) => m.symbol === orig.symbol);
               if (!simMarket) throw new Error(`Missing market ${orig.symbol}`);
+              const simOppositeSide = getOppositeSide(simOrig.type);
+              assertOppositeDirection(
+                simOrig.type,
+                simOppositeSide,
+                `[SIM] Automatic Recovery (#${simOrig.id})`
+              );
 
-              const entryPx = decision.oppositeSide === 'BUY' ? simMarket.ask : simMarket.bid;
+              const entryPx = simOppositeSide === 'BUY' ? simMarket.ask : simMarket.bid;
               const simOpenedTrades: OpenTrade[] = [];
               let batchInitProfit = 0;
 
@@ -1580,7 +1632,7 @@ export function App() {
                 const simLegTrade: OpenTrade = {
                   id: legTicketId,
                   symbol: simMarket.symbol,
-                  type: decision.oppositeSide,
+                  type: simOppositeSide,
                   lots: decision.lotsPerTrade,
                   entryPrice: Number(entryPx.toFixed(simMarket.decimals)),
                   currentPrice: Number(entryPx.toFixed(simMarket.decimals)),
@@ -1600,7 +1652,7 @@ export function App() {
                   batchNumber: decision.nextBatchNumber,
                   legIndex: legIdx + 1,
                   symbol: simMarket.symbol,
-                  side: decision.oppositeSide,
+                  side: simOppositeSide,
                   requestedLots: decision.lotsPerTrade,
                   filledLots: decision.lotsPerTrade,
                   entryPrice: simLegTrade.entryPrice,
@@ -1624,10 +1676,11 @@ export function App() {
 
               upsertBasket({
                 ...submittedBasket,
+                originalSide: simOrig.type,
                 batchesOpened: decision.nextBatchNumber,
                 legs: allLegs,
                 status: 'RECOVERY_ACTIVE',
-                statusDetail: `[SIM] Batch ${decision.nextBatchNumber}/${cfg.maxBatches} opened (${openedBatchLegs.length}x ${decision.oppositeSide})`,
+                statusDetail: `[SIM] Batch ${decision.nextBatchNumber}/${cfg.maxBatches} opened (${openedBatchLegs.length}x ${simOppositeSide})`,
                 rejectionReason: null,
                 combinedNetPnL: nextCombined,
                 lastBatchAtMs: Date.now(),
@@ -1639,7 +1692,7 @@ export function App() {
               });
 
               appendLog(
-                `[SIM] Recovery Batch ${decision.nextBatchNumber}/${cfg.maxBatches} opened: ${openedBatchLegs.length}x ${decision.oppositeSide} ${simMarket.symbol} @ ${decision.lotsPerTrade.toFixed(
+                `[SIM] Recovery Batch ${decision.nextBatchNumber}/${cfg.maxBatches} opened: ${openedBatchLegs.length}x ${simOppositeSide} ${simMarket.symbol} @ ${decision.lotsPerTrade.toFixed(
                   2
                 )} lots linked to #${orig.id}`,
                 'success',
@@ -4245,8 +4298,8 @@ export function App() {
         killSwitchEvaluation.canExecuteAutoTrade
       ) {
         autoTickCounterRef.current += 1;
-        if (autoTickCounterRef.current % 6 === 0 && openTrades.length < settings.maxOpenTrades) {
-          const tradable = markets.filter((m) => m.enabled !== false && m.tradable !== false);
+        if (autoTickCounterRef.current % 6 === 0 && nextTrades.length < settings.maxOpenTrades) {
+          const tradable = updated.filter((m) => m.enabled !== false && m.tradable !== false);
           if (settings.strategy === 'Trend-Pullback Confluence') {
             const evaluated = tradable
               .map((m) => ({
@@ -4256,7 +4309,7 @@ export function App() {
               .find(
                 (item) =>
                   item.evalRes.signal !== null &&
-                  !openTrades.some((t) => t.symbol === item.m.symbol)
+                  !nextTrades.some((t) => symbolsMatchCanonical(t.symbol, item.m.symbol))
               );
             if (evaluated && evaluated.evalRes.signal) {
               appendLog(
@@ -4287,7 +4340,11 @@ export function App() {
                   manualLots
                 ),
               }))
-              .find((item) => item.evalRes.signal !== null);
+              .find(
+                (item) =>
+                  item.evalRes.signal !== null &&
+                  !nextTrades.some((t) => symbolsMatchCanonical(t.symbol, item.m.symbol))
+              );
             if (evaluated && evaluated.evalRes.signal) {
               appendLog(
                 `[SIM] Pivot Engulfing Signal: ${evaluated.evalRes.signal} ${evaluated.m.symbol} (${evaluated.evalRes.reason})`,
@@ -4306,24 +4363,31 @@ export function App() {
               );
             }
           } else {
-            const candidate =
-              tradable.find((m) => evaluateMarketStrategy(m, settings).signal !== null) ?? tradable[0];
-            if (candidate) {
-              const evalRes = evaluateMarketStrategy(candidate, settings);
-              const side: OrderSide = evalRes.signal ?? 'BUY';
+            const evaluated = tradable
+              .map((m) => ({
+                m,
+                evalRes: evaluateMarketStrategy(m, settings),
+              }))
+              .find(
+                (item) =>
+                  item.evalRes.signal !== null &&
+                  !nextTrades.some((t) => symbolsMatchCanonical(t.symbol, item.m.symbol))
+              );
+            if (evaluated && evaluated.evalRes.signal) {
+              const side: OrderSide = evaluated.evalRes.signal;
               const lots = calculateCompliantLotSize(
                 simBalance,
                 settings.riskPerTrade,
                 settings.stopLossPips,
-                candidate,
+                evaluated.m,
                 manualLots
               );
               appendLog(
-                `[SIM] Signal Detected: ${side} ${candidate.symbol} (Confluence ${evalRes.score}/9)`,
+                `[SIM] Signal Detected: ${side} ${evaluated.m.symbol} (Confluence ${evaluated.evalRes.score}/9)`,
                 'info',
                 'search'
               );
-              void executeOrder(candidate.symbol, side, lots, 'AUTO');
+              void executeOrder(evaluated.m.symbol, side, lots, 'AUTO');
             }
           }
         }

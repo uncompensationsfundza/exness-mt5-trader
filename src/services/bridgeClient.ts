@@ -26,6 +26,8 @@ export interface BridgeOrderRequest {
   source: 'AUTO' | 'MANUAL';
   comment?: string;
   clientOrderId: string;
+  originalTicket?: number;
+  oppositeOfSide?: OrderSide;
 }
 
 export interface BridgeOrderResponse {
@@ -39,6 +41,8 @@ export interface BridgeOrderResponse {
   position_ticket: number;
   symbol: string;
   side: OrderSide;
+  order_type?: number;
+  position_type?: number;
   requested_lots?: number;
   lots: number;
   partial_fill?: boolean;
@@ -288,14 +292,16 @@ export class MT5BridgeClient {
           ? Number(p.net_profit)
           : Number((profit + swap + commission).toFixed(2));
       const commentStr = String(p.comment || '').trim();
+      const magic = p.magic !== undefined ? Number(p.magic || 0) : 0;
       const isBotOrder =
-        commentStr.startsWith('ExnessMT5Trader-AUTO') ||
-        commentStr.startsWith('MT5Trader-AUTO') ||
-        commentStr.startsWith('MT5Trader-HEDGE') ||
-        commentStr.startsWith('ExnessMT5Trader-HEDGE') ||
-        commentStr.startsWith('MT5-REC-') ||
-        commentStr.startsWith('MT5Trader-REC-') ||
-        commentStr.startsWith('ExnessMT5Trader-REC');
+        magic === 0 &&
+        (commentStr.startsWith('ExnessMT5Trader-AUTO') ||
+          commentStr.startsWith('MT5Trader-AUTO') ||
+          commentStr.startsWith('MT5Trader-HEDGE') ||
+          commentStr.startsWith('ExnessMT5Trader-HEDGE') ||
+          commentStr.startsWith('MT5-REC-') ||
+          commentStr.startsWith('MT5Trader-REC-') ||
+          commentStr.startsWith('ExnessMT5Trader-REC'));
       const openTimeSec = p.time ? Number(p.time) : undefined;
       return {
         id: Number(p.ticket || 0),
@@ -312,6 +318,7 @@ export class MT5BridgeClient {
         netProfit,
         openedAt: openTimeSec ? new Date(openTimeSec * 1000).toLocaleString('en-GB') : '',
         openTimeSec,
+        magic,
         comment: commentStr,
         source: isBotOrder ? 'AUTO' : 'MANUAL',
       };
@@ -364,6 +371,8 @@ export class MT5BridgeClient {
         confirm_real: req.confirmReal,
         source: req.source,
         ...(req.comment ? { comment: req.comment } : {}),
+        ...(req.originalTicket ? { original_ticket: req.originalTicket } : {}),
+        ...(req.oppositeOfSide ? { opposite_of_side: req.oppositeOfSide } : {}),
         client_order_id: req.clientOrderId,
       }),
     });

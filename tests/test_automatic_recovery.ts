@@ -726,3 +726,157 @@ test('Scenario 6: Automatic Recovery config and recovery baskets persist cleanly
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Scenario 7 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XAUUSDm for loss & pip triggers, repairs stale side, and excludes unrelated EA/manual trades', () => {
+  const triggerConfigs: AutomaticRecoveryConfig[] = [
+    makeEnabledRecoveryConfig({
+      lossTriggerMode: 'LOSS_AMOUNT',
+      triggerLossAmount: 10,
+      tradesPerBatch: 5,
+    }),
+    makeEnabledRecoveryConfig({
+      lossTriggerMode: 'ADVERSE_PIPS',
+      triggerAdversePips: 12,
+      tradesPerBatch: 5,
+    }),
+  ];
+
+  const cases: Array<{
+    id: number;
+    market: MarketSymbol;
+    origSide: 'BUY' | 'SELL';
+    expectedRecovery: 'BUY' | 'SELL';
+    entryPrice: number;
+  }> = [
+    { id: 9201, market: EURUSD_MKT, origSide: 'BUY', expectedRecovery: 'SELL', entryPrice: 1.1015 },
+    { id: 9202, market: EURUSD_MKT, origSide: 'SELL', expectedRecovery: 'BUY', entryPrice: 1.0985 },
+    { id: 9203, market: XAUUSD_MKT, origSide: 'BUY', expectedRecovery: 'SELL', entryPrice: 2652.0 },
+    { id: 9204, market: XAUUSD_MKT, origSide: 'SELL', expectedRecovery: 'BUY', entryPrice: 2648.0 },
+  ];
+
+  const nowMs = 1_760_000_300_000;
+  for (const cfg of triggerConfigs) {
+    for (const c of cases) {
+      const origTrade: OpenTrade = {
+        id: c.id,
+        symbol: c.market.symbol,
+        type: c.origSide,
+        lots: 0.2,
+        entryPrice: c.entryPrice,
+        sl: 0,
+        tp: 0,
+        profit: -15.0,
+        openedAt: '10:00:00',
+        comment: BOT_AUTO_COMMENT,
+        source: 'AUTO',
+      };
+
+      const staleBasket: RecoveryBasket = {
+        basketId: `recovery-${c.id}`,
+        dataSourceMode: 'LIVE_MT5',
+        symbol: c.market.symbol,
+        canonicalBase: c.market.symbol.replace('m', ''),
+        originalTicket: c.id,
+        originalSide: c.expectedRecovery, // deliberately corrupted!
+        originalLots: 0.2,
+        originalEntryPrice: c.entryPrice,
+        originalCurrentPrice: c.entryPrice,
+        originalFloatingProfit: -15.0,
+        originalOpenedAt: '10:00:00',
+        originalComment: BOT_AUTO_COMMENT,
+        originalOpen: true,
+        batchesOpened: 0,
+        legs: [],
+        status: 'MONITORING_ORIGINAL',
+        statusDetail: 'Monitoring',
+        rejectionReason: null,
+        adverseMovePips: 0,
+        combinedNetPnL: -15.0,
+        createdAt: new Date(nowMs - 10_000).toISOString(),
+        updatedAt: new Date(nowMs - 5_000).toISOString(),
+      };
+
+      const [reconciled] = reconcileRecoveryBaskets({
+        existingBaskets: [staleBasket],
+        openTrades: [origTrade],
+        closedTrades: [],
+        markets: [c.market],
+        dataSourceMode: 'LIVE_MT5',
+        config: cfg,
+      });
+      assert.equal(reconciled.originalSide, c.origSide);
+
+      const res = evaluateRecoveryCandidates({
+        config: cfg,
+        dataSourceMode: 'LIVE_MT5',
+        marginMode: 'HEDGING',
+        tradeAllowed: true,
+        freeMargin: 1000,
+        openTrades: [origTrade],
+        markets: [c.market],
+        baskets: [staleBasket],
+        hedgeBaskets: [],
+        nowMs,
+        inFlightOriginals: new Set(),
+        emergencyStopped: false,
+      });
+
+      assert.equal(res.decisions.length, 1);
+      assert.equal(res.decisions[0].action, 'READY_FOR_BATCH');
+      assert.equal(res.decisions[0].tradesToOpen, 5);
+      assert.equal(res.decisions[0].oppositeSide, c.expectedRecovery);
+      assert.notEqual(res.decisions[0].oppositeSide, c.origSide);
+      assert.equal(res.decisions[0].basket.originalSide, c.origSide);
+    }
+  }
+
+  // Unrelated EA trades (comment or non-zero magic) & opted-out manual trades must never be managed
+  const manualMt5Trade: OpenTrade = {
+    id: 9501,
+    symbol: 'EURUSDm',
+    type: 'BUY',
+    lots: 0.1,
+    entryPrice: 1.102,
+    sl: 0,
+    tp: 0,
+    profit: -20,
+    openedAt: '10:00:00',
+    magic: 0,
+    comment: '',
+    source: 'MANUAL',
+  };
+  const externalEaEmptyComment: OpenTrade = {
+    id: 9502,
+    symbol: 'EURUSDm',
+    type: 'BUY',
+    lots: 0.1,
+    entryPrice: 1.102,
+    sl: 0,
+    tp: 0,
+    profit: -20,
+    openedAt: '10:00:00',
+    magic: 555001,
+    comment: '',
+    source: 'MANUAL',
+  };
+  const externalEaNamed: OpenTrade = {
+    id: 9503,
+    symbol: 'XAUUSDm',
+    type: 'SELL',
+    lots: 0.1,
+    entryPrice: 2640,
+    sl: 0,
+    tp: 0,
+    profit: -25,
+    openedAt: '10:00:00',
+    magic: 0,
+    comment: 'GridMasterEA-v4',
+    source: 'AUTO',
+  };
+
+  assert.equal(isEligibleRecoveryOriginalTrade(manualMt5Trade, [], [], false), false);
+  assert.equal(isEligibleRecoveryOriginalTrade(manualMt5Trade, [], [], true), true);
+  assert.equal(isEligibleRecoveryOriginalTrade(externalEaEmptyComment, [], [], true), false);
+  assert.equal(isEligibleRecoveryOriginalTrade(externalEaNamed, [], [], true), false);
+});
+

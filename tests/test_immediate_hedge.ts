@@ -1018,3 +1018,114 @@ test('Scenario 12: Restart / crash recovery from MT5 comments, orphan hedge prot
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Scenario 13 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XAUUSDm, repairs stale originalSide, and excludes external EA magic', () => {
+  const cfg = makeEnabledConfig({ observationSeconds: 5, hedgeRatio: 0.5 });
+  const nowMs = 1_760_000_200_000;
+
+  const cases: Array<{
+    id: number;
+    market: MarketSymbol;
+    origSide: 'BUY' | 'SELL';
+    expectedHedge: 'BUY' | 'SELL';
+    entryPrice: number;
+  }> = [
+    { id: 8101, market: EURUSD_MKT, origSide: 'BUY', expectedHedge: 'SELL', entryPrice: 1.1012 },
+    { id: 8102, market: EURUSD_MKT, origSide: 'SELL', expectedHedge: 'BUY', entryPrice: 1.0989 },
+    { id: 8103, market: XAUUSD_MKT, origSide: 'BUY', expectedHedge: 'SELL', entryPrice: 2652.0 },
+    { id: 8104, market: XAUUSD_MKT, origSide: 'SELL', expectedHedge: 'BUY', entryPrice: 2648.0 },
+  ];
+
+  for (const c of cases) {
+    const trade: OpenTrade = {
+      id: c.id,
+      symbol: c.market.symbol,
+      type: c.origSide,
+      lots: 0.2,
+      entryPrice: c.entryPrice,
+      sl: 0,
+      tp: 0,
+      profit: -25,
+      openedAt: '10:00:00',
+      openTimestampMs: nowMs - 10_000,
+      comment: BOT_AUTO_COMMENT,
+      source: 'AUTO',
+    };
+
+    // Simulate corrupted persisted basket with inverted originalSide -> must self-heal from live trade
+    const staleBasket: HedgeBasket = {
+      basketId: `basket-${c.id}`,
+      dataSourceMode: 'LIVE_MT5',
+      symbol: c.market.symbol,
+      canonicalBase: c.market.symbol.replace('m', ''),
+      originalTicket: c.id,
+      originalSide: c.expectedHedge, // intentionally wrong!
+      originalLots: 0.2,
+      originalEntryPrice: c.entryPrice,
+      originalCurrentPrice: c.entryPrice,
+      originalFloatingProfit: -25,
+      originalOpenedAt: '10:00:00',
+      originalComment: BOT_AUTO_COMMENT,
+      originalOpen: true,
+      hedges: [],
+      status: 'MONITORING_ORIGINAL',
+      statusDetail: 'Monitoring',
+      rejectionReason: null,
+      retryCount: 0,
+      adverseMovePips: 0,
+      triggerPips: 8,
+      currentHedgeRatio: 0,
+      combinedNetPnL: -25,
+      createdAt: new Date(nowMs - 10_000).toISOString(),
+      updatedAt: new Date(nowMs - 5_000).toISOString(),
+    };
+
+    const [reconciled] = reconcileHedgeBaskets({
+      existingBaskets: [staleBasket],
+      openTrades: [trade],
+      closedTrades: [],
+      markets: [c.market],
+      config: cfg,
+      dataSourceMode: 'LIVE_MT5',
+    });
+    assert.equal(reconciled.originalSide, c.origSide);
+
+    const evalRes = evaluateImmediateHedgeCandidates({
+      config: cfg,
+      dataSourceMode: 'LIVE_MT5',
+      marginMode: 'HEDGING',
+      tradeAllowed: true,
+      freeMargin: 1000,
+      openTrades: [trade],
+      markets: [c.market],
+      baskets: [staleBasket],
+      nowMs,
+      inFlightOriginals: new Set(),
+      emergencyStopped: false,
+    });
+    assert.equal(evalRes.decisions.length, 1);
+    assert.equal(evalRes.decisions[0].action, 'READY_TO_HEDGE');
+    assert.equal(evalRes.decisions[0].oppositeSide, c.expectedHedge);
+    assert.notEqual(evalRes.decisions[0].oppositeSide, c.origSide);
+    assert.equal(evalRes.decisions[0].basket.originalSide, c.origSide);
+  }
+
+  // External EA with non-zero magic must never be managed even if it has a matching AUTO comment
+  const spoofedExternalEa: OpenTrade = {
+    id: 8999,
+    symbol: 'EURUSDm',
+    type: 'BUY',
+    lots: 0.1,
+    entryPrice: 1.102,
+    sl: 0,
+    tp: 0,
+    profit: -20,
+    openedAt: '10:00:00',
+    openTimestampMs: nowMs - 15_000,
+    magic: 777123,
+    comment: BOT_AUTO_COMMENT,
+    source: 'AUTO',
+  };
+  assert.equal(isEligibleBotOriginalTrade(spoofedExternalEa, []), false);
+});
+

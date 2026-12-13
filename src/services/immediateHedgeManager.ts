@@ -394,6 +394,9 @@ export function isEligibleBotOriginalTrade(
   if (trade.source !== 'AUTO') {
     return false;
   }
+  if (typeof trade.magic === 'number' && trade.magic !== 0) {
+    return false;
+  }
   if (isHedgeOrderComment(trade.comment) || isRecoveryTaggedComment(trade.comment)) {
     return false;
   }
@@ -583,7 +586,22 @@ export interface HedgeCandidateDecision {
 }
 
 export function getOppositeSide(side: OrderSide): OrderSide {
-  return side === 'BUY' ? 'SELL' : 'BUY';
+  if (side === 'BUY') return 'SELL';
+  if (side === 'SELL') return 'BUY';
+  throw new Error(`Invalid trade side for opposite-direction calculation: ${String(side)}`);
+}
+
+export function assertOppositeDirection(
+  originalSide: OrderSide,
+  candidateSide: OrderSide,
+  context = 'opposite trade'
+): void {
+  const expected = getOppositeSide(originalSide);
+  if (candidateSide !== expected || candidateSide === originalSide) {
+    throw new Error(
+      `Invalid ${context} direction: original is ${originalSide}, expected ${expected}, got ${candidateSide}`
+    );
+  }
 }
 
 export function computeTradeNetPnL(trade: Pick<OpenTrade, 'profit' | 'swap' | 'commission' | 'netProfit'>): number {
@@ -701,6 +719,8 @@ export function reconcileHedgeBaskets(params: {
 
     basket.originalOpen = Boolean(origOpen);
     if (origOpen) {
+      basket.symbol = origOpen.symbol;
+      basket.originalSide = origOpen.type;
       basket.originalLots = origOpen.lots;
       basket.originalEntryPrice = origOpen.entryPrice;
       basket.originalCurrentPrice =
@@ -712,6 +732,7 @@ export function reconcileHedgeBaskets(params: {
         basket.adverseMovePips = calculateAdverseMovePips(origOpen, market).adversePips;
       }
     } else if (origClosed) {
+      basket.originalSide = origClosed.type;
       basket.originalCurrentPrice = origClosed.closePrice;
       basket.originalFloatingProfit = computeTradeNetPnL(origClosed);
     }
@@ -729,6 +750,8 @@ export function reconcileHedgeBaskets(params: {
         totalHedgePnL += net;
         return {
           ...leg,
+          symbol: openLeg.symbol,
+          side: openLeg.type,
           filledLots: openLeg.lots,
           entryPrice: openLeg.entryPrice,
           currentPrice:
@@ -847,11 +870,21 @@ export function evaluateImmediateHedgeCandidates(
       markets.find((m) => symbolsMatchCanonical(m.symbol, trade.symbol));
     const triggerPips = resolveTriggerPipsForSymbol(trade.symbol, config);
     const oppositeSide = getOppositeSide(trade.type);
+    assertOppositeDirection(trade.type, oppositeSide, 'Immediate Hedge');
 
     const base = resolveApprovedInstrumentBase(trade.symbol) ?? trade.symbol;
     const existingBasket = basketByOrig.get(trade.id);
     const basket: HedgeBasket = existingBasket
-      ? { ...existingBasket, hedges: existingBasket.hedges.map((h) => ({ ...h })) }
+      ? {
+          ...existingBasket,
+          symbol: trade.symbol,
+          originalSide: trade.type,
+          originalLots: trade.lots,
+          originalEntryPrice: trade.entryPrice,
+          originalFloatingProfit: computeTradeNetPnL(trade),
+          originalOpen: true,
+          hedges: existingBasket.hedges.map((h) => ({ ...h })),
+        }
       : {
           basketId: `basket-${trade.id}`,
           dataSourceMode,

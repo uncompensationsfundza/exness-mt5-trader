@@ -45,6 +45,8 @@ TIMEFRAME_MAP_FALLBACK: Dict[str, int] = {
 
 ORDER_TYPE_BUY = 0
 ORDER_TYPE_SELL = 1
+POSITION_TYPE_BUY = 0
+POSITION_TYPE_SELL = 1
 
 TRADE_ACTION_DEAL = 1
 TRADE_ACTION_SLTP = 6
@@ -518,6 +520,40 @@ def _split_approved_base_and_suffix(raw_symbol: str) -> Optional[Tuple[str, str]
 def _canonical_approved_base(raw_symbol: str) -> Optional[str]:
     split_res = _split_approved_base_and_suffix(raw_symbol)
     return split_res[0] if split_res is not None else None
+
+
+def _symbols_match_canonical_or_exact(sym_a: str, sym_b: str) -> bool:
+    a = str(sym_a or "").strip().upper()
+    b = str(sym_b or "").strip().upper()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    base_a = _canonical_approved_base(a)
+    base_b = _canonical_approved_base(b)
+    return base_a is not None and base_a == base_b
+
+
+_LINKED_ORIG_TICKET_RE = re.compile(
+    r"(?:MT5Trader-HEDGE-|ExnessMT5Trader-HEDGE-|MT5-HG-|MT5-REC-|MT5Trader-REC-|ExnessMT5Trader-REC-)(\d+)"
+)
+
+
+def _extract_linked_original_ticket(payload: Dict[str, Any], comment_text: str) -> Optional[int]:
+    raw_orig = payload.get("original_ticket")
+    if raw_orig is not None and str(raw_orig).strip() != "":
+        try:
+            parsed = int(raw_orig)
+            if parsed > 0:
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    m = _LINKED_ORIG_TICKET_RE.search(str(comment_text or "").strip())
+    if m:
+        parsed = int(m.group(1))
+        if parsed > 0:
+            return parsed
+    return None
 
 
 def _suffix_sort_key(symbol_name: str, base: str, preferred_suffix: str = "") -> Tuple[int, int, str]:
@@ -1408,7 +1444,7 @@ class MT5BridgeService:
             raw = self._mt5.positions_get() or []
             positions: List[Dict[str, Any]] = []
             for p in raw:
-                p_type = int(_attr(p, "type", ORDER_TYPE_BUY))
+                p_type = int(_attr(p, "type", POSITION_TYPE_BUY))
                 p_sym = str(_attr(p, "symbol", ""))
                 p_sym_info = self._mt5.symbol_info(p_sym)
                 vol_prec = _volume_precision(float(_attr(p_sym_info, "volume_step", 0.01) or 0.01))
@@ -1419,7 +1455,7 @@ class MT5BridgeService:
                     {
                         "ticket": int(_attr(p, "ticket", 0)),
                         "symbol": p_sym,
-                        "type": "BUY" if p_type == ORDER_TYPE_BUY else "SELL",
+                        "type": "BUY" if p_type == POSITION_TYPE_BUY else "SELL",
                         "lots": round(float(_attr(p, "volume", 0.0)), vol_prec),
                         "entry_price": float(_attr(p, "price_open", 0.0)),
                         "current_price": float(_attr(p, "price_current", 0.0)),
@@ -1431,6 +1467,7 @@ class MT5BridgeService:
                         "net_profit": round(raw_profit + raw_swap + raw_commission, 2),
                         "time": int(_attr(p, "time", 0)),
                         "time_msc": int(_attr(p, "time_msc", 0) or 0),
+                        "magic": int(_attr(p, "magic", 0) or 0),
                         "comment": str(_attr(p, "comment", "")),
                     }
                 )
@@ -1612,7 +1649,66 @@ class MT5BridgeService:
                         "retcode": TRADE_RETCODE_INVALID_STOPS,
                     }
 
-            # 6. Margin validation
+            # 6. Opposite-direction guard for linked hedge/recovery trades
+            custom_comment = payload.get("comment")
+            if isinstance(custom_comment, str) and custom_comment.strip():
+                order_comment_text = custom_comment.strip()[:31]
+            else:
+                order_comment_text = f"ExnessMT5Trader-{source}"[:31]
+
+            opposite_of_side = str(payload.get("opposite_of_side", "")).strip().upper()
+            if opposite_of_side in ("BUY", "SELL") and side == opposite_of_side:
+                return 400, {
+                    "error": f"Opposite-trade direction blocked: original trade is {opposite_of_side}, cannot submit same-direction {side}"
+                }
+
+            linked_orig_ticket = _extract_linked_original_ticket(payload, order_comment_text)
+            if linked_orig_ticket is not None:
+                all_open_for_guard = self._mt5.positions_get() or []
+                orig_pos = next(
+                    (
+                        p
+                        for p in all_open_for_guard
+                        if int(_attr(p, "ticket", 0) or 0) == linked_orig_ticket
+                    ),
+                    None,
+                )
+                if orig_pos is not None:
+                    orig_symbol = str(_attr(orig_pos, "symbol", "") or "")
+                    if not _symbols_match_canonical_or_exact(orig_symbol, symbol):
+                        return 400, {
+                            "error": f"Opposite-trade symbol mismatch for original #{linked_orig_ticket}: original is {orig_symbol}, requested {symbol}"
+                        }
+                    orig_pos_type = int(_attr(orig_pos, "type", -1))
+                    if orig_pos_type not in (POSITION_TYPE_BUY, POSITION_TYPE_SELL):
+                        return 400, {
+                            "error": f"Invalid MT5 position type {orig_pos_type} on original position #{linked_orig_ticket}"
+                        }
+                    orig_side_label = "BUY" if orig_pos_type == POSITION_TYPE_BUY else "SELL"
+                    required_order_type = (
+                        ORDER_TYPE_SELL if orig_pos_type == POSITION_TYPE_BUY else ORDER_TYPE_BUY
+                    )
+                    required_side = "SELL" if orig_pos_type == POSITION_TYPE_BUY else "BUY"
+                    if order_type != required_order_type or side != required_side:
+                        self.logger.warning(
+                            "Blocked wrong opposite-trade direction for #%s (%s %s): got %s (type=%s), expected %s (type=%s)",
+                            linked_orig_ticket,
+                            orig_side_label,
+                            orig_symbol,
+                            side,
+                            order_type,
+                            required_side,
+                            required_order_type,
+                        )
+                        return 400, {
+                            "error": (
+                                f"Opposite-trade direction blocked for #{linked_orig_ticket} "
+                                f"({orig_side_label} {orig_symbol}): required {required_side} "
+                                f"(type={required_order_type}), got {side} (type={order_type})"
+                            )
+                        }
+
+            # 7. Margin validation
             free_margin = float(_attr(acct, "margin_free", 0.0) or 0.0)
             req_margin = self._mt5.order_calc_margin(order_type, symbol, normalized_volume, price)
             if req_margin is not None and float(req_margin) > free_margin:
@@ -1621,14 +1717,9 @@ class MT5BridgeService:
                     "retcode": TRADE_RETCODE_NO_MONEY,
                 }
 
-            # 7. Send order to MT5 (snapshot pre-existing symbol tickets for safe hedge/partial verification)
+            # 8. Send order to MT5 (snapshot pre-existing symbol tickets for safe hedge/partial verification)
             pre_positions = self._mt5.positions_get(symbol=symbol) or []
             pre_tickets = {int(_attr(p, "ticket", 0) or 0) for p in pre_positions}
-            custom_comment = payload.get("comment")
-            if isinstance(custom_comment, str) and custom_comment.strip():
-                order_comment_text = custom_comment.strip()[:31]
-            else:
-                order_comment_text = f"ExnessMT5Trader-{source}"[:31]
 
             filling_mode = _resolve_filling_mode(sym)
             request = {
@@ -1673,21 +1764,24 @@ class MT5BridgeService:
                     "comment": comment,
                 }
 
-            # 8. Verify resulting position in MT5 (supports hedging positions and partial fills)
+            # 9. Verify resulting position in MT5 (strictly enforcing executed BUY/SELL type)
             verified_positions = self._mt5.positions_get(symbol=symbol) or []
             matched_pos = None
             for pos in verified_positions:
                 p_ticket = int(_attr(pos, "ticket", 0) or 0)
                 p_identifier = int(_attr(pos, "identifier", 0) or 0)
-                if p_ticket == order_ticket or (deal_ticket > 0 and p_ticket == deal_ticket) or (
-                    order_ticket > 0 and p_identifier == order_ticket
+                p_type = int(_attr(pos, "type", -1))
+                if p_type == order_type and (
+                    p_ticket == order_ticket
+                    or (deal_ticket > 0 and p_ticket == deal_ticket)
+                    or (order_ticket > 0 and p_identifier == order_ticket)
                 ):
                     matched_pos = pos
                     break
             if matched_pos is None:
                 for pos in verified_positions:
                     p_ticket = int(_attr(pos, "ticket", 0) or 0)
-                    p_type = int(_attr(pos, "type", order_type))
+                    p_type = int(_attr(pos, "type", -1))
                     p_comment = str(_attr(pos, "comment", ""))
                     if p_ticket not in pre_tickets and p_type == order_type and (
                         not order_comment_text or p_comment == order_comment_text
@@ -1697,24 +1791,48 @@ class MT5BridgeService:
             if matched_pos is None:
                 for pos in verified_positions:
                     p_ticket = int(_attr(pos, "ticket", 0) or 0)
-                    p_type = int(_attr(pos, "type", order_type))
+                    p_type = int(_attr(pos, "type", -1))
                     if p_ticket not in pre_tickets and p_type == order_type:
                         matched_pos = pos
                         break
             if matched_pos is None:
                 target_vol = result_filled_vol if result_filled_vol > 0 else normalized_volume
                 for pos in verified_positions:
+                    p_ticket = int(_attr(pos, "ticket", 0) or 0)
+                    p_type = int(_attr(pos, "type", -1))
                     p_vol = float(_attr(pos, "volume", 0.0) or 0.0)
-                    if abs(p_vol - target_vol) < 1e-6 or abs(p_vol - normalized_volume) < 1e-6:
+                    if (
+                        p_ticket not in pre_tickets
+                        and p_type == order_type
+                        and (abs(p_vol - target_vol) < 1e-6 or abs(p_vol - normalized_volume) < 1e-6)
+                    ):
                         matched_pos = pos
                         break
 
             if matched_pos is None:
                 return 502, {
-                    "error": "Order retcode returned DONE, but position could not be verified in MT5",
+                    "error": (
+                        f"Order retcode returned DONE for {side} (type={order_type}), "
+                        "but matching open position could not be verified in MT5"
+                    ),
                     "retcode": retcode,
                     "order_ticket": order_ticket,
                 }
+
+            actual_pos_type = int(_attr(matched_pos, "type", -1))
+            if actual_pos_type != order_type or actual_pos_type not in (
+                POSITION_TYPE_BUY,
+                POSITION_TYPE_SELL,
+            ):
+                return 502, {
+                    "error": (
+                        f"MT5 position direction mismatch: requested {side} (type={order_type}), "
+                        f"verified position #{_attr(matched_pos, 'ticket', 0)} has type={actual_pos_type}"
+                    ),
+                    "retcode": retcode,
+                    "order_ticket": order_ticket,
+                }
+            actual_side = "BUY" if actual_pos_type == POSITION_TYPE_BUY else "SELL"
 
             actual_lots = round(float(_attr(matched_pos, "volume", result_filled_vol or normalized_volume)), vol_precision)
             is_partial = bool(
@@ -1731,7 +1849,9 @@ class MT5BridgeService:
                 "deal_ticket": deal_ticket,
                 "position_ticket": int(_attr(matched_pos, "ticket", order_ticket)),
                 "symbol": symbol,
-                "side": side,
+                "side": actual_side,
+                "order_type": order_type,
+                "position_type": actual_pos_type,
                 "requested_lots": normalized_volume,
                 "lots": actual_lots,
                 "partial_fill": is_partial,
@@ -1748,7 +1868,7 @@ class MT5BridgeService:
 
             self.logger.info(
                 "Verified %s %s %s lots%s @ %.5f (ticket=%s, mode=%s)",
-                side,
+                actual_side,
                 symbol,
                 exec_payload["lots"],
                 f" (partial of {normalized_volume})" if is_partial else "",

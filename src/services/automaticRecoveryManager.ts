@@ -19,6 +19,7 @@ import {
   symbolsMatchCanonical,
 } from './instrumentUniverse';
 import {
+  assertOppositeDirection,
   BOT_AUTO_COMMENT,
   BOT_MANUAL_COMMENT,
   calculateAdverseMovePips,
@@ -423,6 +424,9 @@ export function isEligibleRecoveryOriginalTrade(
   hedgeBaskets: HedgeBasket[],
   includeManualTrades: boolean
 ): boolean {
+  if (typeof trade.magic === 'number' && trade.magic !== 0) {
+    return false;
+  }
   if (isHedgeOrderComment(trade.comment) || isRecoveryOrderComment(trade.comment)) {
     return false;
   }
@@ -617,6 +621,8 @@ export function reconcileRecoveryBaskets(params: {
 
     basket.originalOpen = Boolean(origOpen);
     if (origOpen) {
+      basket.symbol = origOpen.symbol;
+      basket.originalSide = origOpen.type;
       basket.originalLots = origOpen.lots;
       basket.originalEntryPrice = origOpen.entryPrice;
       basket.originalCurrentPrice =
@@ -628,6 +634,7 @@ export function reconcileRecoveryBaskets(params: {
         basket.adverseMovePips = calculateAdverseMovePips(origOpen, market).adversePips;
       }
     } else if (origClosed) {
+      basket.originalSide = origClosed.type;
       basket.originalCurrentPrice = origClosed.closePrice;
       basket.originalFloatingProfit = computeTradeNetPnL(origClosed);
     }
@@ -645,6 +652,8 @@ export function reconcileRecoveryBaskets(params: {
         totalLegsPnL += net;
         return {
           ...leg,
+          symbol: openLeg.symbol,
+          side: openLeg.type,
           filledLots: openLeg.lots,
           entryPrice: openLeg.entryPrice,
           currentPrice:
@@ -781,12 +790,22 @@ export function evaluateRecoveryCandidates(
       markets.find((m) => m.symbol === trade.symbol) ||
       markets.find((m) => symbolsMatchCanonical(m.symbol, trade.symbol));
     const oppositeSide = getOppositeSide(trade.type);
+    assertOppositeDirection(trade.type, oppositeSide, 'Automatic Recovery');
     const base = resolveApprovedInstrumentBase(trade.symbol) ?? trade.symbol;
     const origNetPnL = computeTradeNetPnL(trade);
 
     const existing = basketByOrig.get(trade.id);
     const basket: RecoveryBasket = existing
-      ? { ...existing, legs: existing.legs.map((l) => ({ ...l })) }
+      ? {
+          ...existing,
+          symbol: trade.symbol,
+          originalSide: trade.type,
+          originalLots: trade.lots,
+          originalEntryPrice: trade.entryPrice,
+          originalFloatingProfit: origNetPnL,
+          originalOpen: true,
+          legs: existing.legs.map((l) => ({ ...l })),
+        }
       : {
           basketId: `recovery-${trade.id}`,
           dataSourceMode,

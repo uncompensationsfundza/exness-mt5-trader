@@ -1569,6 +1569,277 @@ class TestMT5Bridge(unittest.TestCase):
             self.mock_mt5.order_send = orig_order_send  # type: ignore[method-assign]
             self.mock_mt5.positions.clear()
 
+    def test_22_opposite_direction_hedge_and_recovery_enforcement(self) -> None:
+        orig_order_send = self.mock_mt5.order_send
+        try:
+            # 1. Verify Original BUY -> Hedge SELL & Recovery 5x SELL across EURUSDm and XAUUSDm
+            for idx, (sym, lots) in enumerate([("EURUSDm", 0.20), ("XAUUSDm", 0.10)], start=1):
+                code_orig, orig_res = self._req(
+                    "/api/mt5/order",
+                    method="POST",
+                    body={
+                        "symbol": sym,
+                        "side": "BUY",
+                        "lots": lots,
+                        "sl_pips": 0,
+                        "tp_pips": 0,
+                        "expected_mode": "DEMO",
+                        "source": "AUTO",
+                        "comment": "ExnessMT5Trader-AUTO",
+                        "client_order_id": f"reg-orig-buy-{idx}",
+                    },
+                )
+                self.assertEqual(code_orig, 200)
+                self.assertEqual(orig_res["side"], "BUY")
+                self.assertEqual(orig_res["order_type"], br.ORDER_TYPE_BUY)
+                self.assertEqual(orig_res["position_type"], br.POSITION_TYPE_BUY)
+                orig_ticket = orig_res["position_ticket"]
+
+                # Reject same-direction hedge (BUY against BUY) BEFORE mt5.order_send
+                pre_sent_count = len(self.mock_mt5.sent_requests)
+                bad_hedge_code, bad_hedge = self._req(
+                    "/api/mt5/order",
+                    method="POST",
+                    body={
+                        "symbol": sym,
+                        "side": "BUY",
+                        "lots": 0.10,
+                        "sl_pips": 0,
+                        "tp_pips": 0,
+                        "expected_mode": "DEMO",
+                        "source": "AUTO",
+                        "comment": f"MT5Trader-HEDGE-{orig_ticket}",
+                        "original_ticket": orig_ticket,
+                        "opposite_of_side": "BUY",
+                        "client_order_id": f"reg-bad-hedge-buy-{idx}",
+                    },
+                )
+                self.assertEqual(bad_hedge_code, 400)
+                self.assertIn("direction", bad_hedge["error"].lower())
+                self.assertEqual(len(self.mock_mt5.sent_requests), pre_sent_count)
+
+                # Valid opposite SELL hedge submits ORDER_TYPE_SELL (1) and creates SELL position
+                ok_hedge_code, ok_hedge = self._req(
+                    "/api/mt5/order",
+                    method="POST",
+                    body={
+                        "symbol": sym,
+                        "side": "SELL",
+                        "lots": 0.10,
+                        "sl_pips": 0,
+                        "tp_pips": 0,
+                        "expected_mode": "DEMO",
+                        "source": "AUTO",
+                        "comment": f"MT5Trader-HEDGE-{orig_ticket}",
+                        "original_ticket": orig_ticket,
+                        "opposite_of_side": "BUY",
+                        "client_order_id": f"reg-ok-hedge-sell-{idx}",
+                    },
+                )
+                self.assertEqual(ok_hedge_code, 200)
+                self.assertEqual(ok_hedge["side"], "SELL")
+                self.assertEqual(ok_hedge["order_type"], br.ORDER_TYPE_SELL)
+                self.assertEqual(ok_hedge["position_type"], br.POSITION_TYPE_SELL)
+                self.assertEqual(self.mock_mt5.sent_requests[-1]["type"], br.ORDER_TYPE_SELL)
+
+                # Reject same-direction recovery (BUY against BUY) via comment tag alone too
+                pre_rec_count = len(self.mock_mt5.sent_requests)
+                bad_rec_code, bad_rec = self._req(
+                    "/api/mt5/order",
+                    method="POST",
+                    body={
+                        "symbol": sym,
+                        "side": "BUY",
+                        "lots": lots,
+                        "sl_pips": 0,
+                        "tp_pips": 0,
+                        "expected_mode": "DEMO",
+                        "source": "AUTO",
+                        "comment": f"MT5-REC-{orig_ticket}-B1",
+                        "client_order_id": f"reg-bad-rec-buy-{idx}",
+                    },
+                )
+                self.assertEqual(bad_rec_code, 400)
+                self.assertIn("direction", bad_rec["error"].lower())
+                self.assertEqual(len(self.mock_mt5.sent_requests), pre_rec_count)
+
+                # Valid Automatic Recovery batch of 5 opposite SELL trades submits ORDER_TYPE_SELL (1)
+                for leg in range(1, 6):
+                    ok_rec_code, ok_rec = self._req(
+                        "/api/mt5/order",
+                        method="POST",
+                        body={
+                            "symbol": sym,
+                            "side": "SELL",
+                            "lots": lots,
+                            "sl_pips": 0,
+                            "tp_pips": 0,
+                            "expected_mode": "DEMO",
+                            "source": "AUTO",
+                            "comment": f"MT5-REC-{orig_ticket}-B1",
+                            "original_ticket": orig_ticket,
+                            "opposite_of_side": "BUY",
+                            "client_order_id": f"reg-ok-rec-sell-{idx}-{leg}",
+                        },
+                    )
+                    self.assertEqual(ok_rec_code, 200)
+                    self.assertEqual(ok_rec["side"], "SELL")
+                    self.assertEqual(ok_rec["order_type"], br.ORDER_TYPE_SELL)
+                    self.assertEqual(ok_rec["position_type"], br.POSITION_TYPE_SELL)
+                    self.assertEqual(self.mock_mt5.sent_requests[-1]["type"], br.ORDER_TYPE_SELL)
+
+            # 2. Verify Original SELL -> Hedge BUY & Recovery 5x BUY across EURUSDm and XAUUSDm
+            self.mock_mt5.positions.clear()
+            for idx, (sym, lots) in enumerate([("EURUSDm", 0.20), ("XAUUSDm", 0.10)], start=1):
+                code_orig, orig_res = self._req(
+                    "/api/mt5/order",
+                    method="POST",
+                    body={
+                        "symbol": sym,
+                        "side": "SELL",
+                        "lots": lots,
+                        "sl_pips": 0,
+                        "tp_pips": 0,
+                        "expected_mode": "DEMO",
+                        "source": "AUTO",
+                        "comment": "ExnessMT5Trader-AUTO",
+                        "client_order_id": f"reg-orig-sell-{idx}",
+                    },
+                )
+                self.assertEqual(code_orig, 200)
+                self.assertEqual(orig_res["side"], "SELL")
+                self.assertEqual(orig_res["order_type"], br.ORDER_TYPE_SELL)
+                self.assertEqual(orig_res["position_type"], br.POSITION_TYPE_SELL)
+                orig_ticket = orig_res["position_ticket"]
+
+                # Reject same-direction SELL against SELL
+                bad_code, _ = self._req(
+                    "/api/mt5/order",
+                    method="POST",
+                    body={
+                        "symbol": sym,
+                        "side": "SELL",
+                        "lots": 0.10,
+                        "sl_pips": 0,
+                        "tp_pips": 0,
+                        "expected_mode": "DEMO",
+                        "source": "AUTO",
+                        "comment": f"MT5Trader-HEDGE-{orig_ticket}",
+                        "original_ticket": orig_ticket,
+                        "opposite_of_side": "SELL",
+                        "client_order_id": f"reg-bad-hedge-sell-{idx}",
+                    },
+                )
+                self.assertEqual(bad_code, 400)
+
+                # Valid opposite BUY hedge & 5x BUY recovery legs submit ORDER_TYPE_BUY (0)
+                ok_hedge_code, ok_hedge = self._req(
+                    "/api/mt5/order",
+                    method="POST",
+                    body={
+                        "symbol": sym,
+                        "side": "BUY",
+                        "lots": 0.10,
+                        "sl_pips": 0,
+                        "tp_pips": 0,
+                        "expected_mode": "DEMO",
+                        "source": "AUTO",
+                        "comment": f"MT5Trader-HEDGE-{orig_ticket}",
+                        "original_ticket": orig_ticket,
+                        "opposite_of_side": "SELL",
+                        "client_order_id": f"reg-ok-hedge-buy-{idx}",
+                    },
+                )
+                self.assertEqual(ok_hedge_code, 200)
+                self.assertEqual(ok_hedge["side"], "BUY")
+                self.assertEqual(ok_hedge["order_type"], br.ORDER_TYPE_BUY)
+                self.assertEqual(ok_hedge["position_type"], br.POSITION_TYPE_BUY)
+                self.assertEqual(self.mock_mt5.sent_requests[-1]["type"], br.ORDER_TYPE_BUY)
+
+                for leg in range(1, 6):
+                    ok_rec_code, ok_rec = self._req(
+                        "/api/mt5/order",
+                        method="POST",
+                        body={
+                            "symbol": sym,
+                            "side": "BUY",
+                            "lots": lots,
+                            "sl_pips": 0,
+                            "tp_pips": 0,
+                            "expected_mode": "DEMO",
+                            "source": "AUTO",
+                            "comment": f"MT5-REC-{orig_ticket}-B1",
+                            "original_ticket": orig_ticket,
+                            "opposite_of_side": "SELL",
+                            "client_order_id": f"reg-ok-rec-buy-{idx}-{leg}",
+                        },
+                    )
+                    self.assertEqual(ok_rec_code, 200)
+                    self.assertEqual(ok_rec["side"], "BUY")
+                    self.assertEqual(ok_rec["order_type"], br.ORDER_TYPE_BUY)
+                    self.assertEqual(ok_rec["position_type"], br.POSITION_TYPE_BUY)
+                    self.assertEqual(self.mock_mt5.sent_requests[-1]["type"], br.ORDER_TYPE_BUY)
+
+            # 3. Verify Pass 4 position verification NEVER grabs a pre-existing same-volume BUY position
+            self.mock_mt5.positions.clear()
+            _, pre_buy = self._req(
+                "/api/mt5/order",
+                method="POST",
+                body={
+                    "symbol": "EURUSDm",
+                    "side": "BUY",
+                    "lots": 0.10,
+                    "sl_pips": 0,
+                    "tp_pips": 0,
+                    "expected_mode": "DEMO",
+                    "source": "AUTO",
+                    "comment": "ExnessMT5Trader-AUTO",
+                    "client_order_id": "pass4-orig-buy",
+                },
+            )
+            pre_buy_ticket = pre_buy["position_ticket"]
+
+            def no_ticket_wrong_type_order_send(request: Dict[str, Any]) -> Any:
+                # Broker returns DONE with ticket=0 and only the pre-existing BUY exists (no SELL opened)
+                self.mock_mt5.sent_requests.append(dict(request))
+                return SimpleNamespace(
+                    retcode=br.TRADE_RETCODE_DONE,
+                    comment="Simulated async mismatch",
+                    order=0,
+                    deal=0,
+                    price=request["price"],
+                )
+
+            self.mock_mt5.order_send = no_ticket_wrong_type_order_send  # type: ignore[method-assign]
+            mismatch_code, mismatch_body = self._req(
+                "/api/mt5/order",
+                method="POST",
+                body={
+                    "symbol": "EURUSDm",
+                    "side": "SELL",
+                    "lots": 0.10,
+                    "sl_pips": 0,
+                    "tp_pips": 0,
+                    "expected_mode": "DEMO",
+                    "source": "AUTO",
+                    "comment": f"MT5Trader-HEDGE-{pre_buy_ticket}",
+                    "original_ticket": pre_buy_ticket,
+                    "opposite_of_side": "BUY",
+                    "client_order_id": "pass4-reject-mismatch",
+                },
+            )
+            self.assertEqual(mismatch_code, 502)
+            self.assertIn("verified", mismatch_body["error"].lower())
+
+            # 4. External EA magic number is exposed in /api/mt5/positions
+            self.mock_mt5.positions[0].magic = 998877
+            code_p, pos_resp = self._req("/api/mt5/positions")
+            self.assertEqual(code_p, 200)
+            self.assertEqual(pos_resp["positions"][0]["magic"], 998877)
+        finally:
+            self.mock_mt5.order_send = orig_order_send  # type: ignore[method-assign]
+            self.mock_mt5.positions.clear()
+
 
 if __name__ == "__main__":
     unittest.main()
