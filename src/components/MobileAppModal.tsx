@@ -165,11 +165,11 @@ export const MobileAppModal: React.FC<MobileAppModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl bg-gradient-to-b from-[#131d32] to-[#0b1322] border border-[#283956] rounded-2xl shadow-2xl p-5 flex flex-col gap-4 my-auto"
+        className="w-full max-w-2xl max-h-[calc(100dvh-1.5rem)] overflow-y-auto bg-gradient-to-b from-[#131d32] to-[#0b1322] border border-[#283956] rounded-2xl shadow-2xl p-4 sm:p-5 flex flex-col gap-4"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

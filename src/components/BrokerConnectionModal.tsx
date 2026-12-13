@@ -86,8 +86,8 @@ export const BrokerConnectionModal: React.FC<BrokerConnectionModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl bg-[#161e2b] border border-[#30405a] rounded-lg shadow-2xl p-5 flex flex-col gap-4 max-h-[90vh] overflow-y-auto">
+    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-3 sm:p-4">
+      <div className="w-full max-w-2xl bg-[#161e2b] border border-[#30405a] rounded-xl shadow-2xl p-4 sm:p-5 flex flex-col gap-4 max-h-[calc(100dvh-1.5rem)] overflow-y-auto">
         <div className="flex items-center justify-between border-b border-[#253145] pb-2.5">
           <div className="flex items-center gap-2">
             <Link2 className="w-4 h-4 text-emerald-400" />

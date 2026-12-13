@@ -114,7 +114,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
 
       <nav
         aria-label="Mobile Terminal Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0a1222]/95 backdrop-blur-md border-t border-[#1e2d48] grid grid-cols-5 items-center px-1"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 min-h-[60px] pb-[env(safe-area-inset-bottom)] bg-[#0a1222]/95 backdrop-blur-md border-t border-[#1e2d48] grid grid-cols-5 items-center px-1"
       >
         {primaryTabs.map(({ id, label, Icon, badge }) => {
           const isActive =

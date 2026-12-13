@@ -4499,17 +4499,18 @@ export function App() {
   const currencySymbol = displayedAccount.currency === 'USD' ? '$' : `${displayedAccount.currency} `;
 
   return (
-    <div className="min-h-screen bg-[#070d18] text-slate-100 flex flex-col justify-between select-none">
+    <div className="min-h-[100dvh] w-full max-w-full overflow-x-hidden bg-[#070d18] text-slate-100 flex flex-col justify-between select-none">
       {/* Main Terminal Window Frame */}
-      <div className="flex-1 flex flex-col w-full bg-[#09111f] border border-[#1d2b44] shadow-2xl overflow-hidden">
+      <div className="flex-1 flex flex-col w-full min-w-0 bg-[#09111f] md:border md:border-[#1d2b44] shadow-2xl overflow-hidden">
         {/* Top Window Title Bar */}
-        <header className="h-[54px] px-4 bg-gradient-to-b from-[#131d32] to-[#0c1424] border-b border-[#1d2b44] flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+        <header className="min-h-[52px] pt-[env(safe-area-inset-top)] px-2.5 sm:px-4 bg-gradient-to-b from-[#131d32] to-[#0c1424] border-b border-[#1d2b44] flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3.5 min-w-0">
             <div className="flex items-center gap-2 whitespace-nowrap min-w-0">
-              <UniversalBotMark className="w-7 h-7 shrink-0" />
+              <UniversalBotMark className="w-6 h-6 sm:w-7 sm:h-7 shrink-0" />
               <div className="flex items-baseline gap-2 min-w-0">
-                <h1 className="text-[15px] sm:text-[19px] font-bold tracking-tight text-white truncate">
-                  MT5 Multi-Broker Trader
+                <h1 className="text-[14px] sm:text-[19px] font-bold tracking-tight text-white truncate">
+                  <span className="sm:hidden">MT5 Trader</span>
+                  <span className="hidden sm:inline">MT5 Multi-Broker Trader</span>
                 </h1>
                 <span className="hidden sm:inline text-sm font-medium text-slate-400">v1.0.0</span>
               </div>
@@ -4521,20 +4522,20 @@ export function App() {
                 setBridgeModalOpen(true);
                 void refreshDetectedTerminals();
               }}
-              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#101a2d] hover:bg-[#16233b] border border-[#243554] text-xs font-medium text-slate-200 transition-colors cursor-pointer whitespace-nowrap min-h-[36px]"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-lg bg-[#101a2d] hover:bg-[#16233b] border border-[#243554] text-[11px] sm:text-xs font-medium text-slate-200 transition-colors cursor-pointer whitespace-nowrap min-h-[36px] min-w-0"
             >
               <span
-                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                className={`w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full shrink-0 ${
                   isLiveConnected
                     ? 'bg-[#22e066] shadow-[0_0_8px_#22e066]'
                     : 'bg-amber-400 shadow-[0_0_8px_#fbbf24]'
                 }`}
               />
-              <span className="truncate max-w-[115px] sm:max-w-[230px]">
+              <span className="truncate max-w-[92px] sm:max-w-[230px]">
                 {isLiveConnected
                   ? displayedAccount.company
                     ? `Connected · ${displayedAccount.company}`
-                    : 'Connected to MT5'
+                    : 'Connected'
                   : 'Connect MT5'}
               </span>
             </button>
@@ -4544,7 +4545,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setMobileModalOpen(true)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap min-h-[36px] ${
+              className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] sm:text-xs font-medium transition-colors cursor-pointer whitespace-nowrap min-h-[36px] ${
                 isPwaInstallable
                   ? 'bg-sky-600 hover:bg-sky-500 border-sky-400 text-white'
                   : 'bg-[#101a2d] hover:bg-[#16233b] border-[#243554] text-sky-200'
@@ -4737,7 +4738,7 @@ export function App() {
         )}
 
         {/* Body Area: Left Sidebar + Content */}
-        <div className="flex flex-1 min-h-0 overflow-hidden">
+        <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
           <Sidebar
             activeTab={activeTab}
             onSelectTab={setActiveTab}
@@ -4746,25 +4747,68 @@ export function App() {
             activeRecoveryCount={activeRecoveryCount}
           />
 
-          <main className="flex-1 overflow-y-auto p-3 sm:p-3.5 pb-20 md:pb-3.5 bg-[#09111f]">
+          <main className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-3.5 pb-[calc(5rem+env(safe-area-inset-bottom))] md:pb-3.5 bg-[#09111f]">
+            {/* Compact Mobile Account & Bot Summary Strip */}
+            <div className="md:hidden mb-2.5 px-3 py-2 rounded-xl bg-[#0e172a] border border-[#1e2d48] flex items-center justify-between gap-2 text-[11px]">
+              <button
+                type="button"
+                onClick={() =>
+                  requestSwitchAccountMode(accountMode === 'DEMO' ? 'REAL' : 'DEMO')
+                }
+                className="flex items-center gap-1.5 min-w-0 truncate cursor-pointer"
+              >
+                <span className="text-slate-400">Acct</span>
+                <strong className="font-mono-num text-white truncate">
+                  {displayedAccount.login}
+                </strong>
+                <span
+                  className={`font-bold shrink-0 ${
+                    displayedAccount.tradeMode === 'DEMO' ? 'text-sky-400' : 'text-rose-400'
+                  }`}
+                >
+                  ({displayedAccount.tradeMode})
+                </span>
+              </button>
+              <div className="flex items-center gap-2 shrink-0 font-mono-num">
+                <span className="text-white font-semibold">
+                  {currencySymbol}
+                  {displayedAccount.balance.toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </span>
+                <span
+                  className={`font-sans font-semibold ${
+                    emergencyStopped
+                      ? 'text-rose-400'
+                      : autoTrade
+                      ? 'text-[#22e066]'
+                      : 'text-amber-300'
+                  }`}
+                >
+                  · {emergencyStopped ? 'Stopped' : autoTrade ? 'Running' : 'Standby'}
+                </span>
+              </div>
+            </div>
+
             {activeTab === 'dashboard' && (
-              <div className="flex flex-col gap-3.5">
-                {/* ROW 1: 4 Gradient KPI Cards matching the design */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+              <div className="flex flex-col gap-3 sm:gap-3.5 min-w-0">
+                {/* ROW 1: 4 Gradient KPI Cards (2x2 on phones, 4x1 on desktop) */}
+                <div className="grid grid-cols-2 xl:grid-cols-4 gap-2.5 sm:gap-3.5">
                   {/* 1. Total Profit */}
-                  <div className="bg-gradient-to-br from-[#0e3426] via-[#0c241d] to-[#0a1816] border border-[#195a40] rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5">
-                    <div className="w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center shrink-0">
-                      <BarChart2 className="w-6 h-6 text-[#1fe073]" />
+                  <div className="bg-gradient-to-br from-[#0e3426] via-[#0c241d] to-[#0a1816] border border-[#195a40] rounded-xl px-3 py-2.5 sm:px-4 sm:py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+                    <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center shrink-0">
+                      <BarChart2 className="w-5 h-5 sm:w-6 sm:h-6 text-[#1fe073]" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-300">Total Profit</div>
-                      <div className="text-[22px] font-bold font-mono-num text-white leading-tight truncate">
+                      <div className="text-[11px] sm:text-xs font-medium text-slate-300 truncate">Total Profit</div>
+                      <div className="text-lg sm:text-[22px] font-bold font-mono-num text-white leading-tight truncate">
                         {dashboardMetrics.totalProfit < 0 ? '-' : ''}
                         {currencySymbol}
                         {Math.abs(dashboardMetrics.totalProfit).toFixed(2)}
                       </div>
                       <div
-                        className={`text-xs font-semibold font-mono-num ${
+                        className={`text-[11px] sm:text-xs font-semibold font-mono-num ${
                           dashboardMetrics.totalProfit >= 0 ? 'text-[#22e066]' : 'text-rose-400'
                         }`}
                       >
@@ -4778,52 +4822,52 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setActiveTab('recovery')}
-                    className="text-left bg-gradient-to-br from-[#0f294b] via-[#0d1f39] to-[#0a1628] border border-[#1d4b82] hover:border-sky-400/60 rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5 cursor-pointer transition-colors"
+                    className="text-left bg-gradient-to-br from-[#0f294b] via-[#0d1f39] to-[#0a1628] border border-[#1d4b82] hover:border-sky-400/60 rounded-xl px-3 py-2.5 sm:px-4 sm:py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-2.5 sm:gap-3.5 cursor-pointer transition-colors min-w-0"
                   >
-                    <div className="w-11 h-11 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
-                      <Wallet className="w-6 h-6 text-[#2ea3ff]" />
+                    <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
+                      <Wallet className="w-5 h-5 sm:w-6 sm:h-6 text-[#2ea3ff]" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-300">Open Trades</div>
-                      <div className="text-[22px] font-bold font-mono-num text-white leading-tight">
+                      <div className="text-[11px] sm:text-xs font-medium text-slate-300 truncate">Open Trades</div>
+                      <div className="text-lg sm:text-[22px] font-bold font-mono-num text-white leading-tight">
                         {openTrades.length}
                       </div>
-                      <div className="text-xs font-mono-num text-slate-300">
+                      <div className="text-[11px] sm:text-xs font-mono-num text-slate-300 truncate">
                         ({dashboardMetrics.totalOpenLots.toFixed(2)} Lots)
                       </div>
                     </div>
                   </button>
 
                   {/* 3. Win Rate */}
-                  <div className="bg-gradient-to-br from-[#281648] via-[#1d1336] to-[#130f25] border border-[#4a2b82] rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5">
-                    <div className="w-11 h-11 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center shrink-0">
-                      <TrendingUp className="w-6 h-6 text-[#b36bff]" />
+                  <div className="bg-gradient-to-br from-[#281648] via-[#1d1336] to-[#130f25] border border-[#4a2b82] rounded-xl px-3 py-2.5 sm:px-4 sm:py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+                    <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center shrink-0">
+                      <TrendingUp className="w-5 h-5 sm:w-6 sm:h-6 text-[#b36bff]" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-300">Win Rate</div>
-                      <div className="text-[22px] font-bold font-mono-num text-white leading-tight">
+                      <div className="text-[11px] sm:text-xs font-medium text-slate-300 truncate">Win Rate</div>
+                      <div className="text-lg sm:text-[22px] font-bold font-mono-num text-white leading-tight">
                         {dashboardMetrics.closedCount > 0
                           ? `${dashboardMetrics.winRatePct.toFixed(1)}%`
                           : '—'}
                       </div>
-                      <div className="text-xs font-mono-num text-slate-300">
+                      <div className="text-[11px] sm:text-xs font-mono-num text-slate-300">
                         ({dashboardMetrics.winningCount}/{dashboardMetrics.closedCount})
                       </div>
                     </div>
                   </div>
 
                   {/* 4. Uptime */}
-                  <div className="bg-gradient-to-br from-[#3b2a0d] via-[#281e0d] to-[#19150f] border border-[#6e4f1b] rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5">
-                    <div className="w-11 h-11 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0">
-                      <Clock className="w-6 h-6 text-[#ffcf00]" />
+                  <div className="bg-gradient-to-br from-[#3b2a0d] via-[#281e0d] to-[#19150f] border border-[#6e4f1b] rounded-xl px-3 py-2.5 sm:px-4 sm:py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+                    <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0">
+                      <Clock className="w-5 h-5 sm:w-6 sm:h-6 text-[#ffcf00]" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-300">Uptime</div>
-                      <div className="text-[22px] font-bold font-mono-num text-white leading-tight">
+                      <div className="text-[11px] sm:text-xs font-medium text-slate-300 truncate">Uptime</div>
+                      <div className="text-lg sm:text-[22px] font-bold font-mono-num text-white leading-tight truncate">
                         {uptimeText}
                       </div>
                       <div
-                        className={`text-xs font-semibold ${
+                        className={`text-[11px] sm:text-xs font-semibold ${
                           emergencyStopped
                             ? 'text-rose-400'
                             : autoTrade
@@ -4842,8 +4886,8 @@ export function App() {
                 </div>
 
                 {/* ROW 2: Candlestick Chart + Quick Controls */}
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 min-h-[330px]">
-                  <div className="xl:col-span-9 min-h-[325px]">
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 sm:gap-3.5 min-w-0">
+                  <div className="xl:col-span-9 min-w-0 min-h-[260px] sm:min-h-[325px]">
                     <CandlestickChart
                       market={activeMarket}
                       markets={markets}
@@ -4858,59 +4902,61 @@ export function App() {
                   </div>
 
                   {/* Quick Controls Panel */}
-                  <section className="xl:col-span-3 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
+                  <section className="xl:col-span-3 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 sm:p-4 shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
                     <div className="flex flex-col gap-2.5">
-                      <div className="flex items-center justify-between">
-                        <h2 className="text-[15px] font-semibold text-white">Quick Controls</h2>
-                        <span className="text-[11px] font-mono-num text-slate-400">
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="text-sm sm:text-[15px] font-semibold text-white">Quick Controls</h2>
+                        <span className="text-[11px] font-mono-num text-slate-400 truncate">
                           {settings.strategy === 'Trend-Pullback Confluence'
                             ? 'Trend-PB'
                             : settings.strategy}
                         </span>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={handleAutoTradeOn}
-                        className={`w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#18cf65] to-[#119948] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-sm shadow-[0_4px_14px_rgba(17,153,72,0.35),inset_0_1px_0_rgba(255,255,255,0.22)] cursor-pointer transition-all ${
-                          autoTrade ? 'ring-2 ring-emerald-300/70' : ''
-                        }`}
-                      >
-                        <Play className="w-4 h-4 fill-white" />
-                        <span>Start Trading</span>
-                      </button>
+                      <div className="grid grid-cols-2 xl:grid-cols-1 gap-2 sm:gap-2.5">
+                        <button
+                          type="button"
+                          onClick={handleAutoTradeOn}
+                          className={`w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 sm:px-4 rounded-xl bg-gradient-to-b from-[#18cf65] to-[#119948] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-xs sm:text-sm shadow-[0_4px_14px_rgba(17,153,72,0.35),inset_0_1px_0_rgba(255,255,255,0.22)] cursor-pointer transition-all ${
+                            autoTrade ? 'ring-2 ring-emerald-300/70' : ''
+                          }`}
+                        >
+                          <Play className="w-4 h-4 fill-white shrink-0" />
+                          <span>Start Trading</span>
+                        </button>
 
-                      <button
-                        type="button"
-                        onClick={handleAutoTradeOff}
-                        className="w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#df4343] to-[#ba2828] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-sm shadow-[0_4px_14px_rgba(186,40,40,0.28),inset_0_1px_0_rgba(255,255,255,0.2)] cursor-pointer transition-all"
-                      >
-                        <Pause className="w-4 h-4 fill-white" />
-                        <span>Pause</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={handleAutoTradeOff}
+                          className="w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 sm:px-4 rounded-xl bg-gradient-to-b from-[#df4343] to-[#ba2828] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-xs sm:text-sm shadow-[0_4px_14px_rgba(186,40,40,0.28),inset_0_1px_0_rgba(255,255,255,0.2)] cursor-pointer transition-all"
+                        >
+                          <Pause className="w-4 h-4 fill-white shrink-0" />
+                          <span>Pause</span>
+                        </button>
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleAutoTradeOff();
-                          setScannerEnabled(false);
-                        }}
-                        className="w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#cb2f2f] to-[#981919] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-sm shadow-[0_4px_14px_rgba(152,25,25,0.28),inset_0_1px_0_rgba(255,255,255,0.18)] cursor-pointer transition-all"
-                      >
-                        <Square className="w-4 h-4 fill-white" />
-                        <span>Stop</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleAutoTradeOff();
+                            setScannerEnabled(false);
+                          }}
+                          className="w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 sm:px-4 rounded-xl bg-gradient-to-b from-[#cb2f2f] to-[#981919] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-xs sm:text-sm shadow-[0_4px_14px_rgba(152,25,25,0.28),inset_0_1px_0_rgba(255,255,255,0.18)] cursor-pointer transition-all"
+                        >
+                          <Square className="w-4 h-4 fill-white shrink-0" />
+                          <span>Stop</span>
+                        </button>
 
-                      <button
-                        type="button"
-                        onClick={handleEmergencyStop}
-                        className={`w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#2c394f] to-[#1e283b] hover:from-[#374763] hover:to-[#243047] border border-[#3c4d6b] text-slate-100 font-semibold text-sm shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] cursor-pointer transition-all ${
-                          emergencyStopped ? 'ring-2 ring-rose-500/70' : ''
-                        }`}
-                      >
-                        <ShieldAlert className="w-4 h-4 text-rose-400" />
-                        <span>Emergency Stop</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={handleEmergencyStop}
+                          className={`w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 sm:px-4 rounded-xl bg-gradient-to-b from-[#2c394f] to-[#1e283b] hover:from-[#374763] hover:to-[#243047] border border-[#3c4d6b] text-slate-100 font-semibold text-xs sm:text-sm shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] cursor-pointer transition-all ${
+                            emergencyStopped ? 'ring-2 ring-rose-500/70' : ''
+                          }`}
+                        >
+                          <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
+                          <span className="truncate">Emergency Stop</span>
+                        </button>
+                      </div>
                     </div>
 
                     {/* Compact Manual Order Bar preserved for instant BUY / SELL */}
@@ -4919,7 +4965,7 @@ export function App() {
                         value={manualLots}
                         onChange={(e) => setManualLots(Number(e.target.value))}
                         aria-label="Manual order lot size"
-                        className="col-span-4 bg-[#0b1322] border border-[#273855] rounded-lg px-2 py-1.5 text-xs font-mono-num font-semibold text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                        className="col-span-4 min-h-[40px] bg-[#0b1322] border border-[#273855] rounded-lg px-1.5 sm:px-2 py-1.5 text-xs font-mono-num font-semibold text-white focus:outline-none focus:border-sky-400 cursor-pointer"
                       >
                         {[0.01, 0.05, 0.1, 0.25, 0.5, 1.0].map((lot) => (
                           <option key={lot} value={lot}>
@@ -4931,7 +4977,7 @@ export function App() {
                       <button
                         type="button"
                         onClick={() => handleManualTrade('BUY')}
-                        className="col-span-4 py-1.5 px-2 rounded-lg bg-[#128f44] hover:bg-[#16a851] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                        className="col-span-4 min-h-[40px] py-1.5 px-2 rounded-lg bg-[#128f44] hover:bg-[#16a851] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
                       >
                         <ArrowUpRight className="w-3.5 h-3.5" />
                         <span>BUY</span>
@@ -4940,7 +4986,7 @@ export function App() {
                       <button
                         type="button"
                         onClick={() => handleManualTrade('SELL')}
-                        className="col-span-4 py-1.5 px-2 rounded-lg bg-[#b92525] hover:bg-[#d12c2c] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                        className="col-span-4 min-h-[40px] py-1.5 px-2 rounded-lg bg-[#b92525] hover:bg-[#d12c2c] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
                       >
                         <ArrowDownRight className="w-3.5 h-3.5" />
                         <span>SELL</span>
@@ -4952,14 +4998,14 @@ export function App() {
                 {/* ROW 3: 3 Color-Tinted Feature Cards (Immediate Hedge | Recovery Trades | Risk Protection) */}
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
                   {/* Card 1: Immediate Hedge */}
-                  <section className="bg-gradient-to-br from-[#0d2722] via-[#0c1c1e] to-[#0a131c] border border-[#1a5244] rounded-xl p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3.5">
+                  <section className="min-w-0 bg-gradient-to-br from-[#0d2722] via-[#0c1c1e] to-[#0a131c] border border-[#1a5244] rounded-xl p-3.5 sm:p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3.5">
                     <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
                         <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
                           <Shield className="w-5 h-5 text-[#22e066]" />
                         </div>
-                        <div>
-                          <div className="flex items-center gap-1.5 text-[15px] font-semibold text-white">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[15px] font-semibold text-white">
                             <span>Immediate Hedge</span>
                             <span
                               className={
@@ -4996,10 +5042,10 @@ export function App() {
                     </div>
 
                     <div className="flex flex-col gap-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center justify-between gap-2">
                         <label
                           htmlFor="dash-hedge-trigger"
-                          className="text-slate-200 whitespace-nowrap"
+                          className="text-slate-200 min-w-0 flex-1 leading-snug"
                         >
                           Hedge Trigger ({activeCanonBase} pips)
                         </label>
@@ -5018,14 +5064,14 @@ export function App() {
                               });
                             }
                           }}
-                          className="w-[128px] bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400"
+                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400"
                         />
                       </div>
 
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center justify-between gap-2">
                         <label
                           htmlFor="dash-hedge-ratio"
-                          className="text-slate-200 whitespace-nowrap"
+                          className="text-slate-200 min-w-0 flex-1 leading-snug"
                         >
                           Hedge Lot Ratio
                         </label>
@@ -5035,7 +5081,7 @@ export function App() {
                           onChange={(e) =>
                             updateImmediateHedgeSetting('hedgeRatio', Number(e.target.value))
                           }
-                          className="w-[128px] bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400 cursor-pointer"
+                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400 cursor-pointer"
                         >
                           {[0.25, 0.5, 0.75, 1.0].map((r) => (
                             <option key={r} value={r}>
@@ -5048,14 +5094,14 @@ export function App() {
                   </section>
 
                   {/* Card 2: Recovery Trades */}
-                  <section className="bg-gradient-to-br from-[#0f2140] via-[#0d182d] to-[#0a1220] border border-[#204278] rounded-xl p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
+                  <section className="min-w-0 bg-gradient-to-br from-[#0f2140] via-[#0d182d] to-[#0a1220] border border-[#204278] rounded-xl p-3.5 sm:p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
                     <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
                         <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/35 flex items-center justify-center shrink-0">
                           <RefreshCw className="w-5 h-5 text-[#2ea3ff]" />
                         </div>
-                        <div>
-                          <div className="flex items-center gap-1.5 text-[15px] font-semibold text-white">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[15px] font-semibold text-white">
                             <span>Recovery Trades</span>
                             <span
                               className={
@@ -5092,8 +5138,8 @@ export function App() {
                     </div>
 
                     <div className="flex flex-col gap-2 text-xs">
-                      <div className="flex items-center justify-between gap-3">
-                        <label htmlFor="dash-rec-count" className="text-slate-200 whitespace-nowrap">
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="dash-rec-count" className="text-slate-200 min-w-0 flex-1 leading-snug">
                           Trades (2–10)
                         </label>
                         <select
@@ -5102,7 +5148,7 @@ export function App() {
                           onChange={(e) =>
                             updateAutomaticRecoverySetting('tradesPerBatch', Number(e.target.value))
                           }
-                          className="w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                          className="w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
                         >
                           {[2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
                             <option key={n} value={n}>
@@ -5112,8 +5158,8 @@ export function App() {
                         </select>
                       </div>
 
-                      <div className="flex items-center justify-between gap-3">
-                        <label htmlFor="dash-rec-lots" className="text-slate-200 whitespace-nowrap">
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="dash-rec-lots" className="text-slate-200 min-w-0 flex-1 leading-snug">
                           Recovery Lot Size
                         </label>
                         <select
@@ -5134,7 +5180,7 @@ export function App() {
                               );
                             }
                           }}
-                          className="w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                          className="w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2 sm:px-2.5 py-1 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
                         >
                           <option value="MATCH_ORIGINAL">Match Original</option>
                           {[0.01, 0.02, 0.05, 0.1, 0.25, 0.5].map((l) => (
@@ -5145,10 +5191,10 @@ export function App() {
                         </select>
                       </div>
 
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center justify-between gap-2">
                         <label
                           htmlFor="dash-rec-target"
-                          className="text-slate-200 whitespace-nowrap"
+                          className="text-slate-200 min-w-0 flex-1 leading-snug"
                         >
                           Profit Target ({displayedAccount.currency})
                         </label>
@@ -5164,14 +5210,14 @@ export function App() {
                               updateAutomaticRecoverySetting('basketProfitTarget', val);
                             }
                           }}
-                          className="w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
+                          className="w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
                         />
                       </div>
 
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center justify-between gap-2">
                         <label
                           htmlFor="dash-rec-maxloss"
-                          className="text-slate-200 whitespace-nowrap"
+                          className="text-slate-200 min-w-0 flex-1 leading-snug"
                         >
                           Max Basket Loss ({displayedAccount.currency})
                         </label>
@@ -5187,21 +5233,21 @@ export function App() {
                               updateAutomaticRecoverySetting('maxBasketLoss', val);
                             }
                           }}
-                          className="w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
+                          className="w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
                         />
                       </div>
                     </div>
                   </section>
 
                   {/* Card 3: Risk Protection */}
-                  <section className="bg-gradient-to-br from-[#2d210e] via-[#1f1810] to-[#131216] border border-[#664b1c] rounded-xl p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
+                  <section className="min-w-0 bg-gradient-to-br from-[#2d210e] via-[#1f1810] to-[#131216] border border-[#664b1c] rounded-xl p-3.5 sm:p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
                     <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
                         <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0">
                           <Zap className="w-5 h-5 text-[#ffcf00]" />
                         </div>
-                        <div>
-                          <div className="flex items-center gap-1.5 text-[15px] font-semibold text-white">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[15px] font-semibold text-white">
                             <span>Risk Protection</span>
                             <span
                               className={
@@ -5238,10 +5284,10 @@ export function App() {
                     </div>
 
                     <div className="flex flex-col gap-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center justify-between gap-2">
                         <label
                           htmlFor="dash-risk-dailyloss"
-                          className="text-slate-200 whitespace-nowrap"
+                          className="text-slate-200 min-w-0 flex-1 leading-snug"
                         >
                           Max Daily Loss
                         </label>
@@ -5249,7 +5295,7 @@ export function App() {
                           id="dash-risk-dailyloss"
                           value={settings.maxDailyLoss}
                           onChange={(e) => updateSetting('maxDailyLoss', e.target.value)}
-                          className="w-[128px] bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer"
                         >
                           {['-2%', '-5%', '-10%', '-15%'].map((l) => (
                             <option key={l} value={l}>
@@ -5259,10 +5305,10 @@ export function App() {
                         </select>
                       </div>
 
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center justify-between gap-2">
                         <label
                           htmlFor="dash-risk-spread"
-                          className="text-slate-200 whitespace-nowrap"
+                          className="text-slate-200 min-w-0 flex-1 leading-snug"
                         >
                           Max Spread (pts)
                         </label>
@@ -5274,7 +5320,7 @@ export function App() {
                             updateAutomaticRecoverySetting('maxSpreadPoints', pts);
                             updateImmediateHedgeSetting('maxSpreadPoints', pts);
                           }}
-                          className="w-[128px] bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer"
                         >
                           {[15, 25, 30, 50, 100].map((pts) => (
                             <option key={pts} value={pts}>
@@ -5284,10 +5330,10 @@ export function App() {
                         </select>
                       </div>
 
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center justify-between gap-2">
                         <label
                           htmlFor="dash-risk-equitystop"
-                          className="text-slate-200 whitespace-nowrap"
+                          className="text-slate-200 min-w-0 flex-1 leading-snug"
                         >
                           Equity Stop ({displayedAccount.currency})
                         </label>
@@ -5303,7 +5349,7 @@ export function App() {
                               handleUpdateEmergencyEquityStop('stopBelowEquity', val);
                             }
                           }}
-                          className="w-[128px] bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400"
+                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400"
                         />
                       </div>
                     </div>
@@ -5365,8 +5411,8 @@ export function App() {
                 )}
 
                 {/* Below-the-fold Scanner + Open Trades + Activity Log */}
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5">
-                  <section className="xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col">
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 min-w-0">
+                  <section className="xl:col-span-4 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col">
                     <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#1c283e]">
                       <div className="flex items-center gap-2">
                         <BarChart2 className="w-4 h-4 text-sky-400" />
@@ -5421,7 +5467,7 @@ export function App() {
                     </div>
                   </section>
 
-                  <section className="xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col">
+                  <section className="xl:col-span-4 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col">
                     <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#1c283e]">
                       <div className="flex items-center gap-2">
                         <Briefcase className="w-4 h-4 text-emerald-400" />
@@ -5475,7 +5521,7 @@ export function App() {
                     )}
                   </section>
 
-                  <section className="xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col">
+                  <section className="xl:col-span-4 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col">
                     <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#1c283e]">
                       <div className="flex items-center gap-2">
                         <FileText className="w-4 h-4 text-slate-300" />
@@ -5494,7 +5540,7 @@ export function App() {
                         <div className="py-6 text-center text-slate-500">Activity log cleared.</div>
                       ) : (
                         logs.slice(0, 12).map((entry) => (
-                          <div key={entry.id} className="flex items-center gap-2 leading-snug">
+                          <div key={entry.id} className="flex items-center gap-2 leading-snug min-w-0">
                             <span
                               className={`w-2 h-2 rounded-full shrink-0 ${
                                 entry.level === 'success'
@@ -5520,18 +5566,18 @@ export function App() {
             )}
 
             {activeTab === 'strategies' && (
-              <div className="flex flex-col gap-3.5">
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5">
-                  <section className="xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
-                    <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
-                      <div className="flex items-center gap-2">
-                        <BarChart2 className="w-4 h-4 text-sky-400" />
-                        <h2 className="text-sm font-semibold text-white">Strategy Configuration</h2>
+              <div className="flex flex-col gap-3.5 min-w-0">
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 min-w-0">
+                  <section className="xl:col-span-4 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between gap-2 border-b border-[#1c283e] pb-2.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <BarChart2 className="w-4 h-4 text-sky-400 shrink-0" />
+                        <h2 className="text-sm font-semibold text-white truncate">Strategy Configuration</h2>
                       </div>
                       <button
                         type="button"
                         onClick={() => setActiveTab('settings')}
-                        className="text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer"
+                        className="text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer whitespace-nowrap shrink-0"
                       >
                         Advanced Settings →
                       </button>
@@ -5539,13 +5585,13 @@ export function App() {
 
                     <div className="flex flex-col gap-2.5 text-xs">
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Active Strategy</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Active Strategy</span>
                         <select
                           value={settings.strategy}
                           onChange={(e) =>
                             updateSetting('strategy', e.target.value as TradingStrategy)
                           }
-                          className="w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                          className="w-[150px] sm:w-[185px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2 sm:px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
                         >
                           {(
                             [
@@ -5565,11 +5611,11 @@ export function App() {
                       </label>
 
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Timeframe</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Timeframe</span>
                         <select
                           value={effectiveChartTimeframe}
                           onChange={(e) => handleChangeChartTimeframe(e.target.value as Timeframe)}
-                          className="w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                          className="w-[150px] sm:w-[185px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
                         >
                           {availableChartTimeframes.map((tf) => (
                             <option key={tf} value={tf}>
@@ -5580,11 +5626,11 @@ export function App() {
                       </label>
 
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Risk Per Trade</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Risk Per Trade</span>
                         <select
                           value={settings.riskPerTrade}
                           onChange={(e) => updateSetting('riskPerTrade', e.target.value)}
-                          className="w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                          className="w-[150px] sm:w-[185px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
                         >
                           {['0.5%', '1%', '2%', '3%', '5%'].map((r) => (
                             <option key={r} value={r}>
@@ -5595,11 +5641,11 @@ export function App() {
                       </label>
 
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Max Open Trades</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Max Open Trades</span>
                         <select
                           value={settings.maxOpenTrades}
                           onChange={(e) => updateSetting('maxOpenTrades', Number(e.target.value))}
-                          className="w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                          className="w-[150px] sm:w-[185px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
                         >
                           {[2, 3, 5, 8, 10, 15].map((n) => (
                             <option key={n} value={n}>
@@ -5640,7 +5686,7 @@ export function App() {
                     </div>
                   </section>
 
-                  <div className="xl:col-span-8 min-h-[340px]">
+                  <div className="xl:col-span-8 min-w-0 min-h-[260px] sm:min-h-[340px]">
                     <CandlestickChart
                       market={activeMarket}
                       markets={markets}
@@ -5758,7 +5804,7 @@ export function App() {
                     </div>
                     <div className="flex flex-col gap-2.5 text-xs">
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Goal Mode</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Goal Mode</span>
                         <select
                           value={equityKillSwitch.targetType}
                           onChange={(e) =>
@@ -5767,14 +5813,14 @@ export function App() {
                               e.target.value as 'PROFIT_TARGET' | 'ACCOUNT_EQUITY'
                             )
                           }
-                          className="w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white"
+                          className="w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white"
                         >
                           <option value="PROFIT_TARGET">Profit Target</option>
                           <option value="ACCOUNT_EQUITY">Equity Target</option>
                         </select>
                       </label>
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Target ({displayedAccount.currency})</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Target ({displayedAccount.currency})</span>
                         <input
                           type="number"
                           min={0.01}
@@ -5784,7 +5830,7 @@ export function App() {
                             const val = Number(e.target.value);
                             if (Number.isFinite(val)) updateKillSwitchSetting('targetAmount', val);
                           }}
-                          className="w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                          className="w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
                         />
                       </label>
                       <div className="text-[11px] text-slate-400">
@@ -5793,7 +5839,7 @@ export function App() {
                     </div>
                   </section>
 
-                  <section className="bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
+                  <section className="min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
                     <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
                       <div className="flex items-center gap-2">
                         <OctagonAlert className="w-4 h-4 text-rose-400" />
@@ -5815,7 +5861,7 @@ export function App() {
                     </div>
                     <div className="flex flex-col gap-2.5 text-xs">
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Stop Below ({displayedAccount.currency})</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Stop Below ({displayedAccount.currency})</span>
                         <input
                           type="number"
                           min={0}
@@ -5827,15 +5873,15 @@ export function App() {
                               handleUpdateEmergencyEquityStop('stopBelowEquity', val);
                             }
                           }}
-                          className="w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                          className="w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
                         />
                       </label>
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Max Daily Loss</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Max Daily Loss</span>
                         <select
                           value={settings.maxDailyLoss}
                           onChange={(e) => updateSetting('maxDailyLoss', e.target.value)}
-                          className="w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                          className="w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
                         >
                           {['-2%', '-5%', '-10%', '-15%'].map((l) => (
                             <option key={l} value={l}>
@@ -5850,7 +5896,7 @@ export function App() {
                     </div>
                   </section>
 
-                  <section className="bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
+                  <section className="min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
                     <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
                       <div className="flex items-center gap-2">
                         <Zap className="w-4 h-4 text-amber-400" />
@@ -5866,25 +5912,25 @@ export function App() {
                     </div>
                     <div className="flex flex-col gap-2 text-xs">
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Take Profit Pips</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Take Profit Pips</span>
                         <input
                           type="number"
                           min={SL_TP_MIN_PIPS}
                           max={SL_TP_MAX_PIPS}
                           value={settings.takeProfitPips}
                           onChange={(e) => updateSetting('takeProfitPips', Number(e.target.value))}
-                          className="w-[140px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                          className="w-[120px] sm:w-[140px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
                         />
                       </label>
                       <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Stop Loss Pips</span>
+                        <span className="text-slate-300 min-w-0 flex-1">Stop Loss Pips</span>
                         <input
                           type="number"
                           min={SL_TP_MIN_PIPS}
                           max={SL_TP_MAX_PIPS}
                           value={settings.stopLossPips}
                           onChange={(e) => updateSetting('stopLossPips', Number(e.target.value))}
-                          className="w-[140px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                          className="w-[120px] sm:w-[140px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
                         />
                       </label>
                       <button

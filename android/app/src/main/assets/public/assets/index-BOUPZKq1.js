@@ -13335,9 +13335,9 @@ var BrokerConnectionModal = ({ open, onClose, isLiveConnected, bridgeStatus, liv
 		} else if (chosen === null) setBrowseNotice("Native file dialog is only available on Windows desktop; enter your terminal64.exe path directly if running remotely.");
 	};
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-		className: "fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4",
+		className: "fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-3 sm:p-4",
 		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "w-full max-w-2xl bg-[#161e2b] border border-[#30405a] rounded-lg shadow-2xl p-5 flex flex-col gap-4 max-h-[90vh] overflow-y-auto",
+			className: "w-full max-w-2xl bg-[#161e2b] border border-[#30405a] rounded-xl shadow-2xl p-4 sm:p-5 flex flex-col gap-4 max-h-[calc(100dvh-1.5rem)] overflow-y-auto",
 			children: [
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex items-center justify-between border-b border-[#253145] pb-2.5",
@@ -13623,8 +13623,9 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 		ctx.fillStyle = bgGrad;
 		ctx.fillRect(0, 0, width, height);
 		if (candles.length === 0 || !lastCandle) return;
-		const padLeft = 10;
-		const padRight = 72;
+		const isNarrow = width < 480;
+		const padLeft = isNarrow ? 6 : 10;
+		const padRight = isNarrow ? 58 : 72;
 		const padTop = 14;
 		const padBottom = 26;
 		const plotW = Math.max(100, width - padLeft - padRight);
@@ -13652,7 +13653,7 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 		const ySpan = yMax - yMin;
 		const priceToY = (p) => padTop + (yMax - p) / ySpan * plotH;
 		const gridSteps = 5;
-		ctx.font = "500 11px \"IBM Plex Mono\", monospace";
+		ctx.font = isNarrow ? "500 9.5px \"IBM Plex Mono\", monospace" : "500 11px \"IBM Plex Mono\", monospace";
 		ctx.textBaseline = "middle";
 		for (let i = 0; i <= gridSteps; i++) {
 			const ratio = i / gridSteps;
@@ -13711,7 +13712,7 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 				ctx.font = "600 9px \"IBM Plex Mono\", monospace";
 				ctx.textAlign = "left";
 				ctx.textBaseline = "bottom";
-				ctx.fillText(`#${trade.id} ${trade.type} ${trade.lots.toFixed(2)}`, 16, entryY - 2);
+				ctx.fillText(`#${trade.id} ${trade.type} ${trade.lots.toFixed(2)}`, padLeft + 6, entryY - 2);
 			}
 		});
 		if (pivotEngulfingEvaluation) {
@@ -13913,14 +13914,14 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 			ctx.stroke();
 			ctx.restore();
 			const badgeX = padLeft + plotW + 2;
-			const badgeW = 66;
+			const badgeW = padRight - 6;
 			const badgeH = 20;
 			ctx.fillStyle = "#16a34a";
 			ctx.beginPath();
 			ctx.roundRect(badgeX, currY - badgeH / 2, badgeW, badgeH, 3);
 			ctx.fill();
 			ctx.fillStyle = "#ffffff";
-			ctx.font = "600 11px \"IBM Plex Mono\", monospace";
+			ctx.font = isNarrow ? "600 9.5px \"IBM Plex Mono\", monospace" : "600 11px \"IBM Plex Mono\", monospace";
 			ctx.textAlign = "center";
 			ctx.textBaseline = "middle";
 			ctx.fillText(lastCandle.close.toLocaleString("en-US", {
@@ -13961,8 +13962,10 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 	const mapClientXToBarIndex = (clientX, rectLeft) => {
 		if (candles.length === 0) return null;
 		const x = clientX - rectLeft;
-		const padLeft = 10;
-		const plotW = Math.max(100, size.width - padLeft - 72);
+		const isNarrow = size.width < 480;
+		const padLeft = isNarrow ? 6 : 10;
+		const padRight = isNarrow ? 58 : 72;
+		const plotW = Math.max(100, size.width - padLeft - padRight);
 		if (x < padLeft || x > padLeft + plotW) return null;
 		return Math.min(candles.length - 1, Math.max(0, Math.floor((x - padLeft) / plotW * candles.length)));
 	};
@@ -13980,6 +13983,21 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 		} else {
 			setHoverIdx(null);
 			setMousePos(null);
+		}
+	};
+	const handleTouchInspect = (e) => {
+		const touch = e.touches[0];
+		if (!touch) return;
+		const rect = e.currentTarget.getBoundingClientRect();
+		const x = touch.clientX - rect.left;
+		const y = touch.clientY - rect.top;
+		const idx = mapClientXToBarIndex(touch.clientX, rect.left);
+		if (idx !== null) {
+			setHoverIdx(idx);
+			setMousePos({
+				x,
+				y
+			});
 		}
 	};
 	const handleCanvasClick = (e) => {
@@ -14003,11 +14021,11 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 	});
 	const isPositive = market.dayChange >= 0;
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: "flex flex-col h-full bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl overflow-hidden shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)]",
+		className: "flex flex-col h-full w-full min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl overflow-hidden shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)]",
 		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#1c283e]/90",
+			className: "flex flex-wrap items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 py-2 sm:py-2.5 border-b border-[#1c283e]/90",
 			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "flex items-center gap-3 min-w-0",
+				className: "flex items-center gap-2 sm:gap-3 min-w-0",
 				children: [
 					market.category === "Metals" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(GoldBarsIcon, { className: "w-6 h-4.5 shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 						className: "inline-flex items-center justify-center w-6 h-4.5 rounded bg-amber-400/15 border border-amber-400/30 text-[10px] font-bold text-amber-300 shrink-0",
@@ -14017,14 +14035,29 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 						value: market.symbol,
 						onChange: (e) => onSelectSymbol(e.target.value),
 						"aria-label": "Chart Instrument",
-						className: "bg-[#0d1626] border border-[#263653] rounded-lg px-2.5 py-1 text-[13px] font-bold text-white focus:outline-none focus:border-sky-400 cursor-pointer",
+						className: "bg-[#0d1626] border border-[#263653] rounded-lg px-2 py-1 text-xs sm:text-[13px] font-bold text-white focus:outline-none focus:border-sky-400 cursor-pointer",
 						children: markets.map((m) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", {
 							value: m.symbol,
 							children: m.symbol
 						}, m.symbol))
 					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "font-bold text-[15px] text-white tracking-wide whitespace-nowrap",
+						className: "font-bold text-sm sm:text-[15px] text-white tracking-wide whitespace-nowrap",
 						children: market.symbol
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "sm:hidden flex items-center gap-1.5 text-[11px] font-mono-num whitespace-nowrap",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-white font-semibold",
+							children: inspectedCandle ? fmt(inspectedCandle.close) : "—"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+							className: isPositive ? "text-emerald-400" : "text-rose-400",
+							children: [
+								"(",
+								isPositive ? "+" : "",
+								market.dayChangePct.toFixed(2),
+								"%)"
+							]
+						})]
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "hidden sm:flex items-center gap-2.5 text-[12px] font-mono-num whitespace-nowrap",
@@ -14072,7 +14105,7 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 					})
 				]
 			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "flex items-center gap-3 shrink-0",
+				className: "flex items-center gap-2 sm:gap-3 shrink-0",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 					className: "hidden md:inline text-[11px] font-mono-num text-slate-400 whitespace-nowrap",
 					children: ["Spread: ", /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
@@ -14083,7 +14116,7 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 					value: timeframe,
 					onChange: (e) => onChangeTimeframe(e.target.value),
 					"aria-label": "Chart Timeframe",
-					className: "bg-[#0d1626] border border-[#283956] rounded-lg px-3 py-1 text-xs font-semibold text-slate-100 focus:outline-none focus:border-sky-400 cursor-pointer",
+					className: "bg-[#0d1626] border border-[#283956] rounded-lg px-2.5 sm:px-3 py-1 text-xs font-semibold text-slate-100 focus:outline-none focus:border-sky-400 cursor-pointer",
 					children: availableTimeframes.map((tf) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", {
 						value: tf,
 						children: tf
@@ -14095,20 +14128,26 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 			})]
 		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 			ref: containerRef,
-			className: "relative flex-1 min-h-[260px] bg-[#09101c]",
+			className: "relative flex-1 min-h-[215px] sm:min-h-[260px] bg-[#09101c]",
 			children: [
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("canvas", {
 					ref: canvasRef,
 					onMouseMove: handleMouseMove,
+					onTouchStart: handleTouchInspect,
+					onTouchMove: handleTouchInspect,
+					onTouchEnd: () => {
+						setHoverIdx(null);
+						setMousePos(null);
+					},
 					onClick: handleCanvasClick,
 					onMouseLeave: () => {
 						setHoverIdx(null);
 						setMousePos(null);
 					},
-					className: "block w-full h-full cursor-crosshair"
+					className: "block w-full h-full cursor-crosshair touch-pan-y"
 				}),
 				!inspectedCandle && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-slate-400",
+					className: "pointer-events-none absolute inset-0 flex items-center justify-center px-4 text-center text-xs text-slate-400",
 					children: [
 						"Waiting for live MT5 candles for ",
 						market.symbol,
@@ -14118,7 +14157,7 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 					]
 				}),
 				inspectedSignal && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: `${selectedSignal ? "pointer-events-auto" : "pointer-events-none"} absolute left-3 top-2 max-w-lg px-3 py-2 rounded bg-[#141c28]/95 border border-[#32425c] text-[11px] text-slate-200 shadow-lg flex flex-col gap-1`,
+					className: `${selectedSignal ? "pointer-events-auto" : "pointer-events-none"} absolute left-2.5 right-2.5 sm:right-auto top-2 sm:max-w-lg px-3 py-2 rounded bg-[#141c28]/95 border border-[#32425c] text-[11px] text-slate-200 shadow-lg flex flex-col gap-1`,
 					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex items-center justify-between gap-3",
@@ -14171,7 +14210,7 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 					]
 				}),
 				pivotEngulfingEvaluation ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "pointer-events-none absolute left-3 bottom-8 flex flex-wrap items-center gap-2.5 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[11px] font-medium text-slate-200 shadow-sm",
+					className: "pointer-events-none absolute left-2.5 max-w-[calc(100%-1.25rem)] bottom-8 flex flex-wrap items-center gap-x-2.5 gap-y-1 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[10px] sm:text-[11px] font-medium text-slate-200 shadow-sm",
 					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 							className: "inline-flex items-center gap-1",
@@ -14204,7 +14243,7 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 					const macdSig1Val = trendPullbackEvaluation.series.macdSignalSeries[refBar1Idx];
 					const tpCfg = trendPullbackEvaluation.config;
 					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "pointer-events-none absolute left-3 bottom-8 flex flex-wrap items-center gap-2.5 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[11px] font-medium text-slate-200 shadow-sm",
+						className: "pointer-events-none absolute left-2.5 max-w-[calc(100%-1.25rem)] bottom-8 flex flex-wrap items-center gap-x-2.5 gap-y-1 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[10px] sm:text-[11px] font-medium text-slate-200 shadow-sm",
 						children: [
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 								className: "inline-flex items-center gap-1",
@@ -14252,7 +14291,7 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 								]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-								className: "text-slate-400",
+								className: "hidden sm:inline text-slate-400",
 								children: [
 									"Pivots: ",
 									tpCfg.pivotTimeframe,
@@ -14263,7 +14302,7 @@ var CandlestickChart = ({ market, markets, timeframe, availableTimeframes, openT
 						]
 					});
 				})() : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "pointer-events-none absolute left-3 bottom-8 flex items-center gap-2 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-xs font-medium text-slate-200 shadow-sm",
+					className: "pointer-events-none absolute left-2.5 max-w-[calc(100%-1.25rem)] bottom-8 flex items-center gap-2 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[11px] sm:text-xs font-medium text-slate-200 shadow-sm",
 					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-5 h-1.5 rounded-full bg-yellow-400 inline-block" }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "EMA 200" }),
@@ -20894,10 +20933,10 @@ var MobileAppModal = ({ open, onClose, onRemoteServerUpdated }) => {
 		}
 	};
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-		className: "fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto",
+		className: "fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4",
 		onClick: onClose,
 		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "w-full max-w-2xl bg-gradient-to-b from-[#131d32] to-[#0b1322] border border-[#283956] rounded-2xl shadow-2xl p-5 flex flex-col gap-4 my-auto",
+			className: "w-full max-w-2xl max-h-[calc(100dvh-1.5rem)] overflow-y-auto bg-gradient-to-b from-[#131d32] to-[#0b1322] border border-[#283956] rounded-2xl shadow-2xl p-4 sm:p-5 flex flex-col gap-4",
 			onClick: (e) => e.stopPropagation(),
 			children: [
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -21219,7 +21258,7 @@ var MobileBottomNav = ({ activeTab, onSelectTab, onOpenMobileApp, activeRecovery
 		})
 	}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("nav", {
 		"aria-label": "Mobile Terminal Navigation",
-		className: "md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0a1222]/95 backdrop-blur-md border-t border-[#1e2d48] grid grid-cols-5 items-center px-1",
+		className: "md:hidden fixed bottom-0 left-0 right-0 z-40 min-h-[60px] pb-[env(safe-area-inset-bottom)] bg-[#0a1222]/95 backdrop-blur-md border-t border-[#1e2d48] grid grid-cols-5 items-center px-1",
 		children: [primaryTabs.map(({ id, label, Icon, badge }) => {
 			return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 				type: "button",
@@ -30024,22 +30063,28 @@ function App() {
 	};
 	const currencySymbol = displayedAccount.currency === "USD" ? "$" : `${displayedAccount.currency} `;
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: "min-h-screen bg-[#070d18] text-slate-100 flex flex-col justify-between select-none",
+		className: "min-h-[100dvh] w-full max-w-full overflow-x-hidden bg-[#070d18] text-slate-100 flex flex-col justify-between select-none",
 		children: [
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "flex-1 flex flex-col w-full bg-[#09111f] border border-[#1d2b44] shadow-2xl overflow-hidden",
+				className: "flex-1 flex flex-col w-full min-w-0 bg-[#09111f] md:border md:border-[#1d2b44] shadow-2xl overflow-hidden",
 				children: [
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", {
-						className: "h-[54px] px-4 bg-gradient-to-b from-[#131d32] to-[#0c1424] border-b border-[#1d2b44] flex items-center justify-between gap-4 shrink-0",
+						className: "min-h-[52px] pt-[env(safe-area-inset-top)] px-2.5 sm:px-4 bg-gradient-to-b from-[#131d32] to-[#0c1424] border-b border-[#1d2b44] flex items-center justify-between gap-2 sm:gap-4 shrink-0",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex items-center gap-2.5 sm:gap-3.5 min-w-0",
+							className: "flex items-center gap-2 sm:gap-3.5 min-w-0",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "flex items-center gap-2 whitespace-nowrap min-w-0",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UniversalBotMark, { className: "w-7 h-7 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UniversalBotMark, { className: "w-6 h-6 sm:w-7 sm:h-7 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 									className: "flex items-baseline gap-2 min-w-0",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h1", {
-										className: "text-[15px] sm:text-[19px] font-bold tracking-tight text-white truncate",
-										children: "MT5 Multi-Broker Trader"
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h1", {
+										className: "text-[14px] sm:text-[19px] font-bold tracking-tight text-white truncate",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "sm:hidden",
+											children: "MT5 Trader"
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "hidden sm:inline",
+											children: "MT5 Multi-Broker Trader"
+										})]
 									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 										className: "hidden sm:inline text-sm font-medium text-slate-400",
 										children: "v1.0.0"
@@ -30051,10 +30096,10 @@ function App() {
 									setBridgeModalOpen(true);
 									refreshDetectedTerminals();
 								},
-								className: "inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#101a2d] hover:bg-[#16233b] border border-[#243554] text-xs font-medium text-slate-200 transition-colors cursor-pointer whitespace-nowrap min-h-[36px]",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-2.5 h-2.5 rounded-full shrink-0 ${isLiveConnected ? "bg-[#22e066] shadow-[0_0_8px_#22e066]" : "bg-amber-400 shadow-[0_0_8px_#fbbf24]"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "truncate max-w-[115px] sm:max-w-[230px]",
-									children: isLiveConnected ? displayedAccount.company ? `Connected · ${displayedAccount.company}` : "Connected to MT5" : "Connect MT5"
+								className: "inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-lg bg-[#101a2d] hover:bg-[#16233b] border border-[#243554] text-[11px] sm:text-xs font-medium text-slate-200 transition-colors cursor-pointer whitespace-nowrap min-h-[36px] min-w-0",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full shrink-0 ${isLiveConnected ? "bg-[#22e066] shadow-[0_0_8px_#22e066]" : "bg-amber-400 shadow-[0_0_8px_#fbbf24]"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "truncate max-w-[92px] sm:max-w-[230px]",
+									children: isLiveConnected ? displayedAccount.company ? `Connected · ${displayedAccount.company}` : "Connected" : "Connect MT5"
 								})]
 							})]
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -30063,7 +30108,7 @@ function App() {
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 									type: "button",
 									onClick: () => setMobileModalOpen(true),
-									className: `inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap min-h-[36px] ${isPwaInstallable ? "bg-sky-600 hover:bg-sky-500 border-sky-400 text-white" : "bg-[#101a2d] hover:bg-[#16233b] border-[#243554] text-sky-200"}`,
+									className: `inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] sm:text-xs font-medium transition-colors cursor-pointer whitespace-nowrap min-h-[36px] ${isPwaInstallable ? "bg-sky-600 hover:bg-sky-500 border-sky-400 text-white" : "bg-[#101a2d] hover:bg-[#16233b] border-[#243554] text-sky-200"}`,
 									title: "Install on Phone or Download Android APK",
 									children: [
 										/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Smartphone, { className: "w-3.5 h-3.5 shrink-0" }),
@@ -30269,7 +30314,7 @@ function App() {
 						})]
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex flex-1 min-h-0 overflow-hidden",
+						className: "flex flex-1 min-h-0 min-w-0 overflow-hidden",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Sidebar, {
 							activeTab,
 							onSelectTab: setActiveTab,
@@ -30277,28 +30322,66 @@ function App() {
 							openTradeCount: openTrades.length,
 							activeRecoveryCount
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
-							className: "flex-1 overflow-y-auto p-3 sm:p-3.5 pb-20 md:pb-3.5 bg-[#09111f]",
+							className: "flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-3.5 pb-[calc(5rem+env(safe-area-inset-bottom))] md:pb-3.5 bg-[#09111f]",
 							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "md:hidden mb-2.5 px-3 py-2 rounded-xl bg-[#0e172a] border border-[#1e2d48] flex items-center justify-between gap-2 text-[11px]",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										onClick: () => requestSwitchAccountMode(accountMode === "DEMO" ? "REAL" : "DEMO"),
+										className: "flex items-center gap-1.5 min-w-0 truncate cursor-pointer",
+										children: [
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: "text-slate-400",
+												children: "Acct"
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+												className: "font-mono-num text-white truncate",
+												children: displayedAccount.login
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+												className: `font-bold shrink-0 ${displayedAccount.tradeMode === "DEMO" ? "text-sky-400" : "text-rose-400"}`,
+												children: [
+													"(",
+													displayedAccount.tradeMode,
+													")"
+												]
+											})
+										]
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "flex items-center gap-2 shrink-0 font-mono-num",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "text-white font-semibold",
+											children: [currencySymbol, displayedAccount.balance.toLocaleString("en-US", {
+												minimumFractionDigits: 2,
+												maximumFractionDigits: 2
+											})]
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: `font-sans font-semibold ${emergencyStopped ? "text-rose-400" : autoTrade ? "text-[#22e066]" : "text-amber-300"}`,
+											children: ["· ", emergencyStopped ? "Stopped" : autoTrade ? "Running" : "Standby"]
+										})]
+									})]
+								}),
 								activeTab === "dashboard" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex flex-col gap-3.5",
+									className: "flex flex-col gap-3 sm:gap-3.5 min-w-0",
 									children: [
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5",
+											className: "grid grid-cols-2 xl:grid-cols-4 gap-2.5 sm:gap-3.5",
 											children: [
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "bg-gradient-to-br from-[#0e3426] via-[#0c241d] to-[#0a1816] border border-[#195a40] rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5",
+													className: "bg-gradient-to-br from-[#0e3426] via-[#0c241d] to-[#0a1816] border border-[#195a40] rounded-xl px-3 py-2.5 sm:px-4 sm:py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-2.5 sm:gap-3.5 min-w-0",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-														className: "w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center shrink-0",
-														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChartNoAxesColumn, { className: "w-6 h-6 text-[#1fe073]" })
+														className: "w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center shrink-0",
+														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChartNoAxesColumn, { className: "w-5 h-5 sm:w-6 sm:h-6 text-[#1fe073]" })
 													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "min-w-0",
 														children: [
 															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-																className: "text-xs font-medium text-slate-300",
+																className: "text-[11px] sm:text-xs font-medium text-slate-300 truncate",
 																children: "Total Profit"
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "text-[22px] font-bold font-mono-num text-white leading-tight truncate",
+																className: "text-lg sm:text-[22px] font-bold font-mono-num text-white leading-tight truncate",
 																children: [
 																	dashboardMetrics.totalProfit < 0 ? "-" : "",
 																	currencySymbol,
@@ -30306,7 +30389,7 @@ function App() {
 																]
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: `text-xs font-semibold font-mono-num ${dashboardMetrics.totalProfit >= 0 ? "text-[#22e066]" : "text-rose-400"}`,
+																className: `text-[11px] sm:text-xs font-semibold font-mono-num ${dashboardMetrics.totalProfit >= 0 ? "text-[#22e066]" : "text-rose-400"}`,
 																children: [
 																	dashboardMetrics.totalProfitPct >= 0 ? "+" : "",
 																	dashboardMetrics.totalProfitPct.toFixed(1),
@@ -30319,23 +30402,23 @@ function App() {
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 													type: "button",
 													onClick: () => setActiveTab("recovery"),
-													className: "text-left bg-gradient-to-br from-[#0f294b] via-[#0d1f39] to-[#0a1628] border border-[#1d4b82] hover:border-sky-400/60 rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5 cursor-pointer transition-colors",
+													className: "text-left bg-gradient-to-br from-[#0f294b] via-[#0d1f39] to-[#0a1628] border border-[#1d4b82] hover:border-sky-400/60 rounded-xl px-3 py-2.5 sm:px-4 sm:py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-2.5 sm:gap-3.5 cursor-pointer transition-colors min-w-0",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-														className: "w-11 h-11 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0",
-														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wallet, { className: "w-6 h-6 text-[#2ea3ff]" })
+														className: "w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0",
+														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wallet, { className: "w-5 h-5 sm:w-6 sm:h-6 text-[#2ea3ff]" })
 													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "min-w-0",
 														children: [
 															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-																className: "text-xs font-medium text-slate-300",
+																className: "text-[11px] sm:text-xs font-medium text-slate-300 truncate",
 																children: "Open Trades"
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-																className: "text-[22px] font-bold font-mono-num text-white leading-tight",
+																className: "text-lg sm:text-[22px] font-bold font-mono-num text-white leading-tight",
 																children: openTrades.length
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "text-xs font-mono-num text-slate-300",
+																className: "text-[11px] sm:text-xs font-mono-num text-slate-300 truncate",
 																children: [
 																	"(",
 																	dashboardMetrics.totalOpenLots.toFixed(2),
@@ -30346,23 +30429,23 @@ function App() {
 													})]
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "bg-gradient-to-br from-[#281648] via-[#1d1336] to-[#130f25] border border-[#4a2b82] rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5",
+													className: "bg-gradient-to-br from-[#281648] via-[#1d1336] to-[#130f25] border border-[#4a2b82] rounded-xl px-3 py-2.5 sm:px-4 sm:py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-2.5 sm:gap-3.5 min-w-0",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-														className: "w-11 h-11 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center shrink-0",
-														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TrendingUp, { className: "w-6 h-6 text-[#b36bff]" })
+														className: "w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center shrink-0",
+														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TrendingUp, { className: "w-5 h-5 sm:w-6 sm:h-6 text-[#b36bff]" })
 													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "min-w-0",
 														children: [
 															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-																className: "text-xs font-medium text-slate-300",
+																className: "text-[11px] sm:text-xs font-medium text-slate-300 truncate",
 																children: "Win Rate"
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-																className: "text-[22px] font-bold font-mono-num text-white leading-tight",
+																className: "text-lg sm:text-[22px] font-bold font-mono-num text-white leading-tight",
 																children: dashboardMetrics.closedCount > 0 ? `${dashboardMetrics.winRatePct.toFixed(1)}%` : "—"
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "text-xs font-mono-num text-slate-300",
+																className: "text-[11px] sm:text-xs font-mono-num text-slate-300",
 																children: [
 																	"(",
 																	dashboardMetrics.winningCount,
@@ -30375,23 +30458,23 @@ function App() {
 													})]
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "bg-gradient-to-br from-[#3b2a0d] via-[#281e0d] to-[#19150f] border border-[#6e4f1b] rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5",
+													className: "bg-gradient-to-br from-[#3b2a0d] via-[#281e0d] to-[#19150f] border border-[#6e4f1b] rounded-xl px-3 py-2.5 sm:px-4 sm:py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-2.5 sm:gap-3.5 min-w-0",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-														className: "w-11 h-11 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0",
-														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Clock, { className: "w-6 h-6 text-[#ffcf00]" })
+														className: "w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0",
+														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Clock, { className: "w-5 h-5 sm:w-6 sm:h-6 text-[#ffcf00]" })
 													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "min-w-0",
 														children: [
 															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-																className: "text-xs font-medium text-slate-300",
+																className: "text-[11px] sm:text-xs font-medium text-slate-300 truncate",
 																children: "Uptime"
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-																className: "text-[22px] font-bold font-mono-num text-white leading-tight",
+																className: "text-lg sm:text-[22px] font-bold font-mono-num text-white leading-tight truncate",
 																children: uptimeText
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-																className: `text-xs font-semibold ${emergencyStopped ? "text-rose-400" : autoTrade ? "text-[#22e066]" : "text-amber-300"}`,
+																className: `text-[11px] sm:text-xs font-semibold ${emergencyStopped ? "text-rose-400" : autoTrade ? "text-[#22e066]" : "text-amber-300"}`,
 																children: emergencyStopped ? "Stopped" : autoTrade ? "Active" : "Standby"
 															})
 														]
@@ -30400,9 +30483,9 @@ function App() {
 											]
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "grid grid-cols-1 xl:grid-cols-12 gap-3.5 min-h-[330px]",
+											className: "grid grid-cols-1 xl:grid-cols-12 gap-3 sm:gap-3.5 min-w-0",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-												className: "xl:col-span-9 min-h-[325px]",
+												className: "xl:col-span-9 min-w-0 min-h-[260px] sm:min-h-[325px]",
 												children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CandlestickChart, {
 													market: activeMarket,
 													markets,
@@ -30415,48 +30498,53 @@ function App() {
 													onChangeTimeframe: handleChangeChartTimeframe
 												})
 											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-												className: "xl:col-span-3 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3",
+												className: "xl:col-span-3 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 sm:p-4 shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3",
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 													className: "flex flex-col gap-2.5",
-													children: [
-														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-															className: "flex items-center justify-between",
-															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-																className: "text-[15px] font-semibold text-white",
-																children: "Quick Controls"
-															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																className: "text-[11px] font-mono-num text-slate-400",
-																children: settings.strategy === "Trend-Pullback Confluence" ? "Trend-PB" : settings.strategy
-															})]
-														}),
-														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-															type: "button",
-															onClick: handleAutoTradeOn,
-															className: `w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#18cf65] to-[#119948] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-sm shadow-[0_4px_14px_rgba(17,153,72,0.35),inset_0_1px_0_rgba(255,255,255,0.22)] cursor-pointer transition-all ${autoTrade ? "ring-2 ring-emerald-300/70" : ""}`,
-															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Play, { className: "w-4 h-4 fill-white" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Start Trading" })]
-														}),
-														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-															type: "button",
-															onClick: handleAutoTradeOff,
-															className: "w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#df4343] to-[#ba2828] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-sm shadow-[0_4px_14px_rgba(186,40,40,0.28),inset_0_1px_0_rgba(255,255,255,0.2)] cursor-pointer transition-all",
-															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Pause, { className: "w-4 h-4 fill-white" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Pause" })]
-														}),
-														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-															type: "button",
-															onClick: () => {
-																handleAutoTradeOff();
-																setScannerEnabled(false);
-															},
-															className: "w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#cb2f2f] to-[#981919] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-sm shadow-[0_4px_14px_rgba(152,25,25,0.28),inset_0_1px_0_rgba(255,255,255,0.18)] cursor-pointer transition-all",
-															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Square, { className: "w-4 h-4 fill-white" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Stop" })]
-														}),
-														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-															type: "button",
-															onClick: handleEmergencyStop,
-															className: `w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#2c394f] to-[#1e283b] hover:from-[#374763] hover:to-[#243047] border border-[#3c4d6b] text-slate-100 font-semibold text-sm shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] cursor-pointer transition-all ${emergencyStopped ? "ring-2 ring-rose-500/70" : ""}`,
-															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ShieldAlert, { className: "w-4 h-4 text-rose-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Emergency Stop" })]
-														})
-													]
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "flex items-center justify-between gap-2",
+														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+															className: "text-sm sm:text-[15px] font-semibold text-white",
+															children: "Quick Controls"
+														}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+															className: "text-[11px] font-mono-num text-slate-400 truncate",
+															children: settings.strategy === "Trend-Pullback Confluence" ? "Trend-PB" : settings.strategy
+														})]
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "grid grid-cols-2 xl:grid-cols-1 gap-2 sm:gap-2.5",
+														children: [
+															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+																type: "button",
+																onClick: handleAutoTradeOn,
+																className: `w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 sm:px-4 rounded-xl bg-gradient-to-b from-[#18cf65] to-[#119948] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-xs sm:text-sm shadow-[0_4px_14px_rgba(17,153,72,0.35),inset_0_1px_0_rgba(255,255,255,0.22)] cursor-pointer transition-all ${autoTrade ? "ring-2 ring-emerald-300/70" : ""}`,
+																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Play, { className: "w-4 h-4 fill-white shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Start Trading" })]
+															}),
+															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+																type: "button",
+																onClick: handleAutoTradeOff,
+																className: "w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 sm:px-4 rounded-xl bg-gradient-to-b from-[#df4343] to-[#ba2828] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-xs sm:text-sm shadow-[0_4px_14px_rgba(186,40,40,0.28),inset_0_1px_0_rgba(255,255,255,0.2)] cursor-pointer transition-all",
+																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Pause, { className: "w-4 h-4 fill-white shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Pause" })]
+															}),
+															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+																type: "button",
+																onClick: () => {
+																	handleAutoTradeOff();
+																	setScannerEnabled(false);
+																},
+																className: "w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 sm:px-4 rounded-xl bg-gradient-to-b from-[#cb2f2f] to-[#981919] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-xs sm:text-sm shadow-[0_4px_14px_rgba(152,25,25,0.28),inset_0_1px_0_rgba(255,255,255,0.18)] cursor-pointer transition-all",
+																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Square, { className: "w-4 h-4 fill-white shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Stop" })]
+															}),
+															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+																type: "button",
+																onClick: handleEmergencyStop,
+																className: `w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 sm:px-4 rounded-xl bg-gradient-to-b from-[#2c394f] to-[#1e283b] hover:from-[#374763] hover:to-[#243047] border border-[#3c4d6b] text-slate-100 font-semibold text-xs sm:text-sm shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] cursor-pointer transition-all ${emergencyStopped ? "ring-2 ring-rose-500/70" : ""}`,
+																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ShieldAlert, { className: "w-4 h-4 text-rose-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																	className: "truncate",
+																	children: "Emergency Stop"
+																})]
+															})
+														]
+													})]
 												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 													className: "pt-2.5 border-t border-[#1e2c44] grid grid-cols-12 gap-1.5",
 													children: [
@@ -30464,7 +30552,7 @@ function App() {
 															value: manualLots,
 															onChange: (e) => setManualLots(Number(e.target.value)),
 															"aria-label": "Manual order lot size",
-															className: "col-span-4 bg-[#0b1322] border border-[#273855] rounded-lg px-2 py-1.5 text-xs font-mono-num font-semibold text-white focus:outline-none focus:border-sky-400 cursor-pointer",
+															className: "col-span-4 min-h-[40px] bg-[#0b1322] border border-[#273855] rounded-lg px-1.5 sm:px-2 py-1.5 text-xs font-mono-num font-semibold text-white focus:outline-none focus:border-sky-400 cursor-pointer",
 															children: [
 																.01,
 																.05,
@@ -30480,13 +30568,13 @@ function App() {
 														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 															type: "button",
 															onClick: () => handleManualTrade("BUY"),
-															className: "col-span-4 py-1.5 px-2 rounded-lg bg-[#128f44] hover:bg-[#16a851] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors",
+															className: "col-span-4 min-h-[40px] py-1.5 px-2 rounded-lg bg-[#128f44] hover:bg-[#16a851] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpRight, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "BUY" })]
 														}),
 														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 															type: "button",
 															onClick: () => handleManualTrade("SELL"),
-															className: "col-span-4 py-1.5 px-2 rounded-lg bg-[#b92525] hover:bg-[#d12c2c] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors",
+															className: "col-span-4 min-h-[40px] py-1.5 px-2 rounded-lg bg-[#b92525] hover:bg-[#d12c2c] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowDownRight, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "SELL" })]
 														})
 													]
@@ -30497,28 +30585,31 @@ function App() {
 											className: "grid grid-cols-1 lg:grid-cols-3 gap-3.5",
 											children: [
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-													className: "bg-gradient-to-br from-[#0d2722] via-[#0c1c1e] to-[#0a131c] border border-[#1a5244] rounded-xl p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3.5",
+													className: "min-w-0 bg-gradient-to-br from-[#0d2722] via-[#0c1c1e] to-[#0a131c] border border-[#1a5244] rounded-xl p-3.5 sm:p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3.5",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "flex items-start justify-between gap-3",
 														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-															className: "flex items-start gap-3",
+															className: "flex items-start gap-3 min-w-0",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 																className: "w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0",
 																children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Shield, { className: "w-5 h-5 text-[#22e066]" })
-															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center gap-1.5 text-[15px] font-semibold text-white",
-																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Immediate Hedge" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-																	className: immediateHedge.enabled ? "text-[#22e066]" : "text-slate-400",
-																	children: [
-																		"(",
-																		immediateHedge.enabled ? "ON" : "OFF",
-																		")"
-																	]
+															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+																className: "min-w-0",
+																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+																	className: "flex flex-wrap items-center gap-1.5 text-[15px] font-semibold text-white",
+																	children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Immediate Hedge" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+																		className: immediateHedge.enabled ? "text-[#22e066]" : "text-slate-400",
+																		children: [
+																			"(",
+																			immediateHedge.enabled ? "ON" : "OFF",
+																			")"
+																		]
+																	})]
+																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+																	className: "text-xs text-slate-300 mt-0.5",
+																	children: "Auto opposite trades on loss"
 																})]
-															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-																className: "text-xs text-slate-300 mt-0.5",
-																children: "Auto opposite trades on loss"
-															})] })]
+															})]
 														}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 															type: "button",
 															role: "switch",
@@ -30531,10 +30622,10 @@ function App() {
 													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "flex flex-col gap-2.5 text-xs",
 														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-															className: "flex items-center justify-between gap-3",
+															className: "flex items-center justify-between gap-2",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 																htmlFor: "dash-hedge-trigger",
-																className: "text-slate-200 whitespace-nowrap",
+																className: "text-slate-200 min-w-0 flex-1 leading-snug",
 																children: [
 																	"Hedge Trigger (",
 																	activeCanonBase,
@@ -30553,19 +30644,19 @@ function App() {
 																		[activeCanonBase]: val
 																	});
 																},
-																className: "w-[128px] bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400"
+																className: "w-[116px] sm:w-[128px] shrink-0 bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400"
 															})]
 														}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-															className: "flex items-center justify-between gap-3",
+															className: "flex items-center justify-between gap-2",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
 																htmlFor: "dash-hedge-ratio",
-																className: "text-slate-200 whitespace-nowrap",
+																className: "text-slate-200 min-w-0 flex-1 leading-snug",
 																children: "Hedge Lot Ratio"
 															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
 																id: "dash-hedge-ratio",
 																value: immediateHedge.hedgeRatio,
 																onChange: (e) => updateImmediateHedgeSetting("hedgeRatio", Number(e.target.value)),
-																className: "w-[128px] bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400 cursor-pointer",
+																className: "w-[116px] sm:w-[128px] shrink-0 bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400 cursor-pointer",
 																children: [
 																	.25,
 																	.5,
@@ -30580,28 +30671,31 @@ function App() {
 													})]
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-													className: "bg-gradient-to-br from-[#0f2140] via-[#0d182d] to-[#0a1220] border border-[#204278] rounded-xl p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3",
+													className: "min-w-0 bg-gradient-to-br from-[#0f2140] via-[#0d182d] to-[#0a1220] border border-[#204278] rounded-xl p-3.5 sm:p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "flex items-start justify-between gap-3",
 														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-															className: "flex items-start gap-3",
+															className: "flex items-start gap-3 min-w-0",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 																className: "w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/35 flex items-center justify-center shrink-0",
 																children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-5 h-5 text-[#2ea3ff]" })
-															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center gap-1.5 text-[15px] font-semibold text-white",
-																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Recovery Trades" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-																	className: automaticRecovery.enabled ? "text-[#2ea3ff]" : "text-sky-300/80",
-																	children: [
-																		"(",
-																		automaticRecovery.enabled ? "ON" : "OFF",
-																		")"
-																	]
+															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+																className: "min-w-0",
+																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+																	className: "flex flex-wrap items-center gap-1.5 text-[15px] font-semibold text-white",
+																	children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Recovery Trades" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+																		className: automaticRecovery.enabled ? "text-[#2ea3ff]" : "text-sky-300/80",
+																		children: [
+																			"(",
+																			automaticRecovery.enabled ? "ON" : "OFF",
+																			")"
+																		]
+																	})]
+																}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+																	className: "text-xs text-slate-300 mt-0.5",
+																	children: [automaticRecovery.tradesPerBatch, " opposite trades on loss · Martingale OFF"]
 																})]
-															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-																className: "text-xs text-slate-300 mt-0.5",
-																children: [automaticRecovery.tradesPerBatch, " opposite trades on loss · Martingale OFF"]
-															})] })]
+															})]
 														}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 															type: "button",
 															role: "switch",
@@ -30615,16 +30709,16 @@ function App() {
 														className: "flex flex-col gap-2 text-xs",
 														children: [
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center justify-between gap-3",
+																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
 																	htmlFor: "dash-rec-count",
-																	className: "text-slate-200 whitespace-nowrap",
+																	className: "text-slate-200 min-w-0 flex-1 leading-snug",
 																	children: "Trades (2–10)"
 																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
 																	id: "dash-rec-count",
 																	value: automaticRecovery.tradesPerBatch,
 																	onChange: (e) => updateAutomaticRecoverySetting("tradesPerBatch", Number(e.target.value)),
-																	className: "w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer",
+																	className: "w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer",
 																	children: [
 																		2,
 																		3,
@@ -30642,10 +30736,10 @@ function App() {
 																})]
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center justify-between gap-3",
+																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
 																	htmlFor: "dash-rec-lots",
-																	className: "text-slate-200 whitespace-nowrap",
+																	className: "text-slate-200 min-w-0 flex-1 leading-snug",
 																	children: "Recovery Lot Size"
 																}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("select", {
 																	id: "dash-rec-lots",
@@ -30657,7 +30751,7 @@ function App() {
 																			updateAutomaticRecoverySetting("fixedRecoveryLots", Number(e.target.value));
 																		}
 																	},
-																	className: "w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 text-white focus:outline-none focus:border-sky-400 cursor-pointer",
+																	className: "w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2 sm:px-2.5 py-1 text-white focus:outline-none focus:border-sky-400 cursor-pointer",
 																	children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", {
 																		value: "MATCH_ORIGINAL",
 																		children: "Match Original"
@@ -30675,10 +30769,10 @@ function App() {
 																})]
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center justify-between gap-3",
+																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 																	htmlFor: "dash-rec-target",
-																	className: "text-slate-200 whitespace-nowrap",
+																	className: "text-slate-200 min-w-0 flex-1 leading-snug",
 																	children: [
 																		"Profit Target (",
 																		displayedAccount.currency,
@@ -30694,14 +30788,14 @@ function App() {
 																		const val = Number(e.target.value);
 																		if (Number.isFinite(val)) updateAutomaticRecoverySetting("basketProfitTarget", val);
 																	},
-																	className: "w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
+																	className: "w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
 																})]
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center justify-between gap-3",
+																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 																	htmlFor: "dash-rec-maxloss",
-																	className: "text-slate-200 whitespace-nowrap",
+																	className: "text-slate-200 min-w-0 flex-1 leading-snug",
 																	children: [
 																		"Max Basket Loss (",
 																		displayedAccount.currency,
@@ -30717,35 +30811,38 @@ function App() {
 																		const val = Number(e.target.value);
 																		if (Number.isFinite(val)) updateAutomaticRecoverySetting("maxBasketLoss", val);
 																	},
-																	className: "w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
+																	className: "w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
 																})]
 															})
 														]
 													})]
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-													className: "bg-gradient-to-br from-[#2d210e] via-[#1f1810] to-[#131216] border border-[#664b1c] rounded-xl p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3",
+													className: "min-w-0 bg-gradient-to-br from-[#2d210e] via-[#1f1810] to-[#131216] border border-[#664b1c] rounded-xl p-3.5 sm:p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "flex items-start justify-between gap-3",
 														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-															className: "flex items-start gap-3",
+															className: "flex items-start gap-3 min-w-0",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 																className: "w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0",
 																children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Zap, { className: "w-5 h-5 text-[#ffcf00]" })
-															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center gap-1.5 text-[15px] font-semibold text-white",
-																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Risk Protection" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-																	className: emergencyEquityStop.enabled ? "text-[#22e066]" : "text-slate-400",
-																	children: [
-																		"(",
-																		emergencyEquityStop.enabled ? "ON" : "OFF",
-																		")"
-																	]
+															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+																className: "min-w-0",
+																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+																	className: "flex flex-wrap items-center gap-1.5 text-[15px] font-semibold text-white",
+																	children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Risk Protection" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+																		className: emergencyEquityStop.enabled ? "text-[#22e066]" : "text-slate-400",
+																		children: [
+																			"(",
+																			emergencyEquityStop.enabled ? "ON" : "OFF",
+																			")"
+																		]
+																	})]
+																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+																	className: "text-xs text-slate-300 mt-0.5",
+																	children: "Keep your account safe"
 																})]
-															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-																className: "text-xs text-slate-300 mt-0.5",
-																children: "Keep your account safe"
-															})] })]
+															})]
 														}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 															type: "button",
 															role: "switch",
@@ -30759,16 +30856,16 @@ function App() {
 														className: "flex flex-col gap-2.5 text-xs",
 														children: [
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center justify-between gap-3",
+																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
 																	htmlFor: "dash-risk-dailyloss",
-																	className: "text-slate-200 whitespace-nowrap",
+																	className: "text-slate-200 min-w-0 flex-1 leading-snug",
 																	children: "Max Daily Loss"
 																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
 																	id: "dash-risk-dailyloss",
 																	value: settings.maxDailyLoss,
 																	onChange: (e) => updateSetting("maxDailyLoss", e.target.value),
-																	className: "w-[128px] bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer",
+																	className: "w-[116px] sm:w-[128px] shrink-0 bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer",
 																	children: [
 																		"-2%",
 																		"-5%",
@@ -30781,10 +30878,10 @@ function App() {
 																})]
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center justify-between gap-3",
+																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
 																	htmlFor: "dash-risk-spread",
-																	className: "text-slate-200 whitespace-nowrap",
+																	className: "text-slate-200 min-w-0 flex-1 leading-snug",
 																	children: "Max Spread (pts)"
 																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
 																	id: "dash-risk-spread",
@@ -30794,7 +30891,7 @@ function App() {
 																		updateAutomaticRecoverySetting("maxSpreadPoints", pts);
 																		updateImmediateHedgeSetting("maxSpreadPoints", pts);
 																	},
-																	className: "w-[128px] bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer",
+																	className: "w-[116px] sm:w-[128px] shrink-0 bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer",
 																	children: [
 																		15,
 																		25,
@@ -30808,10 +30905,10 @@ function App() {
 																})]
 															}),
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "flex items-center justify-between gap-3",
+																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 																	htmlFor: "dash-risk-equitystop",
-																	className: "text-slate-200 whitespace-nowrap",
+																	className: "text-slate-200 min-w-0 flex-1 leading-snug",
 																	children: [
 																		"Equity Stop (",
 																		displayedAccount.currency,
@@ -30827,7 +30924,7 @@ function App() {
 																		const val = Number(e.target.value);
 																		if (Number.isFinite(val)) handleUpdateEmergencyEquityStop("stopBelowEquity", val);
 																	},
-																	className: "w-[128px] bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400"
+																	className: "w-[116px] sm:w-[128px] shrink-0 bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400"
 																})]
 															})
 														]
@@ -30874,10 +30971,10 @@ function App() {
 											compact: true
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "grid grid-cols-1 xl:grid-cols-12 gap-3.5",
+											className: "grid grid-cols-1 xl:grid-cols-12 gap-3.5 min-w-0",
 											children: [
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-													className: "xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col",
+													className: "xl:col-span-4 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "flex items-center justify-between pb-2 mb-2 border-b border-[#1c283e]",
 														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -30929,7 +31026,7 @@ function App() {
 													})]
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-													className: "xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col",
+													className: "xl:col-span-4 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "flex items-center justify-between pb-2 mb-2 border-b border-[#1c283e]",
 														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -30984,7 +31081,7 @@ function App() {
 													})]
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-													className: "xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col",
+													className: "xl:col-span-4 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "flex items-center justify-between pb-2 mb-2 border-b border-[#1c283e]",
 														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -31005,7 +31102,7 @@ function App() {
 															className: "py-6 text-center text-slate-500",
 															children: "Activity log cleared."
 														}) : logs.slice(0, 12).map((entry) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-															className: "flex items-center gap-2 leading-snug",
+															className: "flex items-center gap-2 leading-snug min-w-0",
 															children: [
 																/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-2 h-2 rounded-full shrink-0 ${entry.level === "success" ? "bg-emerald-500" : entry.level === "warning" ? "bg-amber-400" : entry.level === "error" ? "bg-rose-500" : "bg-sky-500"}` }),
 																/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
@@ -31025,25 +31122,25 @@ function App() {
 									]
 								}),
 								activeTab === "strategies" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex flex-col gap-3.5",
+									className: "flex flex-col gap-3.5 min-w-0",
 									children: [
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "grid grid-cols-1 xl:grid-cols-12 gap-3.5",
+											className: "grid grid-cols-1 xl:grid-cols-12 gap-3.5 min-w-0",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-												className: "xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3",
+												className: "xl:col-span-4 min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3",
 												children: [
 													/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-														className: "flex items-center justify-between border-b border-[#1c283e] pb-2.5",
+														className: "flex items-center justify-between gap-2 border-b border-[#1c283e] pb-2.5",
 														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-															className: "flex items-center gap-2",
-															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChartNoAxesColumn, { className: "w-4 h-4 text-sky-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-																className: "text-sm font-semibold text-white",
+															className: "flex items-center gap-2 min-w-0",
+															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChartNoAxesColumn, { className: "w-4 h-4 text-sky-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+																className: "text-sm font-semibold text-white truncate",
 																children: "Strategy Configuration"
 															})]
 														}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 															type: "button",
 															onClick: () => setActiveTab("settings"),
-															className: "text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer",
+															className: "text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer whitespace-nowrap shrink-0",
 															children: "Advanced Settings →"
 														})]
 													}),
@@ -31053,12 +31150,12 @@ function App() {
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																	className: "text-slate-300",
+																	className: "text-slate-300 min-w-0 flex-1",
 																	children: "Active Strategy"
 																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
 																	value: settings.strategy,
 																	onChange: (e) => updateSetting("strategy", e.target.value),
-																	className: "w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer",
+																	className: "w-[150px] sm:w-[185px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2 sm:px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer",
 																	children: [
 																		"Confluence",
 																		"EMA Cross",
@@ -31075,12 +31172,12 @@ function App() {
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																	className: "text-slate-300",
+																	className: "text-slate-300 min-w-0 flex-1",
 																	children: "Timeframe"
 																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
 																	value: effectiveChartTimeframe,
 																	onChange: (e) => handleChangeChartTimeframe(e.target.value),
-																	className: "w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer",
+																	className: "w-[150px] sm:w-[185px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer",
 																	children: availableChartTimeframes.map((tf) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", {
 																		value: tf,
 																		children: tf
@@ -31090,12 +31187,12 @@ function App() {
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																	className: "text-slate-300",
+																	className: "text-slate-300 min-w-0 flex-1",
 																	children: "Risk Per Trade"
 																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
 																	value: settings.riskPerTrade,
 																	onChange: (e) => updateSetting("riskPerTrade", e.target.value),
-																	className: "w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer",
+																	className: "w-[150px] sm:w-[185px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer",
 																	children: [
 																		"0.5%",
 																		"1%",
@@ -31111,12 +31208,12 @@ function App() {
 															/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 																className: "flex items-center justify-between gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																	className: "text-slate-300",
+																	className: "text-slate-300 min-w-0 flex-1",
 																	children: "Max Open Trades"
 																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
 																	value: settings.maxOpenTrades,
 																	onChange: (e) => updateSetting("maxOpenTrades", Number(e.target.value)),
-																	className: "w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer",
+																	className: "w-[150px] sm:w-[185px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer",
 																	children: [
 																		2,
 																		3,
@@ -31162,7 +31259,7 @@ function App() {
 													})
 												]
 											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-												className: "xl:col-span-8 min-h-[340px]",
+												className: "xl:col-span-8 min-w-0 min-h-[260px] sm:min-h-[340px]",
 												children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CandlestickChart, {
 													market: activeMarket,
 													markets,
@@ -31274,12 +31371,12 @@ function App() {
 														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 															className: "flex items-center justify-between gap-2",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																className: "text-slate-300",
+																className: "text-slate-300 min-w-0 flex-1",
 																children: "Goal Mode"
 															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("select", {
 																value: equityKillSwitch.targetType,
 																onChange: (e) => updateKillSwitchSetting("targetType", e.target.value),
-																className: "w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white",
+																className: "w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", {
 																	value: "PROFIT_TARGET",
 																	children: "Profit Target"
@@ -31292,7 +31389,7 @@ function App() {
 														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 															className: "flex items-center justify-between gap-2",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-																className: "text-slate-300",
+																className: "text-slate-300 min-w-0 flex-1",
 																children: [
 																	"Target (",
 																	displayedAccount.currency,
@@ -31307,7 +31404,7 @@ function App() {
 																	const val = Number(e.target.value);
 																	if (Number.isFinite(val)) updateKillSwitchSetting("targetAmount", val);
 																},
-																className: "w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+																className: "w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
 															})]
 														}),
 														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
@@ -31318,7 +31415,7 @@ function App() {
 												})]
 											}),
 											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-												className: "bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3",
+												className: "min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3",
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 													className: "flex items-center justify-between border-b border-[#1c283e] pb-2.5",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -31339,7 +31436,7 @@ function App() {
 														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 															className: "flex items-center justify-between gap-2",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-																className: "text-slate-300",
+																className: "text-slate-300 min-w-0 flex-1",
 																children: [
 																	"Stop Below (",
 																	displayedAccount.currency,
@@ -31354,18 +31451,18 @@ function App() {
 																	const val = Number(e.target.value);
 																	if (Number.isFinite(val)) handleUpdateEmergencyEquityStop("stopBelowEquity", val);
 																},
-																className: "w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+																className: "w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
 															})]
 														}),
 														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 															className: "flex items-center justify-between gap-2",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																className: "text-slate-300",
+																className: "text-slate-300 min-w-0 flex-1",
 																children: "Max Daily Loss"
 															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
 																value: settings.maxDailyLoss,
 																onChange: (e) => updateSetting("maxDailyLoss", e.target.value),
-																className: "w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white",
+																className: "w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white",
 																children: [
 																	"-2%",
 																	"-5%",
@@ -31385,7 +31482,7 @@ function App() {
 												})]
 											}),
 											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
-												className: "bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3",
+												className: "min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3",
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 													className: "flex items-center justify-between border-b border-[#1c283e] pb-2.5",
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -31406,7 +31503,7 @@ function App() {
 														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 															className: "flex items-center justify-between gap-2",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																className: "text-slate-300",
+																className: "text-slate-300 min-w-0 flex-1",
 																children: "Take Profit Pips"
 															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 																type: "number",
@@ -31414,13 +31511,13 @@ function App() {
 																max: 100,
 																value: settings.takeProfitPips,
 																onChange: (e) => updateSetting("takeProfitPips", Number(e.target.value)),
-																className: "w-[140px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+																className: "w-[120px] sm:w-[140px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
 															})]
 														}),
 														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 															className: "flex items-center justify-between gap-2",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																className: "text-slate-300",
+																className: "text-slate-300 min-w-0 flex-1",
 																children: "Stop Loss Pips"
 															}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 																type: "number",
@@ -31428,7 +31525,7 @@ function App() {
 																max: 100,
 																value: settings.stopLossPips,
 																onChange: (e) => updateSetting("stopLossPips", Number(e.target.value)),
-																className: "w-[140px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+																className: "w-[120px] sm:w-[140px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
 															})]
 														}),
 														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {

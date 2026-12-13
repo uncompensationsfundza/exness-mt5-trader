@@ -118,9 +118,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       return;
     }
 
-    // Chart layout margins
-    const padLeft = 10;
-    const padRight = 72;
+    // Chart layout margins (compact right axis on narrow mobile phones)
+    const isNarrow = width < 480;
+    const padLeft = isNarrow ? 6 : 10;
+    const padRight = isNarrow ? 58 : 72;
     const padTop = 14;
     const padBottom = 26;
     const plotW = Math.max(100, width - padLeft - padRight);
@@ -156,7 +157,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
     // Horizontal grid lines + price axis labels
     const gridSteps = 5;
-    ctx.font = '500 11px "IBM Plex Mono", monospace';
+    ctx.font = isNarrow
+      ? '500 9.5px "IBM Plex Mono", monospace'
+      : '500 11px "IBM Plex Mono", monospace';
     ctx.textBaseline = 'middle';
 
     for (let i = 0; i <= gridSteps; i++) {
@@ -468,7 +471,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       ctx.fill();
 
       ctx.fillStyle = '#ffffff';
-      ctx.font = '600 11px "IBM Plex Mono", monospace';
+      ctx.font = isNarrow
+        ? '600 9.5px "IBM Plex Mono", monospace'
+        : '600 11px "IBM Plex Mono", monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(
@@ -516,8 +521,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const mapClientXToBarIndex = (clientX: number, rectLeft: number): number | null => {
     if (candles.length === 0) return null;
     const x = clientX - rectLeft;
-    const padLeft = 10;
-    const padRight = 72;
+    const isNarrow = size.width < 480;
+    const padLeft = isNarrow ? 6 : 10;
+    const padRight = isNarrow ? 58 : 72;
     const plotW = Math.max(100, size.width - padLeft - padRight);
     if (x < padLeft || x > padLeft + plotW) return null;
     return Math.min(
@@ -537,6 +543,19 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     } else {
       setHoverIdx(null);
       setMousePos(null);
+    }
+  };
+
+  const handleTouchInspect = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    const touch = e.touches[0];
+    if (!touch) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = touch.clientX - rect.left;
+    const y = touch.clientY - rect.top;
+    const idx = mapClientXToBarIndex(touch.clientX, rect.left);
+    if (idx !== null) {
+      setHoverIdx(idx);
+      setMousePos({ x, y });
     }
   };
 
@@ -564,10 +583,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const isPositive = market.dayChange >= 0;
 
   return (
-    <div className="flex flex-col h-full bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl overflow-hidden shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)]">
+    <div className="flex flex-col h-full w-full min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl overflow-hidden shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)]">
       {/* Chart Header Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#1c283e]/90">
-        <div className="flex items-center gap-3 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 py-2 sm:py-2.5 border-b border-[#1c283e]/90">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           {market.category === 'Metals' ? (
             <GoldBarsIcon className="w-6 h-4.5 shrink-0" />
           ) : (
@@ -580,7 +599,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               value={market.symbol}
               onChange={(e) => onSelectSymbol(e.target.value)}
               aria-label="Chart Instrument"
-              className="bg-[#0d1626] border border-[#263653] rounded-lg px-2.5 py-1 text-[13px] font-bold text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+              className="bg-[#0d1626] border border-[#263653] rounded-lg px-2 py-1 text-xs sm:text-[13px] font-bold text-white focus:outline-none focus:border-sky-400 cursor-pointer"
             >
               {markets.map((m) => (
                 <option key={m.symbol} value={m.symbol}>
@@ -589,10 +608,21 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               ))}
             </select>
           ) : (
-            <span className="font-bold text-[15px] text-white tracking-wide whitespace-nowrap">
+            <span className="font-bold text-sm sm:text-[15px] text-white tracking-wide whitespace-nowrap">
               {market.symbol}
             </span>
           )}
+
+          {/* Compact mobile price readout */}
+          <div className="sm:hidden flex items-center gap-1.5 text-[11px] font-mono-num whitespace-nowrap">
+            <span className="text-white font-semibold">
+              {inspectedCandle ? fmt(inspectedCandle.close) : '—'}
+            </span>
+            <span className={isPositive ? 'text-emerald-400' : 'text-rose-400'}>
+              ({isPositive ? '+' : ''}
+              {market.dayChangePct.toFixed(2)}%)
+            </span>
+          </div>
 
           <div className="hidden sm:flex items-center gap-2.5 text-[12px] font-mono-num whitespace-nowrap">
             <span className="text-slate-400">
@@ -615,7 +645,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <span className="hidden md:inline text-[11px] font-mono-num text-slate-400 whitespace-nowrap">
             Spread: <span className="text-slate-200">{market.spreadPips.toFixed(1)} pips</span>
           </span>
@@ -624,7 +654,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               value={timeframe}
               onChange={(e) => onChangeTimeframe(e.target.value as Timeframe)}
               aria-label="Chart Timeframe"
-              className="bg-[#0d1626] border border-[#283956] rounded-lg px-3 py-1 text-xs font-semibold text-slate-100 focus:outline-none focus:border-sky-400 cursor-pointer"
+              className="bg-[#0d1626] border border-[#283956] rounded-lg px-2.5 sm:px-3 py-1 text-xs font-semibold text-slate-100 focus:outline-none focus:border-sky-400 cursor-pointer"
             >
               {availableTimeframes.map((tf) => (
                 <option key={tf} value={tf}>
@@ -641,20 +671,26 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       </div>
 
       {/* Canvas Container */}
-      <div ref={containerRef} className="relative flex-1 min-h-[260px] bg-[#09101c]">
+      <div ref={containerRef} className="relative flex-1 min-h-[215px] sm:min-h-[260px] bg-[#09101c]">
         <canvas
           ref={canvasRef}
           onMouseMove={handleMouseMove}
+          onTouchStart={handleTouchInspect}
+          onTouchMove={handleTouchInspect}
+          onTouchEnd={() => {
+            setHoverIdx(null);
+            setMousePos(null);
+          }}
           onClick={handleCanvasClick}
           onMouseLeave={() => {
             setHoverIdx(null);
             setMousePos(null);
           }}
-          className="block w-full h-full cursor-crosshair"
+          className="block w-full h-full cursor-crosshair touch-pan-y"
         />
 
         {!inspectedCandle && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-slate-400">
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4 text-center text-xs text-slate-400">
             Waiting for live MT5 candles for {market.symbol} ({timeframe})...
           </div>
         )}
@@ -663,7 +699,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           <div
             className={`${
               selectedSignal ? 'pointer-events-auto' : 'pointer-events-none'
-            } absolute left-3 top-2 max-w-lg px-3 py-2 rounded bg-[#141c28]/95 border border-[#32425c] text-[11px] text-slate-200 shadow-lg flex flex-col gap-1`}
+            } absolute left-2.5 right-2.5 sm:right-auto top-2 sm:max-w-lg px-3 py-2 rounded bg-[#141c28]/95 border border-[#32425c] text-[11px] text-slate-200 shadow-lg flex flex-col gap-1`}
           >
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 font-semibold">
@@ -715,7 +751,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
         {/* Strategy Overlay Legend Pill */}
         {pivotEngulfingEvaluation ? (
-          <div className="pointer-events-none absolute left-3 bottom-8 flex flex-wrap items-center gap-2.5 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[11px] font-medium text-slate-200 shadow-sm">
+          <div className="pointer-events-none absolute left-2.5 max-w-[calc(100%-1.25rem)] bottom-8 flex flex-wrap items-center gap-x-2.5 gap-y-1 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[10px] sm:text-[11px] font-medium text-slate-200 shadow-sm">
             <span className="inline-flex items-center gap-1">
               <span className="w-3 h-1 rounded-full bg-sky-400 inline-block" />
               <span>EMA {pivotEngulfingEvaluation.config.fastEmaPeriod}</span>
@@ -753,7 +789,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             const macdSig1Val = trendPullbackEvaluation.series.macdSignalSeries[refBar1Idx];
             const tpCfg = trendPullbackEvaluation.config;
             return (
-              <div className="pointer-events-none absolute left-3 bottom-8 flex flex-wrap items-center gap-2.5 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[11px] font-medium text-slate-200 shadow-sm">
+              <div className="pointer-events-none absolute left-2.5 max-w-[calc(100%-1.25rem)] bottom-8 flex flex-wrap items-center gap-x-2.5 gap-y-1 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[10px] sm:text-[11px] font-medium text-slate-200 shadow-sm">
                 <span className="inline-flex items-center gap-1">
                   <span className="w-4 h-1 rounded-full bg-yellow-400 inline-block" />
                   <span>EMA {tpCfg.emaPeriod}:</span>
@@ -785,7 +821,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                       : '—'}
                   </span>
                 </span>
-                <span className="text-slate-400">
+                <span className="hidden sm:inline text-slate-400">
                   Pivots: {tpCfg.pivotTimeframe}
                   {tpCfg.enableSessionFilter
                     ? ` · ${String(tpCfg.startHour).padStart(2, '0')}:00–${String(tpCfg.endHour).padStart(2, '0')}:00`
@@ -796,7 +832,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             );
           })()
         ) : (
-          <div className="pointer-events-none absolute left-3 bottom-8 flex items-center gap-2 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-xs font-medium text-slate-200 shadow-sm">
+          <div className="pointer-events-none absolute left-2.5 max-w-[calc(100%-1.25rem)] bottom-8 flex items-center gap-2 px-2.5 py-1 rounded bg-[#141c28]/90 border border-[#2a374c] text-[11px] sm:text-xs font-medium text-slate-200 shadow-sm">
             <span className="w-5 h-1.5 rounded-full bg-yellow-400 inline-block" />
             <span>EMA 200</span>
             <span className="font-mono-num text-[11px] text-yellow-300/90">
