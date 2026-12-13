@@ -8,6 +8,7 @@ import {
   TradingSettings,
   TrendPullbackConfig,
 } from '../types/trading';
+import { getApiUrl, getRemoteServerUrl, isCapacitorNative } from './apiConfig';
 
 export interface PersistedSettingsPayload {
   version?: 1;
@@ -76,7 +77,7 @@ function writeBrowserFallback(payload: PersistedSettingsPayload): void {
 
 export async function loadPersistedSettings(): Promise<LoadSettingsResponse | null> {
   try {
-    const res = await fetch('/api/settings', {
+    const res = await fetch(getApiUrl('/api/settings'), {
       method: 'GET',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
@@ -125,19 +126,30 @@ export async function loadPersistedSettings(): Promise<LoadSettingsResponse | nu
 export async function savePersistedSettings(
   payload: PersistedSettingsPayload
 ): Promise<SaveSettingsResponse> {
-  const res = await fetch('/api/settings', {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(payload),
-  });
+  let res: Response;
+  try {
+    res = await fetch(getApiUrl('/api/settings'), {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    if (isCapacitorNative() && !getRemoteServerUrl()) {
+      const savedAt = new Date().toISOString();
+      const cached: PersistedSettingsPayload = { ...payload, version: 1, updatedAt: savedAt };
+      writeBrowserFallback(cached);
+      return { ok: true, savedAt, data: cached };
+    }
+    throw err;
+  }
 
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
-    if (res.status === 404) {
-      // Static Vite-only preview fallback without Express server
+    if (res.status === 404 || (isCapacitorNative() && !getRemoteServerUrl())) {
+      // Static Vite-only or offline Capacitor fallback without Express server
       const savedAt = new Date().toISOString();
       const cached: PersistedSettingsPayload = { ...payload, version: 1, updatedAt: savedAt };
       writeBrowserFallback(cached);
@@ -159,11 +171,12 @@ export async function savePersistedSettings(
 
 export function flushPersistedSettingsOnUnload(payload: PersistedSettingsPayload): void {
   try {
+    const url = getApiUrl('/api/settings');
     if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
       const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
-      navigator.sendBeacon('/api/settings', blob);
+      navigator.sendBeacon(url, blob);
     } else if (typeof fetch === 'function') {
-      void fetch('/api/settings', {
+      void fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -182,7 +195,7 @@ export async function browseForTerminalPath(): Promise<{
   unsupported?: boolean;
 }> {
   try {
-    const res = await fetch('/api/system/browse-terminal', {
+    const res = await fetch(getApiUrl('/api/system/browse-terminal'), {
       method: 'POST',
       headers: { Accept: 'application/json' },
     });

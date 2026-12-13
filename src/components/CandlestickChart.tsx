@@ -14,18 +14,26 @@ type PlottedStrategySignal = PivotEngulfingSignal | TrendPullbackSignal;
 
 interface CandlestickChartProps {
   market: MarketSymbol;
+  markets?: MarketSymbol[];
   timeframe: Timeframe;
+  availableTimeframes?: Timeframe[];
   openTrades: OpenTrade[];
   pivotEngulfingEvaluation?: StrategyEvaluationResult | null;
   trendPullbackEvaluation?: TrendPullbackEvaluationResult | null;
+  onSelectSymbol?: (symbol: string) => void;
+  onChangeTimeframe?: (tf: Timeframe) => void;
 }
 
 export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   market,
+  markets,
   timeframe,
+  availableTimeframes,
   openTrades,
   pivotEngulfingEvaluation = null,
   trendPullbackEvaluation = null,
+  onSelectSymbol,
+  onChangeTimeframe,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -99,10 +107,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, width, height);
 
-    // Background subtle gradient
+    // Background subtle gradient matching mockup chart canvas
     const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
-    bgGrad.addColorStop(0, '#090e16');
-    bgGrad.addColorStop(1, '#070b12');
+    bgGrad.addColorStop(0, '#0c1422');
+    bgGrad.addColorStop(1, '#080e18');
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, width, height);
 
@@ -556,10 +564,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const isPositive = market.dayChange >= 0;
 
   return (
-    <div className="flex flex-col h-full bg-[#131a26] border border-[#283449] rounded-md overflow-hidden shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]">
+    <div className="flex flex-col h-full bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl overflow-hidden shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)]">
       {/* Chart Header Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[#17202e] border-b border-[#253145]">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#1c283e]/90">
+        <div className="flex items-center gap-3 min-w-0">
           {market.category === 'Metals' ? (
             <GoldBarsIcon className="w-6 h-4.5 shrink-0" />
           ) : (
@@ -567,23 +575,37 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               {market.category === 'Crypto' ? '₿' : 'FX'}
             </span>
           )}
-          <span className="font-bold text-sm text-white tracking-wide whitespace-nowrap">
-            {market.symbol}
-          </span>
-          <span className="text-sm font-medium text-slate-300 whitespace-nowrap">{timeframe}</span>
+          {markets && markets.length > 0 && onSelectSymbol ? (
+            <select
+              value={market.symbol}
+              onChange={(e) => onSelectSymbol(e.target.value)}
+              aria-label="Chart Instrument"
+              className="bg-[#0d1626] border border-[#263653] rounded-lg px-2.5 py-1 text-[13px] font-bold text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+            >
+              {markets.map((m) => (
+                <option key={m.symbol} value={m.symbol}>
+                  {m.symbol}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="font-bold text-[15px] text-white tracking-wide whitespace-nowrap">
+              {market.symbol}
+            </span>
+          )}
 
-          <div className="hidden sm:flex items-center gap-2.5 ml-2 text-[12px] font-mono-num whitespace-nowrap">
-            <span className="text-emerald-400">
-              O: <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.open) : '—'}</span>
+          <div className="hidden sm:flex items-center gap-2.5 text-[12px] font-mono-num whitespace-nowrap">
+            <span className="text-slate-400">
+              O <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.open) : '—'}</span>
             </span>
-            <span className="text-emerald-400">
-              H: <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.high) : '—'}</span>
+            <span className="text-slate-400">
+              H <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.high) : '—'}</span>
             </span>
-            <span className="text-emerald-400">
-              L: <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.low) : '—'}</span>
+            <span className="text-slate-400">
+              L <span className="text-rose-300">{inspectedCandle ? fmt(inspectedCandle.low) : '—'}</span>
             </span>
-            <span className="text-emerald-400">
-              C: <span className="text-emerald-300">{inspectedCandle ? fmt(inspectedCandle.close) : '—'}</span>
+            <span className="text-slate-400">
+              C <span className="text-white font-semibold">{inspectedCandle ? fmt(inspectedCandle.close) : '—'}</span>
             </span>
             <span className={isPositive ? 'text-emerald-400' : 'text-rose-400'}>
               {isPositive ? '+' : ''}
@@ -593,13 +615,33 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           </div>
         </div>
 
-        <div className="text-[11px] font-mono-num text-slate-400 whitespace-nowrap shrink-0">
-          Spread: <span className="text-slate-200">{market.spreadPips.toFixed(1)} pips</span>
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="hidden md:inline text-[11px] font-mono-num text-slate-400 whitespace-nowrap">
+            Spread: <span className="text-slate-200">{market.spreadPips.toFixed(1)} pips</span>
+          </span>
+          {onChangeTimeframe && availableTimeframes && availableTimeframes.length > 0 ? (
+            <select
+              value={timeframe}
+              onChange={(e) => onChangeTimeframe(e.target.value as Timeframe)}
+              aria-label="Chart Timeframe"
+              className="bg-[#0d1626] border border-[#283956] rounded-lg px-3 py-1 text-xs font-semibold text-slate-100 focus:outline-none focus:border-sky-400 cursor-pointer"
+            >
+              {availableTimeframes.map((tf) => (
+                <option key={tf} value={tf}>
+                  {tf}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="bg-[#0d1626] border border-[#283956] rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-200">
+              {timeframe}
+            </span>
+          )}
         </div>
       </div>
 
       {/* Canvas Container */}
-      <div ref={containerRef} className="relative flex-1 min-h-[225px] bg-[#080c12]">
+      <div ref={containerRef} className="relative flex-1 min-h-[260px] bg-[#09101c]">
         <canvas
           ref={canvasRef}
           onMouseMove={handleMouseMove}

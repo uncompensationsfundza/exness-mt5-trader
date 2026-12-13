@@ -15,29 +15,39 @@ import {
   Minimize2,
   Minus,
   OctagonAlert,
+  Pause,
   Play,
   RefreshCw,
   Rocket,
   Search,
   Settings as SettingsIcon,
+  Shield,
   ShieldAlert,
+  ShieldCheck,
+  Smartphone,
   Square,
   TrendingUp,
   User,
+  Wallet,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { AboutView } from './components/AboutView';
 import { BrokerConnectionModal } from './components/BrokerConnectionModal';
 import { CandlestickChart } from './components/CandlestickChart';
-import { PlatformMark } from './components/ExnessLogo';
+import { UniversalBotMark } from './components/ExnessLogo';
 import { HedgeMonitorPanel } from './components/HedgeMonitorPanel';
 import { LogsView } from './components/LogsView';
+import { MobileAppModal } from './components/MobileAppModal';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { OpenTradesView } from './components/OpenTradesView';
 import { RecoveryMonitorPanel } from './components/RecoveryMonitorPanel';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { TrendPullbackDiagnosticsPanel } from './components/TrendPullbackDiagnosticsPanel';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { usePWAInstall } from './hooks/usePWAInstall';
 import {
   INITIAL_LOGS,
   INITIAL_MARKETS,
@@ -278,6 +288,9 @@ export function App() {
   const [dataSourceMode, setDataSourceMode] = useState<DataSourceMode>('SIMULATION');
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
   const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
+  const [mobileModalOpen, setMobileModalOpen] = useState(false);
+  const { isInstallable: isPwaInstallable } = usePWAInstall();
+  const isOnline = useOnlineStatus();
   const [bridgeConnecting, setBridgeConnecting] = useState(false);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
   const [mt5TerminalPath, setMt5TerminalPath] = useState<string>('');
@@ -342,6 +355,8 @@ export function App() {
   const [isScanning, setIsScanning] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [clockText, setClockText] = useState<string>('--:--:--');
+  const [uptimeText, setUptimeText] = useState<string>('0h 00m');
+  const [nextCheckSec, setNextCheckSec] = useState<number>(2);
   const [bridgeServerTimeSec, setBridgeServerTimeSec] = useState<number | undefined>(undefined);
   const [bridgeUtcOffsetSec, setBridgeUtcOffsetSec] = useState<number | undefined>(undefined);
 
@@ -351,6 +366,7 @@ export function App() {
   const [saveSettingsError, setSaveSettingsError] = useState<string | null>(null);
 
   const bridgeClientRef = useRef<MT5BridgeClient>(new MT5BridgeClient());
+  const sessionStartedAtRef = useRef<number>(Date.now());
   const nextSimTradeIdRef = useRef<number>(3);
   const autoTickCounterRef = useRef<number>(0);
   const isPollingBridgeRef = useRef<boolean>(false);
@@ -464,7 +480,7 @@ export function App() {
     []
   );
 
-  // Live Broker Server Time clock (falls back to Local clock when disconnected)
+  // Live Broker Server Time clock, session uptime, and next scan countdown
   useEffect(() => {
     const updateClock = () => {
       const anchor = brokerClockAnchorRef.current;
@@ -479,6 +495,12 @@ export function App() {
       } else {
         setClockText(formatClock(new Date()));
       }
+
+      const sessionSec = Math.max(0, Math.floor((Date.now() - sessionStartedAtRef.current) / 1000));
+      const hrs = Math.floor(sessionSec / 3600);
+      const mins = Math.floor((sessionSec % 3600) / 60);
+      setUptimeText(`${hrs}h ${String(mins).padStart(2, '0')}m`);
+      setNextCheckSec((prev) => (prev <= 1 ? 15 : prev - 1));
     };
     updateClock();
     const timer = setInterval(updateClock, 1000);
@@ -4426,68 +4448,153 @@ export function App() {
     bridgeServerTimeSec,
   ]);
 
+  const dashboardMetrics = useMemo(() => {
+    const closedProfit = closedTrades.reduce((s, t) => s + t.profit, 0);
+    const totalProfit = Number((totalFloatingPnL + closedProfit).toFixed(2));
+    const balBase = Math.max(0.01, displayedAccount.balance);
+    const totalProfitPct = Number(((totalProfit / balBase) * 100).toFixed(1));
+    const totalOpenLots = Number(openTrades.reduce((s, t) => s + t.lots, 0).toFixed(2));
+    const winningCount = closedTrades.filter((t) => t.profit > 0).length;
+    const winRatePct =
+      closedTrades.length > 0 ? Number(((winningCount / closedTrades.length) * 100).toFixed(1)) : 0;
+    return {
+      totalProfit,
+      totalProfitPct,
+      totalOpenLots,
+      winningCount,
+      closedCount: closedTrades.length,
+      winRatePct,
+    };
+  }, [closedTrades, totalFloatingPnL, displayedAccount.balance, openTrades]);
+
+  const activeRecoveryCount = useMemo(
+    () => recoveryBaskets.filter((b) => b.status !== 'RECOVERY_CLOSED').length,
+    [recoveryBaskets]
+  );
+
+  const activeCanonBase =
+    resolveApprovedInstrumentBase(activeMarket.symbol) ?? 'XAUUSD';
+  const activeHedgeTriggerPips =
+    immediateHedge.adverseTriggerPipsByBase[activeCanonBase] ?? 10;
+
+  const availableChartTimeframes = useMemo<Timeframe[]>(
+    () =>
+      settings.strategy === 'Pivot Engulfing' ||
+      settings.strategy === 'Trend-Pullback Confluence'
+        ? ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1']
+        : ['M1', 'M5', 'M15', 'M30', 'H1', 'H4'],
+    [settings.strategy]
+  );
+
+  const handleChangeChartTimeframe = (nextTf: Timeframe) => {
+    if (settings.strategy === 'Pivot Engulfing') {
+      updatePivotSetting('entryTimeframe', nextTf);
+    } else if (settings.strategy === 'Trend-Pullback Confluence') {
+      updateTrendPullbackSetting('entryTimeframe', nextTf);
+    } else {
+      updateSetting('timeframe', nextTf);
+    }
+  };
+
+  const currencySymbol = displayedAccount.currency === 'USD' ? '$' : `${displayedAccount.currency} `;
+
   return (
-    <div className="min-h-screen bg-[#090d14] text-slate-100 flex flex-col justify-between select-none">
+    <div className="min-h-screen bg-[#070d18] text-slate-100 flex flex-col justify-between select-none">
       {/* Main Terminal Window Frame */}
-      <div className="flex-1 flex flex-col w-full bg-[#0e141e] border border-[#243044] shadow-2xl overflow-hidden">
+      <div className="flex-1 flex flex-col w-full bg-[#09111f] border border-[#1d2b44] shadow-2xl overflow-hidden">
         {/* Top Window Title Bar */}
-        <header className="h-[58px] px-4 bg-gradient-to-b from-[#1a2230] to-[#111824] border-b border-[#28354a] flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <PlatformMark className="w-10 h-7 shrink-0" />
-            <div className="leading-tight">
-              <div className="flex items-center gap-2.5">
-                <h1 className="text-[20px] font-bold italic tracking-tight text-white whitespace-nowrap">
+        <header className="h-[54px] px-4 bg-gradient-to-b from-[#131d32] to-[#0c1424] border-b border-[#1d2b44] flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+            <div className="flex items-center gap-2 whitespace-nowrap min-w-0">
+              <UniversalBotMark className="w-7 h-7 shrink-0" />
+              <div className="flex items-baseline gap-2 min-w-0">
+                <h1 className="text-[15px] sm:text-[19px] font-bold tracking-tight text-white truncate">
                   MT5 Multi-Broker Trader
                 </h1>
-                <span
-                  className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${
-                    isLiveConnected
-                      ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
-                      : 'bg-amber-500/15 border-amber-400/50 text-amber-300'
-                  }`}
-                >
-                  {isLiveConnected
-                    ? `${displayedAccount.company} · ${displayedAccount.server}`
-                    : 'SIMULATED PREVIEW'}
-                </span>
+                <span className="hidden sm:inline text-sm font-medium text-slate-400">v1.0.0</span>
               </div>
-              <p className="text-[11px] italic text-slate-300 tracking-wide whitespace-nowrap">
-                Universal MetaTrader 5 Platform • Smart • Automatic
-              </p>
             </div>
-          </div>
 
-          <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
               onClick={() => {
                 setBridgeModalOpen(true);
                 void refreshDetectedTerminals();
               }}
-              className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md border text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                isLiveConnected
-                  ? 'bg-gradient-to-b from-[#175031] to-[#0f3822] border-emerald-500/60 text-emerald-100 hover:brightness-110 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
-                  : 'bg-gradient-to-b from-[#2b3446] to-[#1c2331] border-amber-400/50 text-amber-200 hover:brightness-110'
-              }`}
+              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#101a2d] hover:bg-[#16233b] border border-[#243554] text-xs font-medium text-slate-200 transition-colors cursor-pointer whitespace-nowrap min-h-[36px]"
             >
               <span
-                className={`w-2.5 h-2.5 rounded-full ${
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
                   isLiveConnected
                     ? 'bg-[#22e066] shadow-[0_0_8px_#22e066]'
                     : 'bg-amber-400 shadow-[0_0_8px_#fbbf24]'
                 }`}
               />
-              <span>
-                {isLiveConnected ? `Connected: ${displayedAccount.company}` : 'Connect MT5 Broker'}
+              <span className="truncate max-w-[115px] sm:max-w-[230px]">
+                {isLiveConnected
+                  ? displayedAccount.company
+                    ? `Connected · ${displayedAccount.company}`
+                    : 'Connected to MT5'
+                  : 'Connect MT5'}
               </span>
             </button>
+          </div>
 
-            <div className="hidden sm:flex items-center gap-2 text-slate-400">
+          <div className="flex items-center gap-2 sm:gap-3.5 shrink-0 text-xs">
+            <button
+              type="button"
+              onClick={() => setMobileModalOpen(true)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap min-h-[36px] ${
+                isPwaInstallable
+                  ? 'bg-sky-600 hover:bg-sky-500 border-sky-400 text-white'
+                  : 'bg-[#101a2d] hover:bg-[#16233b] border-[#243554] text-sky-200'
+              }`}
+              title="Install on Phone or Download Android APK"
+            >
+              <Smartphone className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">
+                {isPwaInstallable ? 'Install App / APK' : 'Mobile / APK'}
+              </span>
+              <span className="sm:hidden">APK</span>
+            </button>
+            <div className="hidden md:flex items-center gap-3 font-mono-num text-slate-200 whitespace-nowrap">
+              <button
+                type="button"
+                onClick={() =>
+                  requestSwitchAccountMode(accountMode === 'DEMO' ? 'REAL' : 'DEMO')
+                }
+                title="Switch DEMO / REAL account safety mode"
+                className="hover:text-white transition-colors cursor-pointer"
+              >
+                <span className="text-slate-400 font-sans">Account: </span>
+                <strong className="text-white">{displayedAccount.login}</strong>
+                <span
+                  className={`ml-1.5 text-[10px] font-sans font-bold ${
+                    displayedAccount.tradeMode === 'DEMO' ? 'text-sky-400' : 'text-rose-400'
+                  }`}
+                >
+                  ({displayedAccount.tradeMode})
+                </span>
+              </button>
+              <span className="text-slate-600">|</span>
+              <span>
+                <span className="text-slate-400 font-sans">Balance: </span>
+                <strong className="text-white">
+                  {currencySymbol}
+                  {displayedAccount.balance.toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </strong>
+              </span>
+            </div>
+
+            <div className="hidden sm:flex items-center gap-1.5 text-slate-400">
               <button
                 type="button"
                 onClick={() => setActiveTab('dashboard')}
                 title="Dashboard"
-                className="p-1.5 rounded hover:bg-[#232e42] hover:text-white transition-colors cursor-pointer"
+                className="p-1.5 rounded hover:bg-[#1a2740] hover:text-white transition-colors cursor-pointer"
               >
                 <Minus className="w-4 h-4" />
               </button>
@@ -4495,7 +4602,7 @@ export function App() {
                 type="button"
                 onClick={toggleFullscreen}
                 title="Toggle Fullscreen"
-                className="p-1.5 rounded hover:bg-[#232e42] hover:text-white transition-colors cursor-pointer"
+                className="p-1.5 rounded hover:bg-[#1a2740] hover:text-white transition-colors cursor-pointer"
               >
                 {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
               </button>
@@ -4634,613 +4741,576 @@ export function App() {
           <Sidebar
             activeTab={activeTab}
             onSelectTab={setActiveTab}
+            onOpenMobileApp={() => setMobileModalOpen(true)}
             openTradeCount={openTrades.length}
+            activeRecoveryCount={activeRecoveryCount}
           />
 
-          <main className="flex-1 overflow-y-auto p-2.5 bg-[#0e141e]">
+          <main className="flex-1 overflow-y-auto p-3 sm:p-3.5 pb-20 md:pb-3.5 bg-[#09111f]">
             {activeTab === 'dashboard' && (
-              <div className="flex flex-col gap-2.5 h-full">
-                {/* TOP ROW: Account Information | Trading Controls | Market Scanner */}
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5">
-                  {/* 1. Account Information */}
-                  <section className="xl:col-span-3 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between">
-                    <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#253145]">
-                      <div className="flex items-center gap-2">
-                        <User className="w-4 h-4 text-slate-300" />
-                        <h2 className="text-[13px] font-semibold text-white">Account Information</h2>
-                      </div>
-                      <span className="text-[10px] text-slate-400">
-                        {isLiveConnected ? 'MT5 Live' : 'Simulated'}
-                      </span>
+              <div className="flex flex-col gap-3.5">
+                {/* ROW 1: 4 Gradient KPI Cards matching the design */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+                  {/* 1. Total Profit */}
+                  <div className="bg-gradient-to-br from-[#0e3426] via-[#0c241d] to-[#0a1816] border border-[#195a40] rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5">
+                    <div className="w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center shrink-0">
+                      <BarChart2 className="w-6 h-6 text-[#1fe073]" />
                     </div>
-
-                    <div className="flex flex-col gap-1.5 text-[12px]">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Broker:</span>
-                        <span className="font-semibold text-amber-300 truncate max-w-[175px]" title={`${displayedAccount.company} (${displayedAccount.server})`}>
-                          {displayedAccount.company}
-                        </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-300">Total Profit</div>
+                      <div className="text-[22px] font-bold font-mono-num text-white leading-tight truncate">
+                        {dashboardMetrics.totalProfit < 0 ? '-' : ''}
+                        {currencySymbol}
+                        {Math.abs(dashboardMetrics.totalProfit).toFixed(2)}
                       </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Account #:</span>
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono-num font-bold text-white">
-                            {displayedAccount.login}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              requestSwitchAccountMode(accountMode === 'DEMO' ? 'REAL' : 'DEMO')
-                            }
-                            title="Switch DEMO / REAL mode (REAL requires explicit confirmation)"
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide cursor-pointer ${
-                              displayedAccount.tradeMode === 'DEMO'
-                                ? 'bg-[#1c598c] text-sky-100 border border-sky-400/40'
-                                : 'bg-rose-700 text-rose-100 border border-rose-400/50'
-                            }`}
-                          >
-                            {displayedAccount.tradeMode}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Balance:</span>
-                        <span className="font-mono-num font-bold text-white">
-                          {displayedAccount.balance.toFixed(2)} {displayedAccount.currency}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Equity:</span>
-                        <span
-                          className={`font-mono-num font-bold ${
-                            displayedAccount.equity >= displayedAccount.balance
-                              ? 'text-white'
-                              : 'text-rose-300'
-                          }`}
-                        >
-                          {displayedAccount.equity.toFixed(2)} {displayedAccount.currency}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Free Margin:</span>
-                        <span className="font-mono-num font-bold text-white">
-                          {displayedAccount.freeMargin.toFixed(2)} {displayedAccount.currency}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300">Leverage / Mode:</span>
-                        <span className="font-mono-num font-bold text-white">
-                          {displayedAccount.leverage}
-                          {displayedAccount.marginMode && displayedAccount.marginMode !== 'UNKNOWN'
-                            ? ` · ${displayedAccount.marginMode}`
-                            : ''}
-                        </span>
+                      <div
+                        className={`text-xs font-semibold font-mono-num ${
+                          dashboardMetrics.totalProfit >= 0 ? 'text-[#22e066]' : 'text-rose-400'
+                        }`}
+                      >
+                        {dashboardMetrics.totalProfitPct >= 0 ? '+' : ''}
+                        {dashboardMetrics.totalProfitPct.toFixed(1)}%
                       </div>
                     </div>
-                  </section>
+                  </div>
 
-                  {/* 2. Trading Controls (Auto Trade + Emergency Stop + Manual BUY / SELL) */}
-                  <section className="xl:col-span-6 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
-                    <div className="flex items-center justify-between gap-2 pb-2 mb-2.5 border-b border-[#253145]">
-                      <div className="flex items-center gap-2">
-                        <SettingsIcon className="w-4 h-4 text-slate-300" />
-                        <h2 className="text-[13px] font-semibold text-white">Trading Controls</h2>
-                      </div>
-                      <span className="text-[11px] font-mono-num text-slate-400">
-                        Active Pair: <strong className="text-amber-300">{activeMarket.symbol}</strong>
-                      </span>
+                  {/* 2. Open Trades */}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('recovery')}
+                    className="text-left bg-gradient-to-br from-[#0f294b] via-[#0d1f39] to-[#0a1628] border border-[#1d4b82] hover:border-sky-400/60 rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5 cursor-pointer transition-colors"
+                  >
+                    <div className="w-11 h-11 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
+                      <Wallet className="w-6 h-6 text-[#2ea3ff]" />
                     </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3 flex-1">
-                      <div className="md:col-span-7 flex flex-col gap-2">
-                        <div className="grid grid-cols-2 gap-2">
-                          <button
-                            type="button"
-                            onClick={handleAutoTradeOn}
-                            className={`flex flex-col items-center justify-center gap-1 py-2 px-2 rounded-md border font-semibold text-xs transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.28)] ${
-                              autoTrade
-                                ? 'bg-gradient-to-b from-[#23df66] to-[#119a42] border-emerald-300 text-white ring-2 ring-emerald-400/50'
-                                : 'bg-gradient-to-b from-[#19bd53] to-[#0f8236] border-emerald-500/70 text-white hover:brightness-110'
-                            }`}
-                          >
-                            <TrendingUp className="w-4 h-4 stroke-[2.5]" />
-                            <span className="leading-tight">Auto Trade</span>
-                            <span className="leading-tight font-bold">ON</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={handleAutoTradeOff}
-                            className={`flex flex-col items-center justify-center gap-1 py-2 px-2 rounded-md border font-semibold text-xs transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] ${
-                              !autoTrade
-                                ? 'bg-gradient-to-b from-[#ec3b3b] to-[#b21818] border-rose-300/80 text-white ring-1 ring-rose-400/40'
-                                : 'bg-gradient-to-b from-[#d93030] to-[#9b1717] border-rose-500/70 text-white hover:brightness-110'
-                            }`}
-                          >
-                            <Square className="w-3.5 h-3.5 fill-white text-white" />
-                            <span className="leading-tight">Auto Trade</span>
-                            <span className="leading-tight font-bold">OFF</span>
-                          </button>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={handleEmergencyStop}
-                          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-gradient-to-b from-[#e02e2e] to-[#a81414] hover:brightness-110 active:scale-[0.99] border border-rose-400/70 text-white font-bold text-xs tracking-wide shadow-[inset_0_1px_0_rgba(255,255,255,0.22)] cursor-pointer transition-all"
-                        >
-                          <OctagonAlert className="w-4 h-4 fill-white text-[#a81414]" />
-                          <span>EMERGENCY STOP</span>
-                        </button>
-
-                        {/* Manual Buy & Sell Execution Controls */}
-                        <div className="grid grid-cols-12 gap-1.5 pt-0.5">
-                          <div className="col-span-4 flex flex-col justify-center bg-[#0d131d] border border-[#2d3b52] rounded px-2 py-1">
-                            <span className="text-[10px] text-slate-400 leading-none mb-0.5">Lots</span>
-                            <select
-                              value={manualLots}
-                              onChange={(e) => setManualLots(Number(e.target.value))}
-                              aria-label="Manual order lot size"
-                              className="bg-transparent text-xs font-mono-num font-semibold text-white focus:outline-none cursor-pointer"
-                            >
-                              {[0.01, 0.05, 0.10, 0.25, 0.50, 1.00].map((lot) => (
-                                <option key={lot} value={lot} className="bg-[#121925] text-white">
-                                  {lot.toFixed(2)}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => handleManualTrade('BUY')}
-                            className="col-span-4 flex flex-col items-center justify-center py-1.5 px-2 rounded-md bg-gradient-to-b from-[#1bc458] to-[#108639] hover:brightness-110 active:scale-[0.98] border border-emerald-400/70 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] cursor-pointer transition-all"
-                          >
-                            <span className="inline-flex items-center gap-1 text-[11px] font-bold tracking-wide leading-tight">
-                              <ArrowUpRight className="w-3.5 h-3.5 stroke-[2.5]" />
-                              <span>BUY</span>
-                            </span>
-                            <span className="text-[10px] font-mono-num text-emerald-100 leading-tight">
-                              {formatSymbolPrice(activeMarket.symbol, activeMarket.ask)}
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleManualTrade('SELL')}
-                            className="col-span-4 flex flex-col items-center justify-center py-1.5 px-2 rounded-md bg-gradient-to-b from-[#e43838] to-[#ab1818] hover:brightness-110 active:scale-[0.98] border border-rose-400/70 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] cursor-pointer transition-all"
-                          >
-                            <span className="inline-flex items-center gap-1 text-[11px] font-bold tracking-wide leading-tight">
-                              <ArrowDownRight className="w-3.5 h-3.5 stroke-[2.5]" />
-                              <span>SELL</span>
-                            </span>
-                            <span className="text-[10px] font-mono-num text-rose-100 leading-tight">
-                              {formatSymbolPrice(activeMarket.symbol, activeMarket.bid)}
-                            </span>
-                          </button>
-                        </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-300">Open Trades</div>
+                      <div className="text-[22px] font-bold font-mono-num text-white leading-tight">
+                        {openTrades.length}
                       </div>
-
-                      {/* Right Column: Risk, Timeframe, Strategy & Status */}
-                      <div className="md:col-span-5 flex flex-col justify-between gap-2 text-xs">
-                        <div className="flex flex-col gap-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-slate-300 whitespace-nowrap">Risk Per Trade:</span>
-                            <select
-                              value={settings.riskPerTrade}
-                              onChange={(e) => updateSetting('riskPerTrade', e.target.value)}
-                              className="w-[105px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
-                            >
-                              {['0.5%', '1%', '2%', '3%', '5%'].map((r) => (
-                                <option key={r} value={r}>{r}</option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-slate-300 whitespace-nowrap">Timeframe:</span>
-                            <select
-                              value={effectiveChartTimeframe}
-                              onChange={(e) => {
-                                const nextTf = e.target.value as Timeframe;
-                                if (settings.strategy === 'Pivot Engulfing') {
-                                  updatePivotSetting('entryTimeframe', nextTf);
-                                } else if (settings.strategy === 'Trend-Pullback Confluence') {
-                                  updateTrendPullbackSetting('entryTimeframe', nextTf);
-                                } else {
-                                  updateSetting('timeframe', nextTf);
-                                }
-                              }}
-                              className="w-[105px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
-                            >
-                              {(
-                                (settings.strategy === 'Pivot Engulfing' ||
-                                settings.strategy === 'Trend-Pullback Confluence'
-                                  ? ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1']
-                                  : ['M1', 'M5', 'M15', 'M30', 'H1', 'H4']) as Timeframe[]
-                              ).map((tf) => (
-                                <option key={tf} value={tf}>{tf}</option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-slate-300 whitespace-nowrap">Strategy:</span>
-                            <select
-                              value={settings.strategy}
-                              onChange={(e) => updateSetting('strategy', e.target.value as TradingStrategy)}
-                              className="w-[105px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
-                            >
-                              {(
-                                [
-                                  'Confluence',
-                                  'EMA Cross',
-                                  'Breakout',
-                                  'Scalping',
-                                  'Pivot Engulfing',
-                                  'Trend-Pullback Confluence',
-                                ] as TradingStrategy[]
-                              ).map((st) => (
-                                <option key={st} value={st}>{st}</option>
-                              ))}
-                            </select>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 pt-1 text-xs font-medium">
-                          <CheckCircle2
-                            className={`w-4 h-4 shrink-0 ${
-                              emergencyStopped
-                                ? 'text-rose-400'
-                                : dataSourceMode === 'LIVE_MT5' && !bridgeStatus?.mt5Connected
-                                ? 'text-amber-400'
-                                : 'text-emerald-400'
-                            }`}
-                          />
-                          <span
-                            className={
-                              emergencyStopped
-                                ? 'text-rose-300'
-                                : dataSourceMode === 'LIVE_MT5' && !bridgeStatus?.mt5Connected
-                                ? 'text-amber-300'
-                                : 'text-emerald-400'
-                            }
-                          >
-                            {emergencyStopped
-                              ? 'Emergency Stop Triggered'
-                              : dataSourceMode === 'LIVE_MT5' && !bridgeStatus?.mt5Connected
-                              ? 'Reconnecting MT5 Bridge...'
-                              : autoTrade
-                              ? `Auto Trading Running (${accountMode})`
-                              : 'Bot Ready for Trading'}
-                          </span>
-                        </div>
+                      <div className="text-xs font-mono-num text-slate-300">
+                        ({dashboardMetrics.totalOpenLots.toFixed(2)} Lots)
                       </div>
                     </div>
-                  </section>
+                  </button>
 
-                  {/* 3. Market Scanner */}
-                  <section className="xl:col-span-3 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
-                    <div className="flex items-center justify-between pb-1.5 border-b border-[#253145]">
-                      <div className="flex items-center gap-2">
-                        <BarChart2 className="w-4 h-4 text-slate-300" />
-                        <h2 className="text-[13px] font-semibold text-white">Market Scanner</h2>
+                  {/* 3. Win Rate */}
+                  <div className="bg-gradient-to-br from-[#281648] via-[#1d1336] to-[#130f25] border border-[#4a2b82] rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5">
+                    <div className="w-11 h-11 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center shrink-0">
+                      <TrendingUp className="w-6 h-6 text-[#b36bff]" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-300">Win Rate</div>
+                      <div className="text-[22px] font-bold font-mono-num text-white leading-tight">
+                        {dashboardMetrics.closedCount > 0
+                          ? `${dashboardMetrics.winRatePct.toFixed(1)}%`
+                          : '—'}
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setScannerEnabled((s) => !s)}
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
-                            scannerEnabled
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                              : 'bg-slate-700/40 text-slate-400 border border-slate-600/40'
-                          }`}
-                        >
-                          {scannerEnabled ? 'ON' : 'PAUSED'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleRefreshScanner()}
-                          title="Refresh Markets Scan"
-                          className="p-1 rounded hover:bg-[#253247] text-emerald-400 cursor-pointer transition-colors"
-                        >
-                          <RefreshCw className={`w-4 h-4 ${isScanning ? 'animate-spin' : ''}`} />
-                        </button>
+                      <div className="text-xs font-mono-num text-slate-300">
+                        ({dashboardMetrics.winningCount}/{dashboardMetrics.closedCount})
                       </div>
                     </div>
+                  </div>
 
-                    <div className="text-right text-[11px] text-slate-400 py-1">
-                      {totalAvailableSymbols}/{APPROVED_INSTRUMENT_BASES.length} Approved Markets {scannerEnabled ? 'Scanning...' : 'Paused'}
+                  {/* 4. Uptime */}
+                  <div className="bg-gradient-to-br from-[#3b2a0d] via-[#281e0d] to-[#19150f] border border-[#6e4f1b] rounded-xl px-4 py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-3.5">
+                    <div className="w-11 h-11 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0">
+                      <Clock className="w-6 h-6 text-[#ffcf00]" />
                     </div>
-
-                    <div className="flex flex-col divide-y divide-[#1f293a] max-h-[212px] overflow-y-auto">
-                      {markets.map((m) => {
-                        const isSelected = m.symbol === activeMarket.symbol;
-                        const isBull = m.bias === 'Bullish';
-                        const isBear = m.bias === 'Bearish';
-                        const isDisabled = m.enabled === false || m.tradable === false;
-                        const availability = classifyMarketAvailability(m);
-                        const isMissing = availability.status === 'MISSING' || availability.status === 'SELECT_FAILED';
-                        return (
-                          <div
-                            key={m.symbol}
-                            className={`w-full flex items-center justify-between py-1.5 px-1.5 rounded text-xs transition-colors ${
-                              isSelected ? 'bg-[#232f44] text-white' : 'hover:bg-[#1c2536] text-slate-200'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => setSelectedSymbol(m.symbol)}
-                              title={`Bid: ${formatSymbolPrice(m.symbol, m.bid)} | Ask: ${formatSymbolPrice(m.symbol, m.ask)}`}
-                              className="flex items-center justify-between gap-2 min-w-0 flex-1 text-left cursor-pointer pr-2"
-                            >
-                              <span className="flex items-center gap-2 min-w-0">
-                                <span
-                                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                                    isMissing
-                                      ? 'bg-rose-500/70'
-                                      : isDisabled
-                                      ? 'bg-slate-500'
-                                      : isBull
-                                      ? 'bg-[#19d25a] shadow-[0_0_6px_rgba(25,210,90,0.6)]'
-                                      : isBear
-                                      ? 'bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.6)]'
-                                      : 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.6)]'
-                                  }`}
-                                />
-                                <span className="font-semibold truncate">{m.symbol}</span>
-                              </span>
-                              <span className="text-[11px] font-mono-num text-slate-300 shrink-0">
-                                {m.bid > 0 ? formatSymbolPrice(m.symbol, m.bid) : '—'}
-                              </span>
-                            </button>
-
-                            <div className="flex items-center gap-2 shrink-0 font-mono-num">
-                              <span className="text-slate-300">{m.confluenceScore}/9</span>
-                              <span
-                                title={availability.detail}
-                                className={`font-sans font-semibold w-[84px] text-right ${
-                                  isMissing || availability.status === 'TRADING_DISABLED'
-                                    ? 'text-rose-400'
-                                    : availability.status === 'WAITING_QUOTE'
-                                    ? 'text-amber-300'
-                                    : isDisabled
-                                    ? 'text-slate-500'
-                                    : isBull
-                                    ? 'text-emerald-400'
-                                    : isBear
-                                    ? 'text-rose-400'
-                                    : 'text-amber-400'
-                                }`}
-                              >
-                                {m.tradable === false
-                                  ? availability.shortLabel
-                                  : isBull
-                                  ? 'Bullish ▲'
-                                  : isBear
-                                  ? 'Bearish ▼'
-                                  : 'Waiting ▬'}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => toggleMarketEnabled(m.symbol)}
-                                title={m.enabled === false ? 'Enable auto-scan' : 'Disable auto-scan'}
-                                className="text-[10px] text-slate-400 hover:text-white px-1 cursor-pointer"
-                              >
-                                {m.enabled === false ? 'Off' : 'On'}
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-300">Uptime</div>
+                      <div className="text-[22px] font-bold font-mono-num text-white leading-tight">
+                        {uptimeText}
+                      </div>
+                      <div
+                        className={`text-xs font-semibold ${
+                          emergencyStopped
+                            ? 'text-rose-400'
+                            : autoTrade
+                            ? 'text-[#22e066]'
+                            : 'text-amber-300'
+                        }`}
+                      >
+                        {emergencyStopped
+                          ? 'Stopped'
+                          : autoTrade
+                          ? 'Active'
+                          : 'Standby'}
+                      </div>
                     </div>
-
-                    {(() => {
-                      const scannerIssues = markets
-                        .map((m) => ({ symbol: m.symbol, diag: classifyMarketAvailability(m) }))
-                        .filter(
-                          (item) =>
-                            item.diag.status === 'MISSING' ||
-                            item.diag.status === 'SELECT_FAILED' ||
-                            item.diag.status === 'TRADING_DISABLED'
-                        );
-                      if (dataSourceMode !== 'LIVE_MT5' || scannerIssues.length === 0) return null;
-                      return (
-                        <div
-                          title={scannerIssues.map((i) => `${i.symbol}: ${i.diag.detail}`).join(' | ')}
-                          className="mt-1.5 rounded border border-rose-500/35 bg-rose-950/25 px-2 py-1 text-[10px] text-rose-200 leading-snug"
-                        >
-                          <span className="font-semibold text-rose-300">Unavailable: </span>
-                          {scannerIssues
-                            .slice(0, 3)
-                            .map((i) => `${i.symbol} (${i.diag.shortLabel})`)
-                            .join(', ')}
-                          {scannerIssues.length > 3 ? ` +${scannerIssues.length - 3} more` : ''}
-                        </div>
-                      );
-                    })()}
-                  </section>
+                  </div>
                 </div>
 
-                {/* MIDDLE ROW: Candlestick Chart | Quick Settings */}
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5 flex-1 min-h-[260px]">
-                  <div className="xl:col-span-9 min-h-[255px]">
+                {/* ROW 2: Candlestick Chart + Quick Controls */}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 min-h-[330px]">
+                  <div className="xl:col-span-9 min-h-[325px]">
                     <CandlestickChart
                       market={activeMarket}
+                      markets={markets}
                       timeframe={effectiveChartTimeframe}
+                      availableTimeframes={availableChartTimeframes}
                       openTrades={openTrades}
                       pivotEngulfingEvaluation={activePivotEvaluation}
                       trendPullbackEvaluation={activeTrendPullbackEvaluation}
+                      onSelectSymbol={setSelectedSymbol}
+                      onChangeTimeframe={handleChangeChartTimeframe}
                     />
                   </div>
 
-                  {/* Quick Settings Panel */}
-                  <section className="xl:col-span-3 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between">
-                    <div>
-                      <div className="flex items-center gap-2 pb-2 mb-2.5 border-b border-[#253145]">
-                        <Wrench className="w-4 h-4 text-slate-300" />
-                        <h2 className="text-[13px] font-semibold text-white">Quick Settings</h2>
+                  {/* Quick Controls Panel */}
+                  <section className="xl:col-span-3 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 shadow-[0_10px_28px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
+                    <div className="flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between">
+                        <h2 className="text-[15px] font-semibold text-white">Quick Controls</h2>
+                        <span className="text-[11px] font-mono-num text-slate-400">
+                          {settings.strategy === 'Trend-Pullback Confluence'
+                            ? 'Trend-PB'
+                            : settings.strategy}
+                        </span>
                       </div>
 
-                      <div className="flex flex-col gap-2 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-300 whitespace-nowrap">Trading Mode:</span>
-                          <select
-                            value={settings.tradingMode}
-                            onChange={(e) =>
-                              updateSetting('tradingMode', e.target.value as TradingMode)
-                            }
-                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-emerald-400 font-medium focus:outline-none focus:border-amber-400 cursor-pointer"
-                          >
-                            <option value="Live Trading">Live Trading</option>
-                            <option value="Demo Simulation">Demo Simulation</option>
-                            <option value="Conservative">Conservative</option>
-                          </select>
-                        </div>
+                      <button
+                        type="button"
+                        onClick={handleAutoTradeOn}
+                        className={`w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#18cf65] to-[#119948] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-sm shadow-[0_4px_14px_rgba(17,153,72,0.35),inset_0_1px_0_rgba(255,255,255,0.22)] cursor-pointer transition-all ${
+                          autoTrade ? 'ring-2 ring-emerald-300/70' : ''
+                        }`}
+                      >
+                        <Play className="w-4 h-4 fill-white" />
+                        <span>Start Trading</span>
+                      </button>
 
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-300 whitespace-nowrap">Symbols:</span>
-                          <select
-                            value="Forex & Gold Only"
-                            onChange={(e) => updateSetting('symbolScope', e.target.value)}
-                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white focus:outline-none focus:border-amber-400 cursor-pointer"
-                          >
-                            <option value="Forex & Gold Only">Approved {APPROVED_INSTRUMENT_BASES.length} Pairs</option>
-                          </select>
-                        </div>
+                      <button
+                        type="button"
+                        onClick={handleAutoTradeOff}
+                        className="w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#df4343] to-[#ba2828] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-sm shadow-[0_4px_14px_rgba(186,40,40,0.28),inset_0_1px_0_rgba(255,255,255,0.2)] cursor-pointer transition-all"
+                      >
+                        <Pause className="w-4 h-4 fill-white" />
+                        <span>Pause</span>
+                      </button>
 
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-300 whitespace-nowrap">Max Open Trades:</span>
-                          <select
-                            value={settings.maxOpenTrades}
-                            onChange={(e) =>
-                              updateSetting('maxOpenTrades', Number(e.target.value))
-                            }
-                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
-                          >
-                            {[2, 3, 5, 8, 10, 15].map((n) => (
-                              <option key={n} value={n}>{n}</option>
-                            ))}
-                          </select>
-                        </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleAutoTradeOff();
+                          setScannerEnabled(false);
+                        }}
+                        className="w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#cb2f2f] to-[#981919] hover:brightness-110 active:scale-[0.99] text-white font-semibold text-sm shadow-[0_4px_14px_rgba(152,25,25,0.28),inset_0_1px_0_rgba(255,255,255,0.18)] cursor-pointer transition-all"
+                      >
+                        <Square className="w-4 h-4 fill-white" />
+                        <span>Stop</span>
+                      </button>
 
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-300 whitespace-nowrap">Max Daily Loss:</span>
-                          <select
-                            value={settings.maxDailyLoss}
-                            onChange={(e) => updateSetting('maxDailyLoss', e.target.value)}
-                            className="w-[142px] bg-[#111824] border border-[#2f3e56] rounded px-2 py-1 text-white font-mono-num focus:outline-none focus:border-amber-400 cursor-pointer"
-                          >
-                            {['-2%', '-5%', '-10%', '-15%'].map((l) => (
-                              <option key={l} value={l}>{l}</option>
-                            ))}
-                          </select>
-                        </div>
-
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-300 whitespace-nowrap">Take Profit:</span>
-                          <div className="w-[142px] flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateSetting('enableTakeProfit', !settings.enableTakeProfit)
-                              }
-                              className={`px-1.5 py-1 rounded border text-[10px] font-bold cursor-pointer ${
-                                settings.enableTakeProfit
-                                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
-                                  : 'bg-slate-800 border-slate-600 text-slate-400'
-                              }`}
-                            >
-                              {settings.enableTakeProfit ? 'ON' : 'OFF'}
-                            </button>
-                            <input
-                              type="number"
-                              aria-label="Quick Take Profit Pips"
-                              min={SL_TP_MIN_PIPS}
-                              max={SL_TP_MAX_PIPS}
-                              step={1}
-                              disabled={!settings.enableTakeProfit}
-                              value={settings.takeProfitPips}
-                              onChange={(e) => {
-                                const parsed = Number(e.target.value);
-                                updateSetting(
-                                  'takeProfitPips',
-                                  Number.isFinite(parsed) ? parsed : 0
-                                );
-                              }}
-                              className={`flex-1 min-w-0 bg-[#111824] border rounded px-2 py-1 font-mono-num focus:outline-none ${
-                                !settings.enableTakeProfit
-                                  ? 'border-[#253145] text-slate-500 cursor-not-allowed'
-                                  : slTpValidation.errors.takeProfitPips
-                                  ? 'border-rose-500 text-white'
-                                  : 'border-[#2f3e56] text-white focus:border-amber-400'
-                              }`}
-                            />
-                          </div>
-                        </div>
-
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-300 whitespace-nowrap">Stop Loss:</span>
-                          <input
-                            type="number"
-                            aria-label="Quick Stop Loss Pips"
-                            min={SL_TP_MIN_PIPS}
-                            max={SL_TP_MAX_PIPS}
-                            step={1}
-                            value={settings.stopLossPips}
-                            onChange={(e) => {
-                              const parsed = Number(e.target.value);
-                              updateSetting(
-                                'stopLossPips',
-                                Number.isFinite(parsed) ? parsed : 0
-                              );
-                            }}
-                            className={`w-[142px] bg-[#111824] border rounded px-2 py-1 text-white font-mono-num focus:outline-none ${
-                              slTpValidation.errors.stopLossPips
-                                ? 'border-rose-500'
-                                : 'border-[#2f3e56] focus:border-amber-400'
-                            }`}
-                          />
-                        </div>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={handleEmergencyStop}
+                        className={`w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-xl bg-gradient-to-b from-[#2c394f] to-[#1e283b] hover:from-[#374763] hover:to-[#243047] border border-[#3c4d6b] text-slate-100 font-semibold text-sm shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] cursor-pointer transition-all ${
+                          emergencyStopped ? 'ring-2 ring-rose-500/70' : ''
+                        }`}
+                      >
+                        <ShieldAlert className="w-4 h-4 text-rose-400" />
+                        <span>Emergency Stop</span>
+                      </button>
                     </div>
 
-                    <div className="flex flex-col gap-1.5 pt-2.5 mt-2 border-t border-[#253145]">
-                      {[
-                        { key: 'useTrendFilter' as const, label: 'Use Trend Filter (SMA/EMA)' },
-                        { key: 'useVolumeFilter' as const, label: 'Use Volume Filter' },
-                        { key: 'enableNewsFilter' as const, label: 'Enable News Filter' },
-                      ].map(({ key, label }) => {
-                        const checked = settings[key];
-                        return (
-                          <button
-                            key={key}
-                            type="button"
-                            onClick={() => updateSetting(key, !checked)}
-                            className="flex items-center gap-2 text-left text-xs text-slate-200 hover:text-white cursor-pointer"
-                          >
-                            <span
-                              className={`w-4 h-4 rounded flex items-center justify-center border transition-colors shrink-0 ${
-                                checked
-                                  ? 'bg-[#19bd53] border-emerald-400 text-white'
-                                  : 'bg-[#0f1622] border-[#384863] text-transparent'
-                              }`}
-                            >
-                              <Check className="w-3 h-3 stroke-[3]" />
-                            </span>
-                            <span className="truncate">{label}</span>
-                          </button>
-                        );
-                      })}
+                    {/* Compact Manual Order Bar preserved for instant BUY / SELL */}
+                    <div className="pt-2.5 border-t border-[#1e2c44] grid grid-cols-12 gap-1.5">
+                      <select
+                        value={manualLots}
+                        onChange={(e) => setManualLots(Number(e.target.value))}
+                        aria-label="Manual order lot size"
+                        className="col-span-4 bg-[#0b1322] border border-[#273855] rounded-lg px-2 py-1.5 text-xs font-mono-num font-semibold text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                      >
+                        {[0.01, 0.05, 0.1, 0.25, 0.5, 1.0].map((lot) => (
+                          <option key={lot} value={lot}>
+                            {lot.toFixed(2)} Lots
+                          </option>
+                        ))}
+                      </select>
+
+                      <button
+                        type="button"
+                        onClick={() => handleManualTrade('BUY')}
+                        className="col-span-4 py-1.5 px-2 rounded-lg bg-[#128f44] hover:bg-[#16a851] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                        <span>BUY</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleManualTrade('SELL')}
+                        className="col-span-4 py-1.5 px-2 rounded-lg bg-[#b92525] hover:bg-[#d12c2c] text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <ArrowDownRight className="w-3.5 h-3.5" />
+                        <span>SELL</span>
+                      </button>
                     </div>
                   </section>
                 </div>
 
-                {/* LIVE PER-SYMBOL DIAGNOSTICS PANEL (Trend-Pullback Confluence) */}
+                {/* ROW 3: 3 Color-Tinted Feature Cards (Immediate Hedge | Recovery Trades | Risk Protection) */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
+                  {/* Card 1: Immediate Hedge */}
+                  <section className="bg-gradient-to-br from-[#0d2722] via-[#0c1c1e] to-[#0a131c] border border-[#1a5244] rounded-xl p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3.5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
+                          <Shield className="w-5 h-5 text-[#22e066]" />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-1.5 text-[15px] font-semibold text-white">
+                            <span>Immediate Hedge</span>
+                            <span
+                              className={
+                                immediateHedge.enabled ? 'text-[#22e066]' : 'text-slate-400'
+                              }
+                            >
+                              ({immediateHedge.enabled ? 'ON' : 'OFF'})
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-300 mt-0.5">
+                            Auto opposite trades on loss
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={immediateHedge.enabled}
+                        aria-label="Toggle Immediate Hedge"
+                        onClick={() =>
+                          updateImmediateHedgeSetting('enabled', !immediateHedge.enabled)
+                        }
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                          immediateHedge.enabled ? 'bg-[#1bd985]' : 'bg-slate-600/80'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                            immediateHedge.enabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-3">
+                        <label
+                          htmlFor="dash-hedge-trigger"
+                          className="text-slate-200 whitespace-nowrap"
+                        >
+                          Hedge Trigger ({activeCanonBase} pips)
+                        </label>
+                        <input
+                          id="dash-hedge-trigger"
+                          type="number"
+                          min={0.5}
+                          step={0.5}
+                          value={activeHedgeTriggerPips}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val) && val > 0) {
+                              updateImmediateHedgeSetting('adverseTriggerPipsByBase', {
+                                ...immediateHedge.adverseTriggerPipsByBase,
+                                [activeCanonBase]: val,
+                              });
+                            }
+                          }}
+                          className="w-[128px] bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <label
+                          htmlFor="dash-hedge-ratio"
+                          className="text-slate-200 whitespace-nowrap"
+                        >
+                          Hedge Lot Ratio
+                        </label>
+                        <select
+                          id="dash-hedge-ratio"
+                          value={immediateHedge.hedgeRatio}
+                          onChange={(e) =>
+                            updateImmediateHedgeSetting('hedgeRatio', Number(e.target.value))
+                          }
+                          className="w-[128px] bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400 cursor-pointer"
+                        >
+                          {[0.25, 0.5, 0.75, 1.0].map((r) => (
+                            <option key={r} value={r}>
+                              {r.toFixed(2)}x
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* Card 2: Recovery Trades */}
+                  <section className="bg-gradient-to-br from-[#0f2140] via-[#0d182d] to-[#0a1220] border border-[#204278] rounded-xl p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/35 flex items-center justify-center shrink-0">
+                          <RefreshCw className="w-5 h-5 text-[#2ea3ff]" />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-1.5 text-[15px] font-semibold text-white">
+                            <span>Recovery Trades</span>
+                            <span
+                              className={
+                                automaticRecovery.enabled ? 'text-[#2ea3ff]' : 'text-sky-300/80'
+                              }
+                            >
+                              ({automaticRecovery.enabled ? 'ON' : 'OFF'})
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-300 mt-0.5">
+                            {automaticRecovery.tradesPerBatch} opposite trades on loss · Martingale OFF
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={automaticRecovery.enabled}
+                        aria-label="Toggle Recovery Trades"
+                        onClick={() =>
+                          updateAutomaticRecoverySetting('enabled', !automaticRecovery.enabled)
+                        }
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                          automaticRecovery.enabled ? 'bg-[#2ea3ff]' : 'bg-slate-600/80'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                            automaticRecovery.enabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-2 text-xs">
+                      <div className="flex items-center justify-between gap-3">
+                        <label htmlFor="dash-rec-count" className="text-slate-200 whitespace-nowrap">
+                          Trades (2–10)
+                        </label>
+                        <select
+                          id="dash-rec-count"
+                          value={automaticRecovery.tradesPerBatch}
+                          onChange={(e) =>
+                            updateAutomaticRecoverySetting('tradesPerBatch', Number(e.target.value))
+                          }
+                          className="w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                        >
+                          {[2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                            <option key={n} value={n}>
+                              {n}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <label htmlFor="dash-rec-lots" className="text-slate-200 whitespace-nowrap">
+                          Recovery Lot Size
+                        </label>
+                        <select
+                          id="dash-rec-lots"
+                          value={
+                            automaticRecovery.lotSizingMode === 'MATCH_ORIGINAL'
+                              ? 'MATCH_ORIGINAL'
+                              : String(automaticRecovery.fixedRecoveryLots)
+                          }
+                          onChange={(e) => {
+                            if (e.target.value === 'MATCH_ORIGINAL') {
+                              updateAutomaticRecoverySetting('lotSizingMode', 'MATCH_ORIGINAL');
+                            } else {
+                              updateAutomaticRecoverySetting('lotSizingMode', 'FIXED_LOTS');
+                              updateAutomaticRecoverySetting(
+                                'fixedRecoveryLots',
+                                Number(e.target.value)
+                              );
+                            }
+                          }}
+                          className="w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                        >
+                          <option value="MATCH_ORIGINAL">Match Original</option>
+                          {[0.01, 0.02, 0.05, 0.1, 0.25, 0.5].map((l) => (
+                            <option key={l} value={String(l)}>
+                              {l.toFixed(2)} Lots
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <label
+                          htmlFor="dash-rec-target"
+                          className="text-slate-200 whitespace-nowrap"
+                        >
+                          Profit Target ({displayedAccount.currency})
+                        </label>
+                        <input
+                          id="dash-rec-target"
+                          type="number"
+                          min={0.5}
+                          step={0.5}
+                          value={automaticRecovery.basketProfitTarget}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val)) {
+                              updateAutomaticRecoverySetting('basketProfitTarget', val);
+                            }
+                          }}
+                          className="w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <label
+                          htmlFor="dash-rec-maxloss"
+                          className="text-slate-200 whitespace-nowrap"
+                        >
+                          Max Basket Loss ({displayedAccount.currency})
+                        </label>
+                        <input
+                          id="dash-rec-maxloss"
+                          type="number"
+                          min={1}
+                          step={5}
+                          value={automaticRecovery.maxBasketLoss}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val)) {
+                              updateAutomaticRecoverySetting('maxBasketLoss', val);
+                            }
+                          }}
+                          className="w-[138px] bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
+                        />
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* Card 3: Risk Protection */}
+                  <section className="bg-gradient-to-br from-[#2d210e] via-[#1f1810] to-[#131216] border border-[#664b1c] rounded-xl p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0">
+                          <Zap className="w-5 h-5 text-[#ffcf00]" />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-1.5 text-[15px] font-semibold text-white">
+                            <span>Risk Protection</span>
+                            <span
+                              className={
+                                emergencyEquityStop.enabled ? 'text-[#22e066]' : 'text-slate-400'
+                              }
+                            >
+                              ({emergencyEquityStop.enabled ? 'ON' : 'OFF'})
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-300 mt-0.5">
+                            Keep your account safe
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={emergencyEquityStop.enabled}
+                        aria-label="Toggle Risk Protection"
+                        onClick={() =>
+                          handleUpdateEmergencyEquityStop('enabled', !emergencyEquityStop.enabled)
+                        }
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                          emergencyEquityStop.enabled ? 'bg-[#1bd985]' : 'bg-slate-600/80'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                            emergencyEquityStop.enabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-3">
+                        <label
+                          htmlFor="dash-risk-dailyloss"
+                          className="text-slate-200 whitespace-nowrap"
+                        >
+                          Max Daily Loss
+                        </label>
+                        <select
+                          id="dash-risk-dailyloss"
+                          value={settings.maxDailyLoss}
+                          onChange={(e) => updateSetting('maxDailyLoss', e.target.value)}
+                          className="w-[128px] bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+                        >
+                          {['-2%', '-5%', '-10%', '-15%'].map((l) => (
+                            <option key={l} value={l}>
+                              {l}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <label
+                          htmlFor="dash-risk-spread"
+                          className="text-slate-200 whitespace-nowrap"
+                        >
+                          Max Spread (pts)
+                        </label>
+                        <select
+                          id="dash-risk-spread"
+                          value={automaticRecovery.maxSpreadPoints}
+                          onChange={(e) => {
+                            const pts = Number(e.target.value);
+                            updateAutomaticRecoverySetting('maxSpreadPoints', pts);
+                            updateImmediateHedgeSetting('maxSpreadPoints', pts);
+                          }}
+                          className="w-[128px] bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+                        >
+                          {[15, 25, 30, 50, 100].map((pts) => (
+                            <option key={pts} value={pts}>
+                              {pts} pts
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <label
+                          htmlFor="dash-risk-equitystop"
+                          className="text-slate-200 whitespace-nowrap"
+                        >
+                          Equity Stop ({displayedAccount.currency})
+                        </label>
+                        <input
+                          id="dash-risk-equitystop"
+                          type="number"
+                          min={0}
+                          step={10}
+                          value={emergencyEquityStop.stopBelowEquity}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val)) {
+                              handleUpdateEmergencyEquityStop('stopBelowEquity', val);
+                            }
+                          }}
+                          className="w-[128px] bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400"
+                        />
+                      </div>
+                    </div>
+                  </section>
+                </div>
+
+                {/* Live Active Baskets & Diagnostics (only rendered when active or selected) */}
                 {settings.strategy === 'Trend-Pullback Confluence' && (
                   <TrendPullbackDiagnosticsPanel
                     markets={markets}
@@ -5294,10 +5364,65 @@ export function App() {
                   />
                 )}
 
-                {/* BOTTOM ROW: Open Trades | Trading Activity Log */}
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5">
-                  <section className="xl:col-span-7 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
-                    <div className="flex items-center justify-between pb-2 mb-1.5 border-b border-[#253145]">
+                {/* Below-the-fold Scanner + Open Trades + Activity Log */}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5">
+                  <section className="xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col">
+                    <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#1c283e]">
+                      <div className="flex items-center gap-2">
+                        <BarChart2 className="w-4 h-4 text-sky-400" />
+                        <h2 className="text-[13px] font-semibold text-white">
+                          Market Scanner ({totalAvailableSymbols}/{APPROVED_INSTRUMENT_BASES.length})
+                        </h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRefreshScanner()}
+                        title="Refresh Markets Scan"
+                        className="p-1 rounded hover:bg-[#1b2840] text-emerald-400 cursor-pointer transition-colors"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${isScanning ? 'animate-spin' : ''}`} />
+                      </button>
+                    </div>
+                    <div className="flex flex-col divide-y divide-[#1a2438] max-h-[175px] overflow-y-auto">
+                      {markets.map((m) => {
+                        const isSelected = m.symbol === activeMarket.symbol;
+                        const isBull = m.bias === 'Bullish';
+                        const isBear = m.bias === 'Bearish';
+                        const availability = classifyMarketAvailability(m);
+                        return (
+                          <button
+                            key={m.symbol}
+                            type="button"
+                            onClick={() => setSelectedSymbol(m.symbol)}
+                            className={`w-full flex items-center justify-between py-1.5 px-2 rounded text-xs cursor-pointer transition-colors ${
+                              isSelected ? 'bg-[#1a2944] text-white' : 'hover:bg-[#141f34] text-slate-200'
+                            }`}
+                          >
+                            <span className="font-semibold">{m.symbol}</span>
+                            <span className="font-mono-num text-slate-300">
+                              {m.bid > 0 ? formatSymbolPrice(m.symbol, m.bid) : '—'}
+                            </span>
+                            <span
+                              className={`font-semibold ${
+                                m.tradable === false
+                                  ? 'text-rose-400'
+                                  : isBull
+                                  ? 'text-emerald-400'
+                                  : isBear
+                                  ? 'text-rose-400'
+                                  : 'text-amber-400'
+                              }`}
+                            >
+                              {m.tradable === false ? availability.shortLabel : m.bias}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  <section className="xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col">
+                    <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#1c283e]">
                       <div className="flex items-center gap-2">
                         <Briefcase className="w-4 h-4 text-emerald-400" />
                         <h2 className="text-[13px] font-semibold text-white">
@@ -5306,143 +5431,85 @@ export function App() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => setActiveTab('open-trades')}
-                        className="text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer transition-colors"
+                        onClick={() => setActiveTab('recovery')}
+                        className="text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer"
                       >
-                        View All →
+                        Manage →
                       </button>
                     </div>
-
                     {openTrades.length === 0 ? (
                       <div className="py-6 text-center text-xs text-slate-400">
-                        No open trades. Click <strong className="text-emerald-400">BUY</strong> or{' '}
-                        <strong className="text-rose-400">SELL</strong> above to open a position.
+                        No open trades right now.
                       </div>
                     ) : (
-                      <div className="overflow-x-auto max-h-[145px] overflow-y-auto">
-                        <table className="w-full text-left border-collapse text-xs">
-                          <thead>
-                            <tr className="text-slate-300 font-medium border-b border-[#253145]">
-                              <th className="py-1.5 px-2">#</th>
-                              <th className="py-1.5 px-2">Symbol</th>
-                              <th className="py-1.5 px-2">Type</th>
-                              <th className="py-1.5 px-2">Lots</th>
-                              <th className="py-1.5 px-2">Entry Price</th>
-                              <th className="py-1.5 px-2">SL</th>
-                              <th className="py-1.5 px-2">TP</th>
-                              <th className="py-1.5 px-2 text-right">Profit</th>
-                              <th className="py-1.5 px-2 text-right"></th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#1f293a] font-mono-num">
-                            {openTrades.map((t, index) => (
-                              <tr key={t.id} className="hover:bg-[#1d2638]/70 transition-colors">
-                                <td className="py-1.5 px-2 text-slate-300">{index + 1}</td>
-                                <td className="py-1.5 px-2 font-sans font-semibold text-white">
-                                  {t.symbol}
-                                </td>
-                                <td
-                                  className={`py-1.5 px-2 font-sans font-bold ${
-                                    t.type === 'BUY' ? 'text-emerald-400' : 'text-rose-400'
-                                  }`}
-                                >
-                                  {t.type}
-                                </td>
-                                <td className="py-1.5 px-2 text-slate-200">{t.lots.toFixed(2)}</td>
-                                <td className="py-1.5 px-2 text-slate-200">
-                                  {formatSymbolPrice(t.symbol, t.entryPrice)}
-                                </td>
-                                <td className="py-1.5 px-2 text-slate-300">
-                                  {t.sl > 0 ? formatSymbolPrice(t.symbol, t.sl) : '—'}
-                                </td>
-                                <td className="py-1.5 px-2 text-slate-300">
-                                  {t.tp > 0 ? formatSymbolPrice(t.symbol, t.tp) : '—'}
-                                </td>
-                                <td
-                                  className={`py-1.5 px-2 text-right font-semibold ${
-                                    t.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                                  }`}
-                                >
-                                  {t.profit >= 0 ? '+' : ''}
-                                  {t.profit.toFixed(2)}
-                                </td>
-                                <td className="py-1.5 px-1 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleCloseTrade(t.id)}
-                                    title="Close Trade"
-                                    className="p-1 rounded hover:bg-rose-600/80 text-slate-400 hover:text-white transition-colors cursor-pointer"
-                                  >
-                                    <X className="w-3.5 h-3.5" />
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                      <div className="overflow-y-auto max-h-[175px] divide-y divide-[#1a2438] text-xs font-mono-num">
+                        {openTrades.map((t) => (
+                          <div key={t.id} className="flex items-center justify-between py-1.5 px-1">
+                            <span className="font-sans font-semibold text-white">{t.symbol}</span>
+                            <span
+                              className={`font-sans font-bold ${
+                                t.type === 'BUY' ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {t.type} {t.lots.toFixed(2)}
+                            </span>
+                            <span
+                              className={`font-semibold ${
+                                t.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {t.profit >= 0 ? '+' : ''}
+                              {t.profit.toFixed(2)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCloseTrade(t.id)}
+                              title="Close Trade"
+                              className="p-1 rounded hover:bg-rose-600/80 text-slate-400 hover:text-white cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
                       </div>
                     )}
                   </section>
 
-                  <section className="xl:col-span-5 bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col">
-                    <div className="flex items-center justify-between pb-2 mb-1.5 border-b border-[#253145]">
+                  <section className="xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-3.5 flex flex-col">
+                    <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#1c283e]">
                       <div className="flex items-center gap-2">
                         <FileText className="w-4 h-4 text-slate-300" />
-                        <h2 className="text-[13px] font-semibold text-white">Trading Activity Log</h2>
+                        <h2 className="text-[13px] font-semibold text-white">Activity Log</h2>
                       </div>
                       <button
                         type="button"
                         onClick={() => setLogs([])}
-                        className="px-2.5 py-0.5 rounded bg-[#222d3f] hover:bg-[#2d3b52] border border-[#3a4a66] text-[11px] font-medium text-slate-200 cursor-pointer transition-colors"
+                        className="text-[11px] font-medium text-slate-400 hover:text-white cursor-pointer"
                       >
-                        Clear Log
+                        Clear
                       </button>
                     </div>
-
-                    <div className="flex flex-col gap-1.5 max-h-[145px] overflow-y-auto pr-1 text-xs">
+                    <div className="flex flex-col gap-1.5 max-h-[175px] overflow-y-auto text-xs">
                       {logs.length === 0 ? (
                         <div className="py-6 text-center text-slate-500">Activity log cleared.</div>
                       ) : (
-                        logs.map((entry) => (
+                        logs.slice(0, 12).map((entry) => (
                           <div key={entry.id} className="flex items-center gap-2 leading-snug">
-                            {entry.level === 'success' ? (
-                              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
-                            ) : entry.level === 'warning' ? (
-                              <span className="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0" />
-                            ) : entry.level === 'error' ? (
-                              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shrink-0" />
-                            ) : (
-                              <span className="w-2.5 h-2.5 rounded-full bg-sky-500 text-[8px] font-bold text-slate-950 flex items-center justify-center shrink-0">
-                                i
-                              </span>
-                            )}
-
-                            <span className="font-mono-num text-slate-300 whitespace-nowrap text-[11px]">
-                              {entry.timestamp}
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${
+                                entry.level === 'success'
+                                  ? 'bg-emerald-500'
+                                  : entry.level === 'warning'
+                                  ? 'bg-amber-400'
+                                  : entry.level === 'error'
+                                  ? 'bg-rose-500'
+                                  : 'bg-sky-500'
+                              }`}
+                            />
+                            <span className="font-mono-num text-slate-400 text-[11px] shrink-0">
+                              {entry.timestamp.split(' ')[1] || entry.timestamp}
                             </span>
-
-                            <span className="shrink-0">
-                              {entry.iconType === 'check' && (
-                                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                              )}
-                              {entry.iconType === 'search' && (
-                                <Search className="w-3.5 h-3.5 text-sky-400" />
-                              )}
-                              {entry.iconType === 'chart' && (
-                                <BarChart2 className="w-3.5 h-3.5 text-amber-400" />
-                              )}
-                              {entry.iconType === 'rocket' && (
-                                <Rocket className="w-3.5 h-3.5 text-rose-400" />
-                              )}
-                              {entry.iconType === 'stop' && (
-                                <OctagonAlert className="w-3.5 h-3.5 text-rose-400" />
-                              )}
-                              {entry.iconType === 'order' && (
-                                <Briefcase className="w-3.5 h-3.5 text-emerald-400" />
-                              )}
-                            </span>
-
-                            <span className="text-slate-100 truncate">{entry.message}</span>
+                            <span className="text-slate-200 truncate">{entry.message}</span>
                           </div>
                         ))
                       )}
@@ -5452,7 +5519,402 @@ export function App() {
               </div>
             )}
 
-            {activeTab === 'open-trades' && (
+            {activeTab === 'strategies' && (
+              <div className="flex flex-col gap-3.5">
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5">
+                  <section className="xl:col-span-4 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
+                      <div className="flex items-center gap-2">
+                        <BarChart2 className="w-4 h-4 text-sky-400" />
+                        <h2 className="text-sm font-semibold text-white">Strategy Configuration</h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('settings')}
+                        className="text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer"
+                      >
+                        Advanced Settings →
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-2.5 text-xs">
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Active Strategy</span>
+                        <select
+                          value={settings.strategy}
+                          onChange={(e) =>
+                            updateSetting('strategy', e.target.value as TradingStrategy)
+                          }
+                          className="w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                        >
+                          {(
+                            [
+                              'Confluence',
+                              'EMA Cross',
+                              'Breakout',
+                              'Scalping',
+                              'Pivot Engulfing',
+                              'Trend-Pullback Confluence',
+                            ] as TradingStrategy[]
+                          ).map((st) => (
+                            <option key={st} value={st}>
+                              {st}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Timeframe</span>
+                        <select
+                          value={effectiveChartTimeframe}
+                          onChange={(e) => handleChangeChartTimeframe(e.target.value as Timeframe)}
+                          className="w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                        >
+                          {availableChartTimeframes.map((tf) => (
+                            <option key={tf} value={tf}>
+                              {tf}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Risk Per Trade</span>
+                        <select
+                          value={settings.riskPerTrade}
+                          onChange={(e) => updateSetting('riskPerTrade', e.target.value)}
+                          className="w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                        >
+                          {['0.5%', '1%', '2%', '3%', '5%'].map((r) => (
+                            <option key={r} value={r}>
+                              {r}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Max Open Trades</span>
+                        <select
+                          value={settings.maxOpenTrades}
+                          onChange={(e) => updateSetting('maxOpenTrades', Number(e.target.value))}
+                          className="w-[185px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                        >
+                          {[2, 3, 5, 8, 10, 15].map((n) => (
+                            <option key={n} value={n}>
+                              {n}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="flex flex-col gap-2 pt-2.5 border-t border-[#1c283e]">
+                      {[
+                        { key: 'useTrendFilter' as const, label: 'Use Trend Filter (SMA/EMA)' },
+                        { key: 'useVolumeFilter' as const, label: 'Use Volume Filter' },
+                        { key: 'enableNewsFilter' as const, label: 'Enable News Filter' },
+                      ].map(({ key, label }) => {
+                        const checked = settings[key];
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => updateSetting(key, !checked)}
+                            className="flex items-center gap-2 text-left text-xs text-slate-200 hover:text-white cursor-pointer"
+                          >
+                            <span
+                              className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                                checked
+                                  ? 'bg-emerald-500 border-emerald-400 text-white'
+                                  : 'bg-[#0b1322] border-[#304364] text-transparent'
+                              }`}
+                            >
+                              <Check className="w-3 h-3 stroke-[3]" />
+                            </span>
+                            <span>{label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  <div className="xl:col-span-8 min-h-[340px]">
+                    <CandlestickChart
+                      market={activeMarket}
+                      markets={markets}
+                      timeframe={effectiveChartTimeframe}
+                      availableTimeframes={availableChartTimeframes}
+                      openTrades={openTrades}
+                      pivotEngulfingEvaluation={activePivotEvaluation}
+                      trendPullbackEvaluation={activeTrendPullbackEvaluation}
+                      onSelectSymbol={setSelectedSymbol}
+                      onChangeTimeframe={handleChangeChartTimeframe}
+                    />
+                  </div>
+                </div>
+
+                {settings.strategy === 'Trend-Pullback Confluence' && (
+                  <TrendPullbackDiagnosticsPanel
+                    markets={markets}
+                    config={trendPullback}
+                    openTrades={openTrades}
+                    maxOpenTrades={settings.maxOpenTrades}
+                    selectedSymbol={activeMarket.symbol}
+                    onSelectSymbol={setSelectedSymbol}
+                    bridgeServerTimeSec={bridgeServerTimeSec}
+                    bridgeUtcOffsetSec={bridgeUtcOffsetSec}
+                    accountBalance={liveAccount?.balance ?? simBalance}
+                    fallbackLots={manualLots}
+                    onDisableSessionRestriction={() => {
+                      updateTrendPullbackSetting('enableSessionFilter', false);
+                      appendLog(
+                        'Session hour restriction removed: trading allowed across all market-open hours',
+                        'info',
+                        'check'
+                      );
+                    }}
+                  />
+                )}
+
+                <section className="bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4">
+                  <div className="flex items-center justify-between pb-2.5 mb-2 border-b border-[#1c283e]">
+                    <h2 className="text-sm font-semibold text-white">
+                      Approved Instrument Scanner ({totalAvailableSymbols}/{APPROVED_INSTRUMENT_BASES.length})
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => void handleRefreshScanner()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#16233b] hover:bg-[#1e2f4f] text-xs font-medium text-emerald-300 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin' : ''}`} />
+                      <span>Scan Now</span>
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+                    {markets.map((m) => {
+                      const availability = classifyMarketAvailability(m);
+                      return (
+                        <div
+                          key={m.symbol}
+                          className={`p-3 rounded-lg border flex flex-col gap-1.5 ${
+                            m.symbol === activeMarket.symbol
+                              ? 'bg-[#17253e] border-sky-400/50'
+                              : 'bg-[#0c1424] border-[#1f2d47]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSymbol(m.symbol)}
+                              className="font-bold text-white hover:text-sky-300 cursor-pointer"
+                            >
+                              {m.symbol}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => toggleMarketEnabled(m.symbol)}
+                              className="text-[11px] font-semibold text-slate-300 hover:text-white cursor-pointer"
+                            >
+                              {m.enabled === false ? 'Off' : 'On'}
+                            </button>
+                          </div>
+                          <div className="flex items-center justify-between font-mono-num text-slate-300">
+                            <span>Bid {m.bid > 0 ? formatSymbolPrice(m.symbol, m.bid) : '—'}</span>
+                            <span>{m.confluenceScore}/9</span>
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            {m.tradable === false ? availability.detail : `${m.bias} · Spread ${m.spreadPips.toFixed(1)} pips`}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {activeTab === 'risk-control' && (
+              <div className="flex flex-col gap-3.5">
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
+                  <section className="bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
+                      <div className="flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                        <h2 className="text-sm font-semibold text-white">Equity Goal Protection</h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => updateKillSwitchSetting('enabled', !equityKillSwitch.enabled)}
+                        className={`px-2.5 py-0.5 rounded text-xs font-bold cursor-pointer ${
+                          equityKillSwitch.enabled
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                            : 'bg-slate-800 text-slate-400 border border-slate-700'
+                        }`}
+                      >
+                        {equityKillSwitch.enabled ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                    <div className="flex flex-col gap-2.5 text-xs">
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Goal Mode</span>
+                        <select
+                          value={equityKillSwitch.targetType}
+                          onChange={(e) =>
+                            updateKillSwitchSetting(
+                              'targetType',
+                              e.target.value as 'PROFIT_TARGET' | 'ACCOUNT_EQUITY'
+                            )
+                          }
+                          className="w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white"
+                        >
+                          <option value="PROFIT_TARGET">Profit Target</option>
+                          <option value="ACCOUNT_EQUITY">Equity Target</option>
+                        </select>
+                      </label>
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Target ({displayedAccount.currency})</span>
+                        <input
+                          type="number"
+                          min={0.01}
+                          step="any"
+                          value={equityKillSwitch.targetAmount}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val)) updateKillSwitchSetting('targetAmount', val);
+                          }}
+                          className="w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                        />
+                      </label>
+                      <div className="text-[11px] text-slate-400">
+                        {killSwitchEvaluation.statusMessage}
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
+                      <div className="flex items-center gap-2">
+                        <OctagonAlert className="w-4 h-4 text-rose-400" />
+                        <h2 className="text-sm font-semibold text-white">Emergency Equity Floor</h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateEmergencyEquityStop('enabled', !emergencyEquityStop.enabled)
+                        }
+                        className={`px-2.5 py-0.5 rounded text-xs font-bold cursor-pointer ${
+                          emergencyEquityStop.enabled
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                            : 'bg-slate-800 text-slate-400 border border-slate-700'
+                        }`}
+                      >
+                        {emergencyEquityStop.enabled ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                    <div className="flex flex-col gap-2.5 text-xs">
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Stop Below ({displayedAccount.currency})</span>
+                        <input
+                          type="number"
+                          min={0}
+                          step={10}
+                          value={emergencyEquityStop.stopBelowEquity}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val)) {
+                              handleUpdateEmergencyEquityStop('stopBelowEquity', val);
+                            }
+                          }}
+                          className="w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Max Daily Loss</span>
+                        <select
+                          value={settings.maxDailyLoss}
+                          onChange={(e) => updateSetting('maxDailyLoss', e.target.value)}
+                          className="w-[155px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                        >
+                          {['-2%', '-5%', '-10%', '-15%'].map((l) => (
+                            <option key={l} value={l}>
+                              {l}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="text-[11px] text-slate-400">
+                        {emergencyEquityStopEvaluation.statusMessage}
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
+                      <div className="flex items-center gap-2">
+                        <Zap className="w-4 h-4 text-amber-400" />
+                        <h2 className="text-sm font-semibold text-white">Fast Profit &amp; SL/TP</h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('settings')}
+                        className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
+                      >
+                        Full Settings →
+                      </button>
+                    </div>
+                    <div className="flex flex-col gap-2 text-xs">
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Take Profit Pips</span>
+                        <input
+                          type="number"
+                          min={SL_TP_MIN_PIPS}
+                          max={SL_TP_MAX_PIPS}
+                          value={settings.takeProfitPips}
+                          onChange={(e) => updateSetting('takeProfitPips', Number(e.target.value))}
+                          className="w-[140px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">Stop Loss Pips</span>
+                        <input
+                          type="number"
+                          min={SL_TP_MIN_PIPS}
+                          max={SL_TP_MAX_PIPS}
+                          value={settings.stopLossPips}
+                          onChange={(e) => updateSetting('stopLossPips', Number(e.target.value))}
+                          className="w-[140px] bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateFastProfitSetting(
+                            'enableQuickTakeProfit',
+                            !fastProfitProtection.enableQuickTakeProfit
+                          )
+                        }
+                        className="flex items-center justify-between pt-1 text-left cursor-pointer"
+                      >
+                        <span className="text-slate-300">Quick Take Profit ({fastProfitProtection.quickProfitPips}p)</span>
+                        <span
+                          className={
+                            fastProfitProtection.enableQuickTakeProfit
+                              ? 'text-emerald-400 font-bold'
+                              : 'text-slate-500'
+                          }
+                        >
+                          {fastProfitProtection.enableQuickTakeProfit ? 'ON' : 'OFF'}
+                        </span>
+                      </button>
+                    </div>
+                  </section>
+                </div>
+              </div>
+            )}
+
+            {(activeTab === 'recovery' || activeTab === 'open-trades') && (
               <OpenTradesView
                 dataSourceMode={dataSourceMode}
                 openTrades={openTrades}
@@ -5625,62 +6087,47 @@ export function App() {
           </main>
         </div>
 
-        {/* Bottom Status Footer Bar */}
-        <footer className="h-[38px] px-3.5 bg-gradient-to-b from-[#171f2d] to-[#0f1520] border-t border-[#28354a] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+        {/* Bottom Status Footer Bar (desktop) */}
+        <footer className="hidden md:flex h-[36px] px-4 bg-gradient-to-b from-[#0d1627] to-[#080f1c] border-t border-[#1d2b44] flex-wrap items-center justify-between gap-3 text-xs shrink-0">
           <div className="flex items-center gap-3 whitespace-nowrap">
-            <div className="flex items-center gap-1.5">
-              <BarChart2 className={`w-4 h-4 ${isLiveConnected ? 'text-emerald-400' : 'text-amber-400'}`} />
-              <span className="text-slate-300">
-                MT5 Bridge:{' '}
-                <strong className={isLiveConnected ? 'text-emerald-400' : 'text-amber-300'}>
-                  {isLiveConnected ? 'Active' : 'Simulation Fallback'}
-                </strong>
-              </span>
-            </div>
-            <span className="text-slate-600">|</span>
-            <span className="text-slate-200 font-mono-num">
-              Account: {displayedAccount.login} ({displayedAccount.tradeMode})
-            </span>
-          </div>
-
-          <div className="hidden md:flex items-center gap-3 whitespace-nowrap">
-            <div className="flex items-center gap-1.5">
-              <Activity className={`w-4 h-4 ${scannerEnabled ? 'text-emerald-400' : 'text-slate-500'}`} />
-              <span className="text-slate-300">
-                Scanner:{' '}
-                <strong className={scannerEnabled ? 'text-emerald-400' : 'text-slate-400'}>
-                  {scannerEnabled ? 'Active' : 'Paused'}
-                </strong>
-              </span>
-            </div>
-            <span className="text-slate-600">|</span>
-            <span className="text-slate-300">
-              Auto-Trade:{' '}
-              <strong
-                className={
+            <div className="flex items-center gap-2">
+              <CheckCircle2
+                className={`w-4 h-4 shrink-0 ${
                   emergencyStopped
                     ? 'text-rose-400'
                     : autoTrade
-                    ? 'text-emerald-400'
-                    : 'text-amber-300'
-                }
-              >
-                {emergencyStopped ? 'Halted' : autoTrade ? 'Running' : 'Armed'}
-              </strong>
+                    ? 'text-[#22e066]'
+                    : 'text-amber-400'
+                }`}
+              />
+              <span className="font-medium text-white">
+                {emergencyStopped
+                  ? 'Emergency Stopped'
+                  : autoTrade
+                  ? 'Bot Running...'
+                  : 'Bot Standby'}
+              </span>
+            </div>
+            <span className="text-slate-600">|</span>
+            <span className="text-slate-300 font-mono-num">
+              Next Check: 00:00:{String(nextCheckSec).padStart(2, '0')}
             </span>
           </div>
 
           <div className="flex items-center gap-3 whitespace-nowrap">
-            <div className="flex items-center gap-1.5 text-slate-300 font-mono-num">
-              <Clock className="w-3.5 h-3.5 text-slate-400" />
-              <span>{clockText}</span>
-            </div>
-            <div className="flex items-center gap-1.5 pl-2 border-l border-[#2a364b]">
-              <PlatformMark className="w-6 h-4" />
-              <span className="font-bold text-amber-400 tracking-tight text-sm">
-                {isLiveConnected && displayedAccount.company ? displayedAccount.company : 'Universal MT5'}
+            <div className="flex items-center gap-2">
+              <BarChart2
+                className={`w-4 h-4 ${isLiveConnected ? 'text-[#22e066]' : 'text-amber-400'}`}
+              />
+              <span className="text-slate-300">
+                MT5 Bridge:{' '}
+                <strong className={isLiveConnected ? 'text-[#22e066]' : 'text-amber-300'}>
+                  {isLiveConnected ? 'Online' : 'Offline (Sim)'}
+                </strong>
               </span>
             </div>
+            <span className="text-slate-600">|</span>
+            <span className="text-slate-300 font-mono-num">Port: 18765</span>
           </div>
         </footer>
       </div>
@@ -5786,6 +6233,30 @@ export function App() {
           </div>
         </div>
       )}
+      {/* Mobile Bottom Navigation Bar */}
+      <MobileBottomNav
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onOpenMobileApp={() => setMobileModalOpen(true)}
+        activeRecoveryCount={activeRecoveryCount}
+        openTradeCount={openTrades.length}
+      />
+
+      {/* Offline Status Indicator */}
+      {!isOnline && (
+        <div className="fixed bottom-20 md:bottom-11 left-3 z-40 px-3 py-1.5 rounded-lg bg-amber-600/95 text-white text-xs font-medium shadow-lg">
+          Offline Mode · Using cached UI &amp; Simulated Preview
+        </div>
+      )}
+
+      {/* Mobile Phone & Android APK Download Modal */}
+      <MobileAppModal
+        open={mobileModalOpen}
+        onClose={() => setMobileModalOpen(false)}
+        onRemoteServerUpdated={() => {
+          void syncFromLiveBridge();
+        }}
+      />
     </div>
   );
 }

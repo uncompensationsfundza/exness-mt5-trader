@@ -1,4 +1,5 @@
 import { HedgeBasket } from '../types/trading';
+import { getApiUrl } from './apiConfig';
 
 const FALLBACK_BASKETS_STORAGE_KEY = 'exness_mt5_trader_hedge_baskets_v1';
 
@@ -26,7 +27,7 @@ function writeBrowserBaskets(baskets: HedgeBasket[]): void {
 
 export async function loadPersistedHedgeBasketsClient(): Promise<HedgeBasket[]> {
   try {
-    const res = await fetch('/api/hedge-baskets', {
+    const res = await fetch(getApiUrl('/api/hedge-baskets'), {
       method: 'GET',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
@@ -48,7 +49,7 @@ export async function loadPersistedHedgeBasketsClient(): Promise<HedgeBasket[]> 
 export async function savePersistedHedgeBasketsClient(baskets: HedgeBasket[]): Promise<void> {
   writeBrowserBaskets(baskets);
   try {
-    await fetch('/api/hedge-baskets', {
+    await fetch(getApiUrl('/api/hedge-baskets'), {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',

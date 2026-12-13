@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#162542" />
+      <stop offset="55%" stop-color="#0D172B" />
+      <stop offset="100%" stop-color="#070D19" />
+    </linearGradient>
+    <linearGradient id="bezel" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A" />
+      <stop offset="38%" stop-color="#F59E0B" />
+      <stop offset="70%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#10B981" />
+    </linearGradient>
+    <linearGradient id="pulse" x1="14" y1="45" x2="51" y2="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="52%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#FFFFFF" />
+    </linearGradient>
+  </defs>
+  <path d="M21 5.5H43L58.5 21V43L43 58.5H21L5.5 43V21L21 5.5Z" fill="url(#bg)" stroke="url(#bezel)" stroke-width="2.6" stroke-linejoin="round" />
+  <line x1="20" y1="24" x2="20" y2="46" stroke="#7DD3FC" stroke-width="2" stroke-linecap="round" />
+  <rect x="17.2" y="29" width="5.6" height="12.5" rx="1.6" fill="#0EA5E9" />
+  <line x1="32" y1="19" x2="32" y2="45" stroke="#6EE7B7" stroke-width="2" stroke-linecap="round" />
+  <rect x="29.2" y="23.5" width="5.6" height="15" rx="1.6" fill="#10B981" />
+  <line x1="44" y1="14.5" x2="44" y2="40" stroke="#FDE047" stroke-width="2" stroke-linecap="round" />
+  <rect x="41.2" y="18.5" width="5.6" height="14.5" rx="1.6" fill="#FBBF24" />
+  <path d="M13.5 44.5L24.5 34.5L32.5 38L49.5 18.5" stroke="url(#pulse)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M42.5 18.2L50.2 17.8L49.6 25.4" stroke="#FEF08A" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

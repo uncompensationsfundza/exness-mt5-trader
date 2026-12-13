@@ -1,4 +1,12 @@
-export type NavTab = 'dashboard' | 'open-trades' | 'settings' | 'logs' | 'about';
+export type NavTab =
+  | 'dashboard'
+  | 'strategies'
+  | 'recovery'
+  | 'risk-control'
+  | 'open-trades'
+  | 'settings'
+  | 'logs'
+  | 'about';
 
 export type OrderSide = 'BUY' | 'SELL';
 

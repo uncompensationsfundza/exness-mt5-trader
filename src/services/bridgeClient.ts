@@ -13,6 +13,7 @@ import {
   Timeframe,
 } from '../types/trading';
 import { resolveSymbolPipSize } from './riskProtection';
+import { getApiUrl } from './apiConfig';
 
 export interface BridgeOrderRequest {
   symbol: string;
@@ -59,7 +60,7 @@ export class MT5BridgeClient {
       ...(init?.headers as Record<string, string> | undefined),
     };
 
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    const res = await fetch(getApiUrl(`${this.baseUrl}${path}`), {
       ...init,
       cache: 'no-store',
       headers,

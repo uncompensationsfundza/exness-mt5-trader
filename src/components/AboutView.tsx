@@ -1,16 +1,16 @@
 import React from 'react';
 import { Activity, Cpu, Globe, Shield, Zap } from 'lucide-react';
-import { PlatformMark } from './ExnessLogo';
+import { UniversalBotMark } from './ExnessLogo';
 
 export const AboutView: React.FC = () => {
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
       <div className="bg-gradient-to-b from-[#1a2230] to-[#131a25] border border-[#2a364b] rounded-md p-5 flex flex-col gap-4">
-        <div className="flex items-center gap-3">
-          <PlatformMark className="w-11 h-8" />
+        <div className="flex items-center gap-3.5">
+          <UniversalBotMark className="w-13 h-13 shrink-0 drop-shadow-[0_4px_12px_rgba(251,191,36,0.16)]" />
           <div>
-            <h2 className="text-lg font-bold text-white italic">MT5 Multi-Broker Trader</h2>
-            <p className="text-xs text-slate-400">Universal • Automatic • Multi-Broker</p>
+            <h2 className="text-lg font-bold text-white">MT5 Multi-Broker Trader</h2>
+            <p className="text-xs text-slate-400">Universal · Automatic · Multi-Broker</p>
           </div>
         </div>
         <p className="text-xs leading-relaxed text-slate-300">

@@ -1,10 +1,11 @@
 import { RecoveryBasket } from '../types/trading';
+import { getApiUrl } from './apiConfig';
 
 const FALLBACK_KEY = 'exness_mt5_trader_recovery_baskets_v1';
 
 export async function loadPersistedRecoveryBasketsClient(): Promise<RecoveryBasket[]> {
   try {
-    const res = await fetch('/api/recovery-baskets', {
+    const res = await fetch(getApiUrl('/api/recovery-baskets'), {
       method: 'GET',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
@@ -52,7 +53,7 @@ export async function savePersistedRecoveryBasketsClient(
   }
 
   try {
-    await fetch('/api/recovery-baskets', {
+    await fetch(getApiUrl('/api/recovery-baskets'), {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',

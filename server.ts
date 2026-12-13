@@ -19,7 +19,10 @@ import {
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.DESKTOP_HOST || '127.0.0.1';
+const HOST =
+  process.env.MOBILE_LAN_ACCESS === '1'
+    ? '0.0.0.0'
+    : process.env.DESKTOP_HOST || '127.0.0.1';
 const BRIDGE_PORT = Number(process.env.MT5_BRIDGE_PORT || 18765);
 const BRIDGE_ORIGIN = `http://127.0.0.1:${BRIDGE_PORT}`;
 
@@ -113,6 +116,65 @@ const distReady = fs.existsSync(indexHtmlPath);
 
 app.use(express.json({ limit: '1mb' }));
 
+// Allow mobile browsers and Capacitor Android WebView origins to access /api/* cleanly
+app.use((req, res, next) => {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  const isAllowedMobileOrigin =
+    origin === 'capacitor://localhost' ||
+    origin === 'http://localhost' ||
+    origin === 'https://localhost' ||
+    /^https?:\/\/(127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/i.test(
+      origin
+    );
+  if (isAllowedMobileOrigin && origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
+function getLocalLanUrls(): string[] {
+  const urls: string[] = [];
+  try {
+    const nets = os.networkInterfaces();
+    for (const entries of Object.values(nets)) {
+      if (!entries) continue;
+      for (const info of entries) {
+        if (info.family === 'IPv4' && !info.internal && info.address) {
+          urls.push(`http://${info.address}:${PORT}`);
+        }
+      }
+    }
+  } catch {
+    // ignore network interface lookup failures
+  }
+  return urls;
+}
+
+function findPackagedApkPath(): string | null {
+  const candidates = [
+    path.join(appRoot, 'dist-installer', 'MT5-Multi-Broker-Trader-1.0.0.apk'),
+    path.join(appRoot, 'public', 'downloads', 'MT5-Multi-Broker-Trader-1.0.0.apk'),
+    path.join(process.cwd(), 'dist-installer', 'MT5-Multi-Broker-Trader-1.0.0.apk'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore stat failure
+    }
+  }
+  return null;
+}
+
 // Local dashboard server readiness endpoint (port 3000)
 app.get('/health', (_req, res) => {
   res.status(distReady ? 200 : 503).json({
@@ -125,6 +187,44 @@ app.get('/health', (_req, res) => {
     distReady,
     settingsPath: getSettingsFilePath(),
   });
+});
+
+app.get('/api/mobile/info', (_req, res) => {
+  const apkPath = findPackagedApkPath();
+  let apkSizeBytes = 0;
+  if (apkPath) {
+    try {
+      apkSizeBytes = fs.statSync(apkPath).size;
+    } catch {
+      apkSizeBytes = 0;
+    }
+  }
+  res.status(200).json({
+    ok: true,
+    apkAvailable: Boolean(apkPath),
+    apkFilename: 'MT5-Multi-Broker-Trader-1.0.0.apk',
+    apkSizeBytes,
+    apkDownloadUrl: apkPath ? '/api/mobile/download-apk' : null,
+    androidProjectReady: fs.existsSync(path.join(appRoot, 'android', 'app', 'build.gradle')),
+    lanUrls: getLocalLanUrls(),
+    host: HOST,
+    port: PORT,
+  });
+});
+
+app.get('/api/mobile/download-apk', (_req, res) => {
+  const apkPath = findPackagedApkPath();
+  if (!apkPath) {
+    res.status(404).json({
+      ok: false,
+      error:
+        'Signed Android APK binary is not present on this host yet. Run the "Build Android APK" GitHub Actions workflow or npm run android:apk on an Android SDK machine to generate MT5-Multi-Broker-Trader-1.0.0.apk.',
+    });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+  res.setHeader('Content-Disposition', 'attachment; filename="MT5-Multi-Broker-Trader-1.0.0.apk"');
+  res.sendFile(apkPath);
 });
 
 // Persistent user settings stored in %LOCALAPPDATA%\ExnessMT5Trader\settings.json

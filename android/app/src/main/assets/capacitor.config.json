@@ -1,0 +1,13 @@
+{
+	"appId": "com.mt5multibroker.trader",
+	"appName": "MT5 Multi-Broker Trader",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "http",
+		"cleartext": true
+	},
+	"android": {
+		"allowMixedContent": true,
+		"backgroundColor": "#070d18"
+	}
+}
