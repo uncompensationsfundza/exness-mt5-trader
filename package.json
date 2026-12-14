@@ -12,7 +12,8 @@
     "lint": "tsc --noEmit",
     "test:bridge": "python3 -m unittest discover -s tests -v",
     "android:sync": "npm run build && npx cap sync android",
-    "android:apk": "npm run android:sync && cd android && ./gradlew assembleDebug"
+    "android:apk": "npm run android:sync && cd android && ./gradlew assembleDebug",
+    "windows:installer": "powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-installer.ps1"
   },
   "dependencies": {
     "@capacitor/android": "^7.4.0",
