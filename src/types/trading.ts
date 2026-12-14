@@ -128,7 +128,6 @@ export interface OpenTrade {
   openedAt: string;
   openTimeSec?: number;
   openTimestampMs?: number;
-  magic?: number;
   comment?: string;
   source: 'AUTO' | 'MANUAL';
 }

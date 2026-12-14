@@ -22,6 +22,10 @@ import {
   validateImmediateHedgeConfig,
 } from '../src/services/immediateHedgeManager';
 import {
+  collectKnownBotTicketSets,
+  PersistedBotTradeRecord,
+} from '../src/services/botTradeRegistry';
+import {
   ClosedTrade,
   HedgeBasket,
   ImmediateHedgeConfig,
@@ -1019,7 +1023,7 @@ test('Scenario 12: Restart / crash recovery from MT5 comments, orphan hedge prot
   }
 });
 
-test('Scenario 13 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XAUUSDm, repairs stale originalSide, and excludes external EA magic', () => {
+test('Scenario 13 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XAUUSDm, identifies bot/hedge positions via tickets/baskets/comments without Magic Numbers, and excludes manual/third-party EA trades', () => {
   const cfg = makeEnabledConfig({ observationSeconds: 5, hedgeRatio: 0.5 });
   const nowMs = 1_760_000_200_000;
 
@@ -1110,8 +1114,108 @@ test('Scenario 13 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XA
     assert.equal(evalRes.decisions[0].basket.originalSide, c.origSide);
   }
 
-  // External EA with non-zero magic must never be managed even if it has a matching AUTO comment
-  const spoofedExternalEa: OpenTrade = {
+  // Persisted bot trade record + basket ID recovers both original & hedge leg even if broker clears comments
+  const persistedRecords: PersistedBotTradeRecord[] = [
+    {
+      ticket: 8801,
+      symbol: 'EURUSDm',
+      side: 'BUY',
+      role: 'AUTO',
+      comment: BOT_AUTO_COMMENT,
+      openedAt: '2026-12-14T10:00:00Z',
+    },
+    {
+      ticket: 8802,
+      symbol: 'EURUSDm',
+      side: 'SELL',
+      role: 'HEDGE',
+      originalTicket: 8801,
+      basketId: 'basket-8801',
+      comment: buildHedgeOrderComment(8801),
+      openedAt: '2026-12-14T10:01:00Z',
+    },
+  ];
+  const knownSets = collectKnownBotTicketSets({ persistedRecords });
+  assert.equal(knownSets.autoOriginalTickets.has(8801), true);
+  assert.equal(knownSets.hedgeLegTickets.has(8802), true);
+
+  const trackedBotOrigNoComment: OpenTrade = {
+    id: 8801,
+    symbol: 'EURUSDm',
+    type: 'BUY',
+    lots: 0.1,
+    entryPrice: 1.102,
+    sl: 0,
+    tp: 0,
+    profit: -20,
+    openedAt: '10:00:00',
+    openTimestampMs: nowMs - 15_000,
+    comment: '',
+    source: 'MANUAL', // e.g., broker cleared comment on restart
+  };
+  const trackedHedgeLegNoComment: OpenTrade = {
+    id: 8802,
+    symbol: 'EURUSDm',
+    type: 'SELL',
+    lots: 0.05,
+    entryPrice: 1.100,
+    sl: 0,
+    tp: 0,
+    profit: 5,
+    openedAt: '10:01:00',
+    openTimestampMs: nowMs - 5_000,
+    comment: '',
+    source: 'AUTO',
+  };
+  assert.equal(isEligibleBotOriginalTrade(trackedBotOrigNoComment, [], knownSets.autoOriginalTickets), true);
+
+  const recoveredBaskets = reconcileHedgeBaskets({
+    existingBaskets: [],
+    openTrades: [trackedBotOrigNoComment, trackedHedgeLegNoComment],
+    closedTrades: [],
+    markets: [EURUSD_MKT],
+    config: cfg,
+    dataSourceMode: 'LIVE_MT5',
+    persistedBotRecords: persistedRecords,
+  });
+  assert.equal(recoveredBaskets.length, 1);
+  assert.equal(recoveredBaskets[0].basketId, 'basket-8801');
+  assert.equal(recoveredBaskets[0].originalTicket, 8801);
+  assert.equal(recoveredBaskets[0].originalSide, 'BUY');
+  assert.equal(recoveredBaskets[0].hedges.length, 1);
+  assert.equal(recoveredBaskets[0].hedges[0].ticket, 8802);
+  assert.equal(recoveredBaskets[0].hedges[0].side, 'SELL');
+
+  // Unrelated manual trades & third-party EA positions must NEVER be managed
+  const unrelatedManualBlank: OpenTrade = {
+    id: 8997,
+    symbol: 'EURUSDm',
+    type: 'BUY',
+    lots: 0.1,
+    entryPrice: 1.102,
+    sl: 0,
+    tp: 0,
+    profit: -20,
+    openedAt: '10:00:00',
+    openTimestampMs: nowMs - 15_000,
+    comment: '',
+    source: 'MANUAL',
+  };
+  const thirdPartyEaNamed: OpenTrade = {
+    id: 8998,
+    symbol: 'EURUSDm',
+    type: 'BUY',
+    lots: 0.1,
+    entryPrice: 1.102,
+    sl: 0,
+    tp: 0,
+    profit: -20,
+    openedAt: '10:00:00',
+    openTimestampMs: nowMs - 15_000,
+    comment: 'GridMasterEA-v4',
+    source: 'AUTO',
+  };
+  const thirdPartyEaBlankAuto: OpenTrade = {
     id: 8999,
     symbol: 'EURUSDm',
     type: 'BUY',
@@ -1122,10 +1226,11 @@ test('Scenario 13 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XA
     profit: -20,
     openedAt: '10:00:00',
     openTimestampMs: nowMs - 15_000,
-    magic: 777123,
-    comment: BOT_AUTO_COMMENT,
+    comment: '',
     source: 'AUTO',
   };
-  assert.equal(isEligibleBotOriginalTrade(spoofedExternalEa, []), false);
+  assert.equal(isEligibleBotOriginalTrade(unrelatedManualBlank, recoveredBaskets, knownSets.autoOriginalTickets), false);
+  assert.equal(isEligibleBotOriginalTrade(thirdPartyEaNamed, recoveredBaskets, knownSets.autoOriginalTickets), false);
+  assert.equal(isEligibleBotOriginalTrade(thirdPartyEaBlankAuto, recoveredBaskets, knownSets.autoOriginalTickets), false);
 });
 

@@ -33,6 +33,7 @@ import {
   computeSymbolSpreadPoints,
   resolveEffectiveMaxSpreadPoints,
 } from './trendPullbackStrategy';
+import type { PersistedBotTradeRecord } from './botTradeRegistry';
 
 export const RECOVERY_MIN_TRADES_PER_BATCH = 2;
 export const RECOVERY_MAX_TRADES_PER_BATCH = 10;
@@ -415,18 +416,18 @@ export function parseRecoveryOrderComment(
 }
 
 /**
- * Only eligible original trades opened by this bot (and never hedge legs, recovery legs,
- * or positions already claimed by Immediate Hedge Management) can start a Recovery Basket.
+ * Only eligible original trades opened by this bot (verified by bot AUTO order comment,
+ * persisted bot ticket record, or active recovery basket originalTicket+basketId — or manual
+ * app/terminal trades ONLY when includeManualTrades is explicitly enabled) can start Recovery.
+ * Never manages hedge legs, recovery legs, or unrelated third-party EA positions.
  */
 export function isEligibleRecoveryOriginalTrade(
   trade: OpenTrade,
   recoveryBaskets: RecoveryBasket[],
   hedgeBaskets: HedgeBasket[],
-  includeManualTrades: boolean
+  includeManualTrades: boolean,
+  persistedAutoTickets?: ReadonlySet<number>
 ): boolean {
-  if (typeof trade.magic === 'number' && trade.magic !== 0) {
-    return false;
-  }
   if (isHedgeOrderComment(trade.comment) || isRecoveryOrderComment(trade.comment)) {
     return false;
   }
@@ -446,27 +447,39 @@ export function isEligibleRecoveryOriginalTrade(
     }
   }
 
-  if (recoveryBaskets.some((rb) => rb.originalTicket === trade.id)) {
+  const trimmed = trade.comment !== undefined ? trade.comment.trim() : undefined;
+  if (trimmed !== undefined && trimmed.length > 0) {
+    const isAllowedBotOrManualComment =
+      isBotAutoComment(trimmed) || trimmed.startsWith(BOT_MANUAL_COMMENT);
+    if (!isAllowedBotOrManualComment) {
+      return false;
+    }
+  }
+
+  const hasPersistedRecoveryBasket = recoveryBaskets.some(
+    (rb) => Boolean(rb.basketId) && rb.originalTicket === trade.id
+  );
+  if (hasPersistedRecoveryBasket) {
     return true;
   }
 
+  if (persistedAutoTickets?.has(trade.id)) {
+    return !trimmed || isBotAutoComment(trimmed);
+  }
+
   if (trade.source === 'AUTO') {
-    if (trade.comment !== undefined) {
-      const trimmed = trade.comment.trim();
-      if (trimmed.length > 0 && !isBotAutoComment(trimmed)) {
-        return false;
-      }
+    if (trimmed !== undefined) {
       if (trimmed.length === 0) {
         return false;
       }
+      return isBotAutoComment(trimmed);
     }
     return true;
   }
 
   if (includeManualTrades && trade.source === 'MANUAL') {
-    const trimmed = (trade.comment || '').trim();
-    // Only manage manual trades placed via this application when includeManualTrades is enabled
-    return trimmed.length === 0 || trimmed.startsWith(BOT_MANUAL_COMMENT);
+    const manualComment = trimmed ?? '';
+    return manualComment.length === 0 || manualComment.startsWith(BOT_MANUAL_COMMENT);
   }
 
   return false;
@@ -518,6 +531,7 @@ export function reconcileRecoveryBaskets(params: {
   markets: MarketSymbol[];
   dataSourceMode: DataSourceMode;
   config: AutomaticRecoveryConfig;
+  persistedBotRecords?: PersistedBotTradeRecord[];
   nowIso?: string;
 }): RecoveryBasket[] {
   const {
@@ -527,6 +541,7 @@ export function reconcileRecoveryBaskets(params: {
     markets,
     dataSourceMode,
     config,
+    persistedBotRecords,
     nowIso = new Date().toISOString(),
   } = params;
 
@@ -538,6 +553,12 @@ export function reconcileRecoveryBaskets(params: {
   for (const c of closedTrades) {
     closedByTicket.set(c.id, c);
   }
+  const persistedRecoveryByTicket = new Map<number, PersistedBotTradeRecord>();
+  for (const rec of persistedBotRecords ?? []) {
+    if (rec.role === 'RECOVERY' && rec.originalTicket && rec.originalTicket > 0) {
+      persistedRecoveryByTicket.set(rec.ticket, rec);
+    }
+  }
 
   const basketMap = new Map<number, RecoveryBasket>();
   for (const b of existingBaskets) {
@@ -547,11 +568,13 @@ export function reconcileRecoveryBaskets(params: {
     });
   }
 
-  // Re-discover recovery legs from MT5 position comments after restart
+  // Re-discover recovery legs from MT5 position comments or persisted recovery ticket records after restart
   for (const t of openTrades) {
     const parsed = parseRecoveryOrderComment(t.comment);
-    if (!parsed) continue;
-    const { originalTicket, batchNumber } = parsed;
+    const persistedLeg = persistedRecoveryByTicket.get(t.id);
+    const originalTicket = parsed?.originalTicket ?? persistedLeg?.originalTicket ?? null;
+    const batchNumber = parsed?.batchNumber ?? 1;
+    if (!originalTicket) continue;
 
     let basket = basketMap.get(originalTicket);
     if (!basket) {
@@ -559,7 +582,7 @@ export function reconcileRecoveryBaskets(params: {
       const origClosed = closedByTicket.get(originalTicket);
       const base = resolveApprovedInstrumentBase(t.symbol) ?? t.symbol;
       basket = {
-        basketId: `recovery-${originalTicket}`,
+        basketId: persistedLeg?.basketId || `recovery-${originalTicket}`,
         dataSourceMode,
         symbol: origOpen?.symbol ?? origClosed?.symbol ?? t.symbol,
         canonicalBase: base,
@@ -715,6 +738,7 @@ export interface RecoveryEvaluationContext {
   hedgeBaskets: HedgeBasket[];
   nowMs: number;
   inFlightOriginals: Set<number>;
+  persistedAutoTickets?: ReadonlySet<number>;
   emergencyStopped: boolean;
 }
 
@@ -753,6 +777,7 @@ export function evaluateRecoveryCandidates(
     hedgeBaskets,
     nowMs,
     inFlightOriginals,
+    persistedAutoTickets,
     emergencyStopped,
   } = ctx;
 
@@ -782,7 +807,15 @@ export function evaluateRecoveryCandidates(
   }
 
   for (const trade of openTrades) {
-    if (!isEligibleRecoveryOriginalTrade(trade, baskets, hedgeBaskets, config.includeManualTrades)) {
+    if (
+      !isEligibleRecoveryOriginalTrade(
+        trade,
+        baskets,
+        hedgeBaskets,
+        config.includeManualTrades,
+        persistedAutoTickets
+      )
+    ) {
       continue;
     }
 

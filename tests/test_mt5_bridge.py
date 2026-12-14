@@ -1831,11 +1831,15 @@ class TestMT5Bridge(unittest.TestCase):
             self.assertEqual(mismatch_code, 502)
             self.assertIn("verified", mismatch_body["error"].lower())
 
-            # 4. External EA magic number is exposed in /api/mt5/positions
-            self.mock_mt5.positions[0].magic = 998877
+            # 4. /api/mt5/positions exposes ticket, type, and comment without requiring Magic Numbers
             code_p, pos_resp = self._req("/api/mt5/positions")
             self.assertEqual(code_p, 200)
-            self.assertEqual(pos_resp["positions"][0]["magic"], 998877)
+            self.assertGreaterEqual(len(pos_resp["positions"]), 1)
+            first_pos = pos_resp["positions"][0]
+            self.assertEqual(first_pos["ticket"], pre_buy_ticket)
+            self.assertEqual(first_pos["type"], "BUY")
+            self.assertEqual(first_pos["comment"], "ExnessMT5Trader-AUTO")
+            self.assertNotIn("magic", first_pos)
         finally:
             self.mock_mt5.order_send = orig_order_send  # type: ignore[method-assign]
             self.mock_mt5.positions.clear()

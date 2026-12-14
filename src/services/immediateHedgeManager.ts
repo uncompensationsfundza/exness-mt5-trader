@@ -22,6 +22,7 @@ import {
   computeSymbolSpreadPoints,
   resolveEffectiveMaxSpreadPoints,
 } from './trendPullbackStrategy';
+import type { PersistedBotTradeRecord } from './botTradeRegistry';
 
 export const OBSERVATION_MIN_SECONDS = 5;
 export const OBSERVATION_MAX_SECONDS = 10;
@@ -384,19 +385,15 @@ export function isRecoveryTaggedComment(comment?: string | null): boolean {
 }
 
 /**
- * Only positions opened automatically by THIS bot (AUTO comment, not MANUAL,
- * not a hedge or recovery leg, and not opened by an external EA/human) may be hedged.
+ * Only positions opened automatically by THIS bot (verified by AUTO order comment,
+ * persisted bot ticket record, or active hedge basket originalTicket+basketId — never MANUAL,
+ * hedge/recovery legs, or unrelated manual/third-party EA positions) may be hedged.
  */
 export function isEligibleBotOriginalTrade(
   trade: OpenTrade,
-  baskets: HedgeBasket[]
+  baskets: HedgeBasket[],
+  persistedAutoTickets?: ReadonlySet<number>
 ): boolean {
-  if (trade.source !== 'AUTO') {
-    return false;
-  }
-  if (typeof trade.magic === 'number' && trade.magic !== 0) {
-    return false;
-  }
   if (isHedgeOrderComment(trade.comment) || isRecoveryTaggedComment(trade.comment)) {
     return false;
   }
@@ -406,17 +403,32 @@ export function isEligibleBotOriginalTrade(
       return false;
     }
   }
-  // If MT5 comment is present, verify it explicitly belongs to this bot's AUTO entries
-  if (trade.comment !== undefined) {
-    const trimmed = trade.comment.trim();
-    if (trimmed.length > 0 && !isBotAutoComment(trimmed)) {
+
+  const trimmed = trade.comment !== undefined ? trade.comment.trim() : undefined;
+  if (trimmed !== undefined && trimmed.length > 0) {
+    // Reject explicit manual trades (ExnessMT5Trader-MANUAL) and any third-party EA comments
+    if (!isBotAutoComment(trimmed)) {
       return false;
     }
-    if (trimmed.length === 0) {
-      // Blank MT5 comment indicates manual or external order unless previously linked in baskets
-      return baskets.some((b) => b.originalTicket === trade.id);
-    }
   }
+
+  const hasPersistedBasketOrigin = baskets.some(
+    (b) =>
+      Boolean(b.basketId) &&
+      b.originalTicket === trade.id &&
+      !String(b.originalComment || '').trim().startsWith(BOT_MANUAL_COMMENT)
+  );
+  const isPersistedBotAuto = Boolean(persistedAutoTickets?.has(trade.id));
+
+  if (trimmed === '') {
+    // Blank MT5 comment: only allow if this ticket is tracked as our bot's original position
+    return hasPersistedBasketOrigin || isPersistedBotAuto;
+  }
+
+  if (trade.source !== 'AUTO') {
+    return hasPersistedBasketOrigin || isPersistedBotAuto;
+  }
+
   return true;
 }
 
@@ -564,6 +576,7 @@ export interface HedgeEvaluationContext {
   brokerServerTimeSec?: number;
   inFlightOriginals: Set<number>;
   activeRecoveryOriginals?: Set<number>;
+  persistedAutoTickets?: ReadonlySet<number>;
   emergencyStopped: boolean;
 }
 
@@ -618,6 +631,7 @@ export function reconcileHedgeBaskets(params: {
   markets: MarketSymbol[];
   config: ImmediateHedgeConfig;
   dataSourceMode: DataSourceMode;
+  persistedBotRecords?: PersistedBotTradeRecord[];
   nowIso?: string;
 }): HedgeBasket[] {
   const {
@@ -627,6 +641,7 @@ export function reconcileHedgeBaskets(params: {
     markets,
     config,
     dataSourceMode,
+    persistedBotRecords,
     nowIso = new Date().toISOString(),
   } = params;
 
@@ -638,6 +653,12 @@ export function reconcileHedgeBaskets(params: {
   for (const c of closedTrades) {
     closedByTicket.set(c.id, c);
   }
+  const persistedHedgeByTicket = new Map<number, PersistedBotTradeRecord>();
+  for (const rec of persistedBotRecords ?? []) {
+    if (rec.role === 'HEDGE' && rec.originalTicket && rec.originalTicket > 0) {
+      persistedHedgeByTicket.set(rec.ticket, rec);
+    }
+  }
 
   const basketMap = new Map<number, HedgeBasket>();
   for (const b of existingBaskets) {
@@ -647,10 +668,13 @@ export function reconcileHedgeBaskets(params: {
     });
   }
 
-  // Re-discover hedge legs from live MT5 comments (restart/crash recovery)
+  // Re-discover hedge legs from live MT5 comments or persisted hedge ticket records (restart/crash recovery)
   for (const t of openTrades) {
-    if (!isHedgeOrderComment(t.comment)) continue;
-    const origTicket = parseOriginalTicketFromHedgeComment(t.comment);
+    const persistedLeg = persistedHedgeByTicket.get(t.id);
+    const commentOrigTicket = isHedgeOrderComment(t.comment)
+      ? parseOriginalTicketFromHedgeComment(t.comment)
+      : null;
+    const origTicket = commentOrigTicket ?? persistedLeg?.originalTicket ?? null;
     if (!origTicket) continue;
 
     let basket = basketMap.get(origTicket);
@@ -660,7 +684,7 @@ export function reconcileHedgeBaskets(params: {
       const base = resolveApprovedInstrumentBase(t.symbol) ?? t.symbol;
       const oppositeOrigSide = getOppositeSide(t.type);
       basket = {
-        basketId: `basket-${origTicket}`,
+        basketId: persistedLeg?.basketId || `basket-${origTicket}`,
         dataSourceMode,
         symbol: origOpen?.symbol ?? origClosed?.symbol ?? t.symbol,
         canonicalBase: base,
@@ -829,6 +853,7 @@ export function evaluateImmediateHedgeCandidates(
     brokerServerTimeSec,
     inFlightOriginals,
     activeRecoveryOriginals,
+    persistedAutoTickets,
     emergencyStopped,
   } = ctx;
 
@@ -861,7 +886,7 @@ export function evaluateImmediateHedgeCandidates(
     if (activeRecoveryOriginals?.has(trade.id)) {
       continue;
     }
-    if (!isEligibleBotOriginalTrade(trade, baskets)) {
+    if (!isEligibleBotOriginalTrade(trade, baskets, persistedAutoTickets)) {
       continue;
     }
 

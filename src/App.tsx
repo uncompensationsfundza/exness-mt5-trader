@@ -145,6 +145,13 @@ import {
   loadPersistedRecoveryBasketsClient,
   savePersistedRecoveryBasketsClient,
 } from './services/recoveryBasketsClient';
+import {
+  collectKnownBotTicketSets,
+  loadPersistedBotTradeRecords,
+  PersistedBotTradeRecord,
+  savePersistedBotTradeRecords,
+  upsertPersistedBotTradeRecord,
+} from './services/botTradeRegistry';
 import { calculateCompliantLotSize, evaluateMarketStrategy } from './services/strategyEngine';
 import {
   AccountInfo,
@@ -406,6 +413,7 @@ export function App() {
   const hedgeBasketsRef = useRef<HedgeBasket[]>(hedgeBaskets);
   const automaticRecoveryRef = useRef<AutomaticRecoveryConfig>(automaticRecovery);
   const recoveryBasketsRef = useRef<RecoveryBasket[]>(recoveryBaskets);
+  const persistedBotTradesRef = useRef<PersistedBotTradeRecord[]>(loadPersistedBotTradeRecords());
   const pivotTrendCandlesRef = useRef<Record<string, Candle[]>>(pivotTrendCandles);
   const marketsRef = useRef<MarketSymbol[]>(markets);
   const openTradesRef = useRef<OpenTrade[]>(openTrades);
@@ -460,6 +468,19 @@ export function App() {
   realConfirmedRef.current = realConfirmed;
   bridgeConnectedRef.current = Boolean(bridgeStatus?.mt5Connected);
   simBalanceRef.current = simBalance;
+
+  const recordBotTrade = useCallback((record: PersistedBotTradeRecord) => {
+    const next = upsertPersistedBotTradeRecord(persistedBotTradesRef.current, record);
+    persistedBotTradesRef.current = savePersistedBotTradeRecords(next);
+  }, []);
+
+  const getKnownBotTicketSets = useCallback(() => {
+    return collectKnownBotTicketSets({
+      persistedRecords: persistedBotTradesRef.current,
+      hedgeBaskets: hedgeBasketsRef.current,
+      recoveryBaskets: recoveryBasketsRef.current,
+    });
+  }, []);
 
   const appendLog = useCallback(
     (
@@ -681,6 +702,7 @@ export function App() {
         return;
       }
 
+      const knownTickets = getKnownBotTicketSets();
       let nextBaskets = reconcileHedgeBaskets({
         existingBaskets: hedgeBasketsRef.current,
         openTrades: enrichedPositions,
@@ -688,6 +710,7 @@ export function App() {
         markets: params.liveMarkets,
         config: cfg,
         dataSourceMode: params.mode,
+        persistedBotRecords: persistedBotTradesRef.current,
         nowIso,
       });
 
@@ -812,6 +835,7 @@ export function App() {
           brokerServerTimeSec: params.serverTimeSec,
           inFlightOriginals: inFlightHedgeOriginalsRef.current,
           activeRecoveryOriginals,
+          persistedAutoTickets: knownTickets.autoOriginalTickets,
           emergencyStopped: emergencyStoppedRef.current,
         });
 
@@ -880,7 +904,7 @@ export function App() {
             if (params.mode === 'LIVE_MT5') {
               const client = bridgeClientRef.current;
               const [freshSnap, freshAcct, freshSymResp] = await Promise.all([
-                client.getPositionsSnapshot(),
+                client.getPositionsSnapshot(knownTickets),
                 client.getAccount(),
                 client.getSymbols(20, '', [orig.symbol]),
               ]);
@@ -937,6 +961,7 @@ export function App() {
                 nowMs: Date.now(),
                 brokerServerTimeSec: freshSnap.serverTime ?? params.serverTimeSec,
                 inFlightOriginals: new Set(),
+                persistedAutoTickets: knownTickets.autoOriginalTickets,
                 emergencyStopped: emergencyStoppedRef.current,
               });
               const recheckDecision = recheck.decisions.find(
@@ -985,6 +1010,16 @@ export function App() {
               const requestedLots = res.requested_lots ?? recheckDecision.hedgeLots;
               const isPartial = Boolean(res.partial_fill);
               positionFirstSeenMsRef.current.set(res.position_ticket, Date.now());
+              recordBotTrade({
+                ticket: res.position_ticket,
+                symbol: res.symbol,
+                side: res.side,
+                role: 'HEDGE',
+                originalTicket: freshOrig.id,
+                basketId: submittedBasket.basketId,
+                comment: res.position_comment || hedgeComment,
+                openedAt: new Date().toISOString(),
+              });
 
               const newLeg = {
                 ticket: res.position_ticket,
@@ -1077,6 +1112,16 @@ export function App() {
                 source: 'AUTO',
               };
               positionFirstSeenMsRef.current.set(hedgeTicketId, Date.now());
+              recordBotTrade({
+                ticket: hedgeTicketId,
+                symbol: simMarket.symbol,
+                side: simOppositeSide,
+                role: 'HEDGE',
+                originalTicket: simOrig.id,
+                basketId: submittedBasket.basketId,
+                comment: hedgeComment,
+                openedAt: new Date().toISOString(),
+              });
               setOpenTrades((prev) => [simHedgeTrade, ...prev]);
 
               const updatedHedges = [
@@ -1248,6 +1293,7 @@ export function App() {
         return;
       }
 
+      const knownTickets = getKnownBotTicketSets();
       const nextBaskets = reconcileRecoveryBaskets({
         existingBaskets: recoveryBasketsRef.current,
         openTrades: params.positions,
@@ -1255,6 +1301,7 @@ export function App() {
         markets: params.liveMarkets,
         dataSourceMode: params.mode,
         config: cfg,
+        persistedBotRecords: persistedBotTradesRef.current,
         nowIso,
       });
 
@@ -1380,6 +1427,7 @@ export function App() {
           hedgeBaskets: hedgeBasketsRef.current,
           nowMs,
           inFlightOriginals: inFlightRecoveryOriginalsRef.current,
+          persistedAutoTickets: knownTickets.autoOriginalTickets,
           emergencyStopped: emergencyStoppedRef.current,
         });
 
@@ -1448,7 +1496,7 @@ export function App() {
             if (params.mode === 'LIVE_MT5') {
               const client = bridgeClientRef.current;
               const [freshSnap, freshAcct, freshSymResp] = await Promise.all([
-                client.getPositionsSnapshot(),
+                client.getPositionsSnapshot(knownTickets),
                 client.getAccount(),
                 client.getSymbols(20, '', [orig.symbol]),
               ]);
@@ -1499,6 +1547,7 @@ export function App() {
                 hedgeBaskets: hedgeBasketsRef.current,
                 nowMs: Date.now(),
                 inFlightOriginals: new Set(),
+                persistedAutoTickets: knownTickets.autoOriginalTickets,
                 emergencyStopped: emergencyStoppedRef.current,
               });
               const recheckDecision = recheck.decisions.find((d) => d.originalTrade.id === orig.id);
@@ -1545,6 +1594,16 @@ export function App() {
                 const requestedLots = res.requested_lots ?? recheckDecision.lotsPerTrade;
                 const isPartial = Boolean(res.partial_fill);
                 positionFirstSeenMsRef.current.set(res.position_ticket, Date.now());
+                recordBotTrade({
+                  ticket: res.position_ticket,
+                  symbol: res.symbol,
+                  side: res.side,
+                  role: 'RECOVERY',
+                  originalTicket: freshOrig.id,
+                  basketId: submittedBasket.basketId,
+                  comment: res.position_comment || batchComment,
+                  openedAt: new Date().toISOString(),
+                });
 
                 openedBatchLegs.push({
                   ticket: res.position_ticket,
@@ -1646,6 +1705,16 @@ export function App() {
                   source: 'AUTO',
                 };
                 positionFirstSeenMsRef.current.set(legTicketId, Date.now());
+                recordBotTrade({
+                  ticket: legTicketId,
+                  symbol: simMarket.symbol,
+                  side: simOppositeSide,
+                  role: 'RECOVERY',
+                  originalTicket: simOrig.id,
+                  basketId: submittedBasket.basketId,
+                  comment: batchComment,
+                  openedAt: new Date().toISOString(),
+                });
                 simOpenedTrades.push(simLegTrade);
                 openedBatchLegs.push({
                   ticket: legTicketId,
@@ -1870,7 +1939,7 @@ export function App() {
         const [acct, symResp, posSnap, history] = await Promise.all([
           client.getAccount(),
           client.getSymbols(120, '', prioritySymbols),
-          client.getPositionsSnapshot(),
+          client.getPositionsSnapshot(getKnownBotTicketSets()),
           client.getHistory(7),
         ]);
         const positions = posSnap.positions;
@@ -2735,6 +2804,14 @@ export function App() {
             clientOrderId,
           });
           positionFirstSeenMsRef.current.set(res.position_ticket, Date.now());
+          recordBotTrade({
+            ticket: res.position_ticket,
+            symbol: res.symbol,
+            side: res.side,
+            role: source === 'MANUAL' ? 'MANUAL' : 'AUTO',
+            comment: res.position_comment || (source === 'MANUAL' ? BOT_MANUAL_COMMENT : BOT_AUTO_COMMENT),
+            openedAt: new Date().toISOString(),
+          });
           appendLog(
             `Verified ${res.side} #${res.position_ticket}: ${res.symbol} (${res.lots.toFixed(
               2
@@ -2821,6 +2898,14 @@ export function App() {
         source,
       };
       positionFirstSeenMsRef.current.set(newTrade.id, simOpenMs);
+      recordBotTrade({
+        ticket: newTrade.id,
+        symbol: market.symbol,
+        side,
+        role: source === 'MANUAL' ? 'MANUAL' : 'AUTO',
+        comment: newTrade.comment,
+        openedAt: new Date().toISOString(),
+      });
 
       setOpenTrades((prev) => [newTrade, ...prev]);
       appendLog(
@@ -4059,7 +4144,7 @@ export function App() {
             new Set(openTradesRef.current.map((t) => t.symbol).filter(Boolean))
           );
           const [posSnap, acct, symResp] = await Promise.all([
-            client.getPositionsSnapshot(),
+            client.getPositionsSnapshot(getKnownBotTicketSets()),
             client.getAccount(),
             openSyms.length > 0
               ? client.getSymbols(Math.max(30, openSyms.length), '', openSyms)

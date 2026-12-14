@@ -1467,7 +1467,6 @@ class MT5BridgeService:
                         "net_profit": round(raw_profit + raw_swap + raw_commission, 2),
                         "time": int(_attr(p, "time", 0)),
                         "time_msc": int(_attr(p, "time_msc", 0) or 0),
-                        "magic": int(_attr(p, "magic", 0) or 0),
                         "comment": str(_attr(p, "comment", "")),
                     }
                 )

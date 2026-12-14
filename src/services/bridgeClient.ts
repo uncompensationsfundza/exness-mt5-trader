@@ -278,12 +278,15 @@ export class MT5BridgeClient {
     return Array.isArray(raw.candles) ? raw.candles : [];
   }
 
-  async getPositionsSnapshot(): Promise<{ positions: OpenTrade[]; serverTime?: number }> {
+  async getPositionsSnapshot(knownBotIdentity?: {
+    allBotManagedTickets?: ReadonlySet<number>;
+  }): Promise<{ positions: OpenTrade[]; serverTime?: number }> {
     const raw = await this.request<{
       positions: Array<Record<string, unknown>>;
       server_time?: number;
     }>('/api/mt5/positions');
     const positions: OpenTrade[] = (Array.isArray(raw.positions) ? raw.positions : []).map((p) => {
+      const ticket = Number(p.ticket || 0);
       const profit = Number(p.profit || 0);
       const swap = Number(p.swap || 0);
       const commission = Number(p.commission || 0);
@@ -292,19 +295,23 @@ export class MT5BridgeClient {
           ? Number(p.net_profit)
           : Number((profit + swap + commission).toFixed(2));
       const commentStr = String(p.comment || '').trim();
-      const magic = p.magic !== undefined ? Number(p.magic || 0) : 0;
-      const isBotOrder =
-        magic === 0 &&
-        (commentStr.startsWith('ExnessMT5Trader-AUTO') ||
-          commentStr.startsWith('MT5Trader-AUTO') ||
-          commentStr.startsWith('MT5Trader-HEDGE') ||
-          commentStr.startsWith('ExnessMT5Trader-HEDGE') ||
-          commentStr.startsWith('MT5-REC-') ||
-          commentStr.startsWith('MT5Trader-REC-') ||
-          commentStr.startsWith('ExnessMT5Trader-REC'));
+      const hasBotComment =
+        commentStr.startsWith('ExnessMT5Trader-AUTO') ||
+        commentStr.startsWith('MT5Trader-AUTO') ||
+        commentStr.startsWith('MT5Trader-HEDGE') ||
+        commentStr.startsWith('ExnessMT5Trader-HEDGE') ||
+        commentStr.startsWith('MT5-HG-') ||
+        commentStr.startsWith('MT5-REC-') ||
+        commentStr.startsWith('MT5Trader-REC-') ||
+        commentStr.startsWith('ExnessMT5Trader-REC');
+      // Recognize tracked bot tickets when broker truncates/strips comments,
+      // while never overriding non-bot or explicit manual comments.
+      const isTrackedBotTicket =
+        commentStr.length === 0 && Boolean(knownBotIdentity?.allBotManagedTickets?.has(ticket));
+      const isBotOrder = hasBotComment || isTrackedBotTicket;
       const openTimeSec = p.time ? Number(p.time) : undefined;
       return {
-        id: Number(p.ticket || 0),
+        id: ticket,
         symbol: String(p.symbol || ''),
         type: p.type === 'SELL' ? 'SELL' : 'BUY',
         lots: Number(p.lots || 0),
@@ -318,7 +325,6 @@ export class MT5BridgeClient {
         netProfit,
         openedAt: openTimeSec ? new Date(openTimeSec * 1000).toLocaleString('en-GB') : '',
         openTimeSec,
-        magic,
         comment: commentStr,
         source: isBotOrder ? 'AUTO' : 'MANUAL',
       };

@@ -22,11 +22,16 @@ import {
 } from '../src/services/automaticRecoveryManager';
 import {
   BOT_AUTO_COMMENT,
+  BOT_MANUAL_COMMENT,
   buildHedgeOrderComment,
   createDefaultImmediateHedgeConfig,
   evaluateImmediateHedgeCandidates,
   isEligibleBotOriginalTrade,
 } from '../src/services/immediateHedgeManager';
+import {
+  collectKnownBotTicketSets,
+  PersistedBotTradeRecord,
+} from '../src/services/botTradeRegistry';
 import {
   AutomaticRecoveryConfig,
   HedgeBasket,
@@ -830,7 +835,83 @@ test('Scenario 7 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XAU
     }
   }
 
-  // Unrelated EA trades (comment or non-zero magic) & opted-out manual trades must never be managed
+  // Ticket/basket/comment/persisted-record identification (no Magic Numbers)
+  const persistedRecords: PersistedBotTradeRecord[] = [
+    {
+      ticket: 9401,
+      symbol: 'XAUUSDm',
+      side: 'SELL',
+      role: 'AUTO',
+      comment: BOT_AUTO_COMMENT,
+      openedAt: '2026-12-14T10:00:00Z',
+    },
+    {
+      ticket: 9402,
+      symbol: 'XAUUSDm',
+      side: 'BUY',
+      role: 'RECOVERY',
+      originalTicket: 9401,
+      basketId: 'recovery-9401',
+      comment: buildRecoveryOrderComment(9401, 1),
+      openedAt: '2026-12-14T10:02:00Z',
+    },
+  ];
+  const knownSets = collectKnownBotTicketSets({ persistedRecords });
+
+  const trackedOriginalNoComment: OpenTrade = {
+    id: 9401,
+    symbol: 'XAUUSDm',
+    type: 'SELL',
+    lots: 0.2,
+    entryPrice: 2648.0,
+    sl: 0,
+    tp: 0,
+    profit: -25.0,
+    openedAt: '10:00:00',
+    comment: '',
+    source: 'MANUAL', // e.g., broker cleared comment on restart
+  };
+  const trackedRecoveryLegNoComment: OpenTrade = {
+    id: 9402,
+    symbol: 'XAUUSDm',
+    type: 'BUY',
+    lots: 0.2,
+    entryPrice: 2650.2,
+    sl: 0,
+    tp: 0,
+    profit: 8.0,
+    openedAt: '10:02:00',
+    comment: '',
+    source: 'AUTO',
+  };
+  assert.equal(
+    isEligibleRecoveryOriginalTrade(
+      trackedOriginalNoComment,
+      [],
+      [],
+      false,
+      knownSets.autoOriginalTickets
+    ),
+    true
+  );
+  const reconciledFromRecords = reconcileRecoveryBaskets({
+    existingBaskets: [],
+    openTrades: [trackedOriginalNoComment, trackedRecoveryLegNoComment],
+    closedTrades: [],
+    markets: [XAUUSD_MKT],
+    dataSourceMode: 'LIVE_MT5',
+    config: triggerConfigs[0],
+    persistedBotRecords: persistedRecords,
+  });
+  assert.equal(reconciledFromRecords.length, 1);
+  assert.equal(reconciledFromRecords[0].basketId, 'recovery-9401');
+  assert.equal(reconciledFromRecords[0].originalTicket, 9401);
+  assert.equal(reconciledFromRecords[0].originalSide, 'SELL');
+  assert.equal(reconciledFromRecords[0].legs.length, 1);
+  assert.equal(reconciledFromRecords[0].legs[0].ticket, 9402);
+  assert.equal(reconciledFromRecords[0].legs[0].side, 'BUY');
+
+  // Unrelated EA trades (comment) & opted-out manual trades must never be managed
   const manualMt5Trade: OpenTrade = {
     id: 9501,
     symbol: 'EURUSDm',
@@ -841,12 +922,24 @@ test('Scenario 7 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XAU
     tp: 0,
     profit: -20,
     openedAt: '10:00:00',
-    magic: 0,
     comment: '',
     source: 'MANUAL',
   };
-  const externalEaEmptyComment: OpenTrade = {
+  const manualAppTrade: OpenTrade = {
     id: 9502,
+    symbol: 'EURUSDm',
+    type: 'SELL',
+    lots: 0.1,
+    entryPrice: 1.098,
+    sl: 0,
+    tp: 0,
+    profit: -20,
+    openedAt: '10:00:00',
+    comment: BOT_MANUAL_COMMENT,
+    source: 'MANUAL',
+  };
+  const externalEaManualTagged: OpenTrade = {
+    id: 9503,
     symbol: 'EURUSDm',
     type: 'BUY',
     lots: 0.1,
@@ -855,12 +948,11 @@ test('Scenario 7 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XAU
     tp: 0,
     profit: -20,
     openedAt: '10:00:00',
-    magic: 555001,
-    comment: '',
+    comment: 'ThirdPartyEA-Scalper',
     source: 'MANUAL',
   };
   const externalEaNamed: OpenTrade = {
-    id: 9503,
+    id: 9504,
     symbol: 'XAUUSDm',
     type: 'SELL',
     lots: 0.1,
@@ -869,14 +961,15 @@ test('Scenario 7 (Regression): Enforces BUY->SELL and SELL->BUY on EURUSDm & XAU
     tp: 0,
     profit: -25,
     openedAt: '10:00:00',
-    magic: 0,
     comment: 'GridMasterEA-v4',
     source: 'AUTO',
   };
 
-  assert.equal(isEligibleRecoveryOriginalTrade(manualMt5Trade, [], [], false), false);
-  assert.equal(isEligibleRecoveryOriginalTrade(manualMt5Trade, [], [], true), true);
-  assert.equal(isEligibleRecoveryOriginalTrade(externalEaEmptyComment, [], [], true), false);
-  assert.equal(isEligibleRecoveryOriginalTrade(externalEaNamed, [], [], true), false);
+  assert.equal(isEligibleRecoveryOriginalTrade(manualMt5Trade, [], [], false, knownSets.autoOriginalTickets), false);
+  assert.equal(isEligibleRecoveryOriginalTrade(manualAppTrade, [], [], false, knownSets.autoOriginalTickets), false);
+  assert.equal(isEligibleRecoveryOriginalTrade(manualMt5Trade, [], [], true, knownSets.autoOriginalTickets), true);
+  assert.equal(isEligibleRecoveryOriginalTrade(manualAppTrade, [], [], true, knownSets.autoOriginalTickets), true);
+  assert.equal(isEligibleRecoveryOriginalTrade(externalEaManualTagged, [], [], true, knownSets.autoOriginalTickets), false);
+  assert.equal(isEligibleRecoveryOriginalTrade(externalEaNamed, [], [], true, knownSets.autoOriginalTickets), false);
 });
 
