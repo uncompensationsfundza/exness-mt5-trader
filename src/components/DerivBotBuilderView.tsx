@@ -851,14 +851,24 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
                 className="w-full min-h-[44px] rounded-lg bg-[#0b1018] border border-[#2c3c56] hover:border-[#3c5275] px-3.5 py-2 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer disabled:opacity-60"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <span className="px-2 py-0.5 rounded bg-[#1a2538] border border-[#2e405d] text-xs font-bold text-white font-mono-num shrink-0">
-                    {selectedAsset?.symbol ?? config.symbol}
-                  </span>
+                  <div className="relative px-2 py-1 rounded bg-[#1a2538] border border-[#2e405d] flex items-center gap-1.5 shrink-0">
+                    <span className="text-xs font-bold text-white font-mono-num">
+                      {selectedAsset?.displayName.match(/(\d+)/)?.[1] ??
+                        selectedAsset?.symbol ??
+                        config.symbol}
+                    </span>
+                    {(selectedAsset?.isOneSecond ?? config.symbol.startsWith('1HZ')) && (
+                      <span className="px-1 py-0.2 rounded bg-[#ff444f] text-[9px] font-bold text-white leading-tight">
+                        1s
+                      </span>
+                    )}
+                  </div>
                   <div className="truncate">
                     <div className="text-sm font-semibold text-white truncate">
                       {selectedAsset?.displayName ?? config.symbol}
                     </div>
                     <div className="text-[11px] text-slate-400 truncate">
+                      {selectedAsset?.symbol ?? config.symbol} ·{' '}
                       {selectedAsset?.submarketDisplayName ?? 'Continuous Indices'}
                     </div>
                   </div>
@@ -894,12 +904,20 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
                         autoFocus
                         value={assetQuery}
                         onChange={(e) => setAssetQuery(e.target.value)}
-                        placeholder="Search Volatility Indices (e.g. 10, 75, 1HZ100V)..."
+                        placeholder="Search Volatility Indices (e.g. 15, 30, 90, 100, 1HZ15V)..."
                         className="w-full h-10 rounded-lg bg-[#141d2c] border border-[#2a3b55] pl-9 pr-3 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#ff444f]"
                       />
                     </div>
                   </div>
-                  <div role="listbox" className="max-h-64 overflow-y-auto divide-y divide-[#182233]">
+                  <div className="px-3.5 py-2 border-b border-[#ff444f]/60 bg-[#121a29] flex items-center justify-between">
+                    <span className="text-xs font-bold text-[#ff444f] tracking-wide">
+                      Continuous Indices
+                    </span>
+                    <span className="text-[10px] font-mono-num text-slate-400">
+                      {filteredAssets.length} available
+                    </span>
+                  </div>
+                  <div role="listbox" className="max-h-80 overflow-y-auto divide-y divide-[#182233]">
                     {filteredAssets.length === 0 ? (
                       <div className="px-4 py-6 text-center text-xs text-slate-400">
                         No Volatility Index matches "{assetQuery}"
@@ -907,6 +925,10 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
                     ) : (
                       filteredAssets.map((asset) => {
                         const selected = asset.symbol === config.symbol;
+                        const indexNumber =
+                          asset.displayName.match(/(\d+)/)?.[1] ??
+                          asset.symbol.match(/(\d+)/)?.[1] ??
+                          asset.symbol;
                         return (
                           <button
                             key={asset.symbol}
@@ -924,16 +946,25 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
                                 : 'hover:bg-[#141e2f] text-slate-200'
                             }`}
                           >
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <span className="text-xs font-bold font-mono-num text-slate-300 w-20 shrink-0">
-                                {asset.symbol}
-                              </span>
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div className="w-16 px-2 py-1 rounded bg-[#141e2e] border border-[#2a3b55] flex items-center justify-between gap-1 shrink-0">
+                                <span className="text-xs font-bold font-mono-num text-white">
+                                  {indexNumber}
+                                </span>
+                                {asset.isOneSecond ? (
+                                  <span className="px-1 rounded bg-[#ff444f] text-[9px] font-bold text-white leading-tight">
+                                    1s
+                                  </span>
+                                ) : (
+                                  <span className="text-[9px] font-mono-num text-slate-400">2s</span>
+                                )}
+                              </div>
                               <div className="truncate">
                                 <div className="text-xs font-semibold truncate">
                                   {asset.displayName}
                                 </div>
-                                <div className="text-[10px] text-slate-400 truncate">
-                                  {asset.submarketDisplayName}
+                                <div className="text-[10px] text-slate-400 font-mono-num truncate">
+                                  {asset.symbol} · {asset.submarketDisplayName}
                                   {asset.isTradingSuspended ? ' · Suspended' : ''}
                                 </div>
                               </div>

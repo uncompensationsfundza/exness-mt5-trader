@@ -15,6 +15,7 @@ import {
 import {
   canStartDerivExecution,
   evaluateContractsForResponse,
+  FALLBACK_VOLATILITY_INDEX_ASSETS,
   normalizeVolatilityAssets,
 } from '../src/services/derivApiClient';
 import type { DerivBotConfig, DerivContractCheckResult } from '../src/types/deriv';
@@ -292,6 +293,38 @@ describe('Deriv API Discovery, Contract Verification & Safety Gates', () => {
     assert.equal(assets[0].isOneSecond, true);
     assert.equal(assets[1].isOneSecond, false);
     assert.equal(assets[0].discoveredFromApi, true);
+
+    // Fallback catalog includes all Continuous (1s) & standard Volatility Indices in order
+    assert.deepEqual(
+      FALLBACK_VOLATILITY_INDEX_ASSETS.map((a) => a.symbol),
+      [
+        '1HZ10V',
+        '1HZ15V',
+        '1HZ25V',
+        '1HZ30V',
+        '1HZ50V',
+        '1HZ75V',
+        '1HZ90V',
+        '1HZ100V',
+        'R_10',
+        'R_25',
+        'R_50',
+        'R_75',
+        'R_100',
+      ]
+    );
+
+    const sortedApi = normalizeVolatilityAssets([
+      { symbol: 'R_10', display_name: 'Volatility 10 Index', market: 'synthetic_index', submarket: 'random_index' },
+      { symbol: '1HZ90V', display_name: 'Volatility 90 (1s) Index', market: 'synthetic_index', submarket: 'random_index' },
+      { symbol: '1HZ15V', display_name: 'Volatility 15 (1s) Index', market: 'synthetic_index', submarket: 'random_index' },
+      { symbol: '1HZ30V', display_name: 'Volatility 30 (1s) Index', market: 'synthetic_index', submarket: 'random_index' },
+      { symbol: '1HZ100V', display_name: 'Volatility 100 (1s) Index', market: 'synthetic_index', submarket: 'random_index' },
+    ]);
+    assert.deepEqual(
+      sortedApi.map((a) => a.symbol),
+      ['1HZ15V', '1HZ30V', '1HZ90V', '1HZ100V', 'R_10']
+    );
   });
 
   it('evaluates Accumulators growth rates & Options availability from contracts_for', () => {
