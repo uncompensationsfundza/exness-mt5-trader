@@ -1,10 +1,13 @@
 import {
   DerivBotConfig,
   DerivGrowthRate,
+  DerivOptionContractType,
+  DerivOptionDirectionMode,
   DerivRelevantField,
   DerivSessionState,
   DerivStrategyId,
   DerivStrategyTemplate,
+  DerivTickPoint,
   DerivTradeType,
 } from '../types/deriv';
 
@@ -276,6 +279,8 @@ export const DEFAULT_DERIV_BOT_CONFIG: DerivBotConfig = {
   sellCondition: 'TAKE_PROFIT',
   takeProfit: 2,
   optionContractType: 'CALL_PUT',
+  optionDirectionMode: 'TREND_FOLLOW',
+  optionDigitBarrier: 4,
   duration: 5,
   durationUnit: 't',
   accountMode: 'DEMO',
@@ -283,6 +288,30 @@ export const DEFAULT_DERIV_BOT_CONFIG: DerivBotConfig = {
   appId: '1089',
   apiToken: '',
 };
+
+export function getDefaultDirectionForOptionType(
+  optionType: DerivOptionContractType
+): DerivOptionDirectionMode {
+  if (optionType === 'EVEN_ODD') return 'EVEN';
+  if (optionType === 'OVER_UNDER') return 'OVER';
+  return 'TREND_FOLLOW';
+}
+
+export function normalizeOptionDirectionMode(
+  optionType: DerivOptionContractType,
+  mode?: DerivOptionDirectionMode
+): DerivOptionDirectionMode {
+  if (optionType === 'CALL_PUT') {
+    if (mode === 'RISE' || mode === 'FALL' || mode === 'TREND_FOLLOW') return mode;
+    return 'TREND_FOLLOW';
+  }
+  if (optionType === 'EVEN_ODD') {
+    if (mode === 'EVEN' || mode === 'ODD' || mode === 'ALTERNATE') return mode;
+    return 'EVEN';
+  }
+  if (mode === 'OVER' || mode === 'UNDER') return mode;
+  return 'OVER';
+}
 
 export function getStrategiesForTradeType(tradeType: DerivTradeType): DerivStrategyTemplate[] {
   return DERIV_STRATEGY_TEMPLATES.filter((template) => template.tradeType === tradeType);
@@ -470,6 +499,185 @@ export function advanceDerivSessionState(
   };
 }
 
+export interface OptionContractSelection {
+  contractType: 'CALL' | 'PUT' | 'DIGITEVEN' | 'DIGITODD' | 'DIGITOVER' | 'DIGITUNDER';
+  barrier?: string;
+}
+
+export function resolveOptionContractSelection(params: {
+  optionContractType: DerivOptionContractType;
+  optionDirectionMode?: DerivOptionDirectionMode;
+  optionDigitBarrier?: number;
+  recentTicks?: DerivTickPoint[];
+  tradeCount?: number;
+  supportedOptionTypes?: string[];
+}): OptionContractSelection {
+  const {
+    optionContractType,
+    optionDirectionMode,
+    optionDigitBarrier,
+    recentTicks = [],
+    tradeCount = 0,
+    supportedOptionTypes = [],
+  } = params;
+  const mode = normalizeOptionDirectionMode(optionContractType, optionDirectionMode);
+
+  if (optionContractType === 'EVEN_ODD') {
+    const contractType =
+      mode === 'ODD'
+        ? 'DIGITODD'
+        : mode === 'ALTERNATE'
+        ? tradeCount % 2 === 0
+          ? 'DIGITEVEN'
+          : 'DIGITODD'
+        : 'DIGITEVEN';
+    return { contractType };
+  }
+
+  if (optionContractType === 'OVER_UNDER') {
+    const contractType = mode === 'UNDER' ? 'DIGITUNDER' : 'DIGITOVER';
+    const rawDigit = Number.isInteger(optionDigitBarrier) ? Number(optionDigitBarrier) : 4;
+    const clampedDigit =
+      contractType === 'DIGITOVER'
+        ? Math.max(0, Math.min(8, rawDigit))
+        : Math.max(1, Math.min(9, rawDigit));
+    return {
+      contractType,
+      barrier: String(clampedDigit),
+    };
+  }
+
+  // Rise / Fall (CALL / PUT)
+  let picked: 'CALL' | 'PUT' = 'CALL';
+  if (mode === 'FALL') {
+    picked = 'PUT';
+  } else if (mode === 'RISE') {
+    picked = 'CALL';
+  } else if (recentTicks.length >= 2) {
+    const prevQuote = recentTicks[recentTicks.length - 2].quote;
+    const lastQuote = recentTicks[recentTicks.length - 1].quote;
+    picked = lastQuote >= prevQuote ? 'CALL' : 'PUT';
+  }
+
+  // Note: some symbols offer CALLE/PUTE ("Rise/Fall equal") or standard CALL/PUT.
+  if (
+    supportedOptionTypes.length > 0 &&
+    !supportedOptionTypes.includes(picked) &&
+    supportedOptionTypes.includes(`${picked}E`)
+  ) {
+    // Keep standard CALL/PUT if available; fallback handled in validation if neither is present
+    return { contractType: picked };
+  }
+
+  return { contractType: picked };
+}
+
+export interface DerivProposalPayloadResult {
+  supported: boolean;
+  reason?: string;
+  contractType?: string;
+  payload?: Record<string, unknown>;
+}
+
+export function buildDerivProposalRequest(params: {
+  config: DerivBotConfig;
+  stake: number;
+  currency?: string;
+  recentTicks?: DerivTickPoint[];
+  tradeCount?: number;
+  supportedOptionTypes?: string[];
+  supportedGrowthRates?: number[];
+}): DerivProposalPayloadResult {
+  const {
+    config,
+    stake,
+    currency = 'USD',
+    recentTicks = [],
+    tradeCount = 0,
+    supportedOptionTypes = [],
+    supportedGrowthRates = [],
+  } = params;
+
+  const cleanAmount = roundUsd(stake);
+  const symbol = config.symbol.trim();
+  const cleanCurrency = (currency || 'USD').trim().toUpperCase();
+
+  if (config.tradeType === 'ACCUMULATORS') {
+    if (
+      supportedGrowthRates.length > 0 &&
+      !supportedGrowthRates.some((r) => Math.abs(r - config.growthRate) < 1e-4)
+    ) {
+      return {
+        supported: false,
+        reason: `Growth rate ${(config.growthRate * 100).toFixed(0)}% is not supported by ${symbol} on Deriv.`,
+      };
+    }
+
+    const payload: Record<string, unknown> = {
+      proposal: 1,
+      amount: cleanAmount,
+      basis: 'stake',
+      contract_type: 'ACCU',
+      currency: cleanCurrency,
+      symbol,
+      growth_rate: config.growthRate,
+    };
+
+    if (Number.isFinite(config.takeProfit) && config.takeProfit >= 0.5) {
+      payload.limit_order = {
+        take_profit: Number(config.takeProfit.toFixed(2)),
+      };
+    }
+
+    return {
+      supported: true,
+      contractType: 'ACCU',
+      payload,
+    };
+  }
+
+  // OPTIONS
+  const selection = resolveOptionContractSelection({
+    optionContractType: config.optionContractType,
+    optionDirectionMode: config.optionDirectionMode,
+    optionDigitBarrier: config.optionDigitBarrier,
+    recentTicks,
+    tradeCount,
+    supportedOptionTypes,
+  });
+
+  if (
+    supportedOptionTypes.length > 0 &&
+    !supportedOptionTypes.includes(selection.contractType)
+  ) {
+    return {
+      supported: false,
+      reason: `${selection.contractType} is not available for ${symbol} according to Deriv contracts_for.`,
+    };
+  }
+
+  const payload: Record<string, unknown> = {
+    proposal: 1,
+    amount: cleanAmount,
+    basis: 'stake',
+    contract_type: selection.contractType,
+    currency: cleanCurrency,
+    symbol,
+    duration: Math.max(1, Math.round(config.duration)),
+    duration_unit: config.durationUnit,
+  };
+
+  if (selection.barrier !== undefined) {
+    payload.barrier = selection.barrier;
+  }
+
+  return {
+    supported: true,
+    contractType: selection.contractType,
+    payload,
+  };
+}
+
 export interface DerivConfigValidationResult {
   valid: boolean;
   errors: Partial<Record<keyof DerivBotConfig, string>>;
@@ -512,6 +720,17 @@ export function validateDerivBotConfig(config: DerivBotConfig): DerivConfigValid
   if (template.relevantFields.includes('duration')) {
     if (!Number.isFinite(config.duration) || !Number.isInteger(config.duration) || config.duration < 1 || config.duration > 300) {
       errors.duration = 'Duration must be a whole number between 1 and 300';
+    }
+    if (config.optionContractType === 'OVER_UNDER') {
+      const barrier = config.optionDigitBarrier ?? 4;
+      const dir = normalizeOptionDirectionMode('OVER_UNDER', config.optionDirectionMode);
+      if (!Number.isInteger(barrier) || barrier < 0 || barrier > 9) {
+        errors.optionDigitBarrier = 'Digit barrier must be an integer from 0 to 9';
+      } else if (dir === 'OVER' && barrier > 8) {
+        errors.optionDigitBarrier = 'DIGITOVER barrier must be between 0 and 8';
+      } else if (dir === 'UNDER' && barrier < 1) {
+        errors.optionDigitBarrier = 'DIGITUNDER barrier must be between 1 and 9';
+      }
     }
   }
   if (config.accountMode === 'REAL' && !config.realConfirmed) {

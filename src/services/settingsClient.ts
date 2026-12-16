@@ -57,10 +57,26 @@ function readBrowserFallback(): PersistedSettingsPayload | null {
   return null;
 }
 
+function sanitizeSettingsPayload(
+  payload: PersistedSettingsPayload
+): PersistedSettingsPayload {
+  if (!payload.derivBotConfig) return payload;
+  return {
+    ...payload,
+    derivBotConfig: {
+      ...payload.derivBotConfig,
+      apiToken: '',
+    },
+  };
+}
+
 function writeBrowserFallback(payload: PersistedSettingsPayload): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify(payload));
+      window.localStorage.setItem(
+        FALLBACK_STORAGE_KEY,
+        JSON.stringify(sanitizeSettingsPayload(payload))
+      );
     }
   } catch {
     // ignore storage quota errors
@@ -109,7 +125,7 @@ export async function loadPersistedSettings(): Promise<LoadSettingsResponse | nu
       usedDefaults: false,
       migrated,
       warnings: ['Loaded from browser cache because desktop server was unreachable'],
-      data: normalizedFallback,
+      data: sanitizeSettingsPayload(normalizedFallback),
     };
   }
   return null;
@@ -118,6 +134,7 @@ export async function loadPersistedSettings(): Promise<LoadSettingsResponse | nu
 export async function savePersistedSettings(
   payload: PersistedSettingsPayload
 ): Promise<SaveSettingsResponse> {
+  const safePayload = sanitizeSettingsPayload(payload);
   let res: Response;
   try {
     res = await fetch(getApiUrl('/api/settings'), {
@@ -126,12 +143,12 @@ export async function savePersistedSettings(
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(safePayload),
     });
   } catch (err) {
     if (isCapacitorNative() && !getRemoteServerUrl()) {
       const savedAt = new Date().toISOString();
-      const cached: PersistedSettingsPayload = { ...payload, version: 1, updatedAt: savedAt };
+      const cached: PersistedSettingsPayload = { ...safePayload, version: 1, updatedAt: savedAt };
       writeBrowserFallback(cached);
       return { ok: true, savedAt, data: cached };
     }
@@ -143,7 +160,7 @@ export async function savePersistedSettings(
     if (res.status === 404 || (isCapacitorNative() && !getRemoteServerUrl())) {
       // Static Vite-only or offline Capacitor fallback without Express server
       const savedAt = new Date().toISOString();
-      const cached: PersistedSettingsPayload = { ...payload, version: 1, updatedAt: savedAt };
+      const cached: PersistedSettingsPayload = { ...safePayload, version: 1, updatedAt: savedAt };
       writeBrowserFallback(cached);
       return { ok: true, savedAt, data: cached };
     }
@@ -163,19 +180,20 @@ export async function savePersistedSettings(
 
 export function flushPersistedSettingsOnUnload(payload: PersistedSettingsPayload): void {
   try {
+    const safePayload = sanitizeSettingsPayload(payload);
     const url = getApiUrl('/api/settings');
     if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify(safePayload)], { type: 'application/json' });
       navigator.sendBeacon(url, blob);
     } else if (typeof fetch === 'function') {
       void fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(safePayload),
         keepalive: true,
       });
     }
-    writeBrowserFallback(payload);
+    writeBrowserFallback(safePayload);
   } catch {
     // Best-effort unload flush
   }

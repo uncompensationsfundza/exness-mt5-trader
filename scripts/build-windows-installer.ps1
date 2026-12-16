@@ -25,6 +25,7 @@ python -m unittest discover -s tests -v
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 npx --no-install tsx --test `
   tests/test_deriv_bot_builder.ts `
+  tests/test_deriv_trading_engine.ts `
   tests/test_mt5_order_math.ts `
   tests/test_pivot_engulfing_strategy.ts `
   tests/test_settings_persistence.ts `

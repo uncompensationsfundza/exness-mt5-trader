@@ -1,11 +1,15 @@
 import {
   DerivAccountMode,
+  DerivBotConfig,
   DerivContractCheckResult,
+  DerivEngineSnapshot,
   DerivGrowthRate,
+  DerivProposalQuote,
   DerivTickPoint,
   DerivTradeType,
   DerivVolatilityAsset,
 } from '../types/deriv';
+import { getApiUrl } from './apiConfig';
 
 const DEFAULT_DERIV_WS_BASE = 'wss://ws.derivws.com/websockets/v3';
 
@@ -633,20 +637,78 @@ export function canStartDerivExecution(params: {
   realConfirmed: boolean;
   contractCheck: DerivContractCheckResult | null;
   apiToken?: string;
+  accountAuthorized?: boolean;
+  connectedMode?: DerivAccountMode;
+  connectedIsVirtual?: boolean;
+  balance?: number | null;
+  stake?: number;
+  pendingRecovery?: boolean;
+  requiredContractType?: string;
 }): { allowed: boolean; reason?: string } {
-  const { accountMode, realConfirmed, contractCheck, apiToken } = params;
+  const {
+    accountMode,
+    realConfirmed,
+    contractCheck,
+    apiToken,
+    accountAuthorized,
+    connectedMode,
+    connectedIsVirtual,
+    balance,
+    stake,
+    pendingRecovery,
+    requiredContractType,
+  } = params;
+
   if (accountMode === 'REAL' && !realConfirmed) {
     return {
       allowed: false,
       reason: 'Real trading requires explicit user confirmation. Demo remains active by default.',
     };
   }
-  if (accountMode === 'REAL' && !(apiToken && apiToken.trim())) {
+
+  // Support both server-authenticated session checks and pure unit checks
+  if (accountAuthorized !== undefined) {
+    if (!accountAuthorized) {
+      return {
+        allowed: false,
+        reason:
+          accountMode === 'DEMO'
+            ? 'Connect your Deriv Demo (VRTC) account API token before running the bot.'
+            : 'Connect and authorize your Deriv Real account API token before running.',
+      };
+    }
+    if (connectedMode && connectedMode !== accountMode) {
+      return {
+        allowed: false,
+        reason: `Connected account is ${connectedMode}; reconnect in ${accountMode} mode to proceed.`,
+      };
+    }
+    if (accountMode === 'REAL' && connectedIsVirtual === true) {
+      return {
+        allowed: false,
+        reason: 'Safety block: connected Deriv account is Virtual; REAL trading is prohibited.',
+      };
+    }
+    if (accountMode === 'DEMO' && connectedIsVirtual === false) {
+      return {
+        allowed: false,
+        reason: 'Safety block: connected Deriv account is Real; DEMO mode requires a VRTC Demo account.',
+      };
+    }
+  } else if (accountMode === 'REAL' && !(apiToken && apiToken.trim())) {
     return {
       allowed: false,
       reason: 'A verified Deriv Real API token is required before executing live contracts.',
     };
   }
+
+  if (pendingRecovery) {
+    return {
+      allowed: false,
+      reason: 'Verifying an interrupted purchase with Deriv before allowing new orders.',
+    };
+  }
+
   if (!contractCheck || !contractCheck.verified) {
     return {
       allowed: false,
@@ -659,5 +721,176 @@ export function canStartDerivExecution(params: {
       reason: contractCheck.message || 'Selected contract is currently unavailable.',
     };
   }
+  if (
+    requiredContractType &&
+    contractCheck.supportedOptionTypes.length > 0 &&
+    requiredContractType !== 'ACCU' &&
+    !contractCheck.supportedOptionTypes.includes(requiredContractType)
+  ) {
+    return {
+      allowed: false,
+      reason: `${requiredContractType} is not offered on ${contractCheck.symbol} by Deriv.`,
+    };
+  }
+  if (
+    typeof balance === 'number' &&
+    typeof stake === 'number' &&
+    Number.isFinite(stake) &&
+    stake > balance
+  ) {
+    return {
+      allowed: false,
+      reason: `Insufficient Deriv balance ($${balance.toFixed(2)}) for stake $${stake.toFixed(2)}.`,
+    };
+  }
   return { allowed: true };
+}
+
+async function derivApiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(getApiUrl(path), {
+    ...init,
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      `Deriv trading server unreachable at ${path} (HTTP ${res.status}). Start the Express server (npm run dev / npm start).`
+    );
+  }
+  const json = (await res.json()) as T & { ok?: boolean; error?: string };
+  if (!res.ok || (json && typeof json === 'object' && 'ok' in json && json.ok === false)) {
+    throw new Error(json?.error || `Deriv API server error (HTTP ${res.status})`);
+  }
+  return json;
+}
+
+export async function fetchDerivEngineStatus(): Promise<DerivEngineSnapshot> {
+  const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
+    '/api/deriv/status',
+    { method: 'GET' }
+  );
+  return res.snapshot;
+}
+
+export async function connectDerivAccount(params: {
+  accountMode: DerivAccountMode;
+  appId: string;
+  token?: string;
+  useStoredToken?: boolean;
+  realConfirmed?: boolean;
+}): Promise<DerivEngineSnapshot> {
+  const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
+    '/api/deriv/connect',
+    {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }
+  );
+  return res.snapshot;
+}
+
+export async function disconnectDerivAccount(params: {
+  clearToken?: boolean;
+  accountMode?: DerivAccountMode;
+} = {}): Promise<DerivEngineSnapshot> {
+  const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
+    '/api/deriv/disconnect',
+    {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }
+  );
+  return res.snapshot;
+}
+
+export async function pushDerivConfigToServer(
+  config: DerivBotConfig
+): Promise<DerivEngineSnapshot> {
+  const safeConfig: DerivBotConfig = { ...config, apiToken: '' };
+  const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
+    '/api/deriv/config',
+    {
+      method: 'POST',
+      body: JSON.stringify({ config: safeConfig }),
+    }
+  );
+  return res.snapshot;
+}
+
+export async function requestDerivProposal(
+  config: DerivBotConfig
+): Promise<{ quote: DerivProposalQuote; snapshot: DerivEngineSnapshot }> {
+  const safeConfig: DerivBotConfig = { ...config, apiToken: '' };
+  return derivApiJson<{ ok: true; quote: DerivProposalQuote; snapshot: DerivEngineSnapshot }>(
+    '/api/deriv/proposal',
+    {
+      method: 'POST',
+      body: JSON.stringify({ config: safeConfig }),
+    }
+  );
+}
+
+export async function startDerivBotEngine(
+  config: DerivBotConfig
+): Promise<DerivEngineSnapshot> {
+  const safeConfig: DerivBotConfig = { ...config, apiToken: '' };
+  const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
+    '/api/deriv/bot/start',
+    {
+      method: 'POST',
+      body: JSON.stringify({ config: safeConfig }),
+    }
+  );
+  return res.snapshot;
+}
+
+export async function stopDerivBotEngine(reason = 'Stopped by user'): Promise<DerivEngineSnapshot> {
+  const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
+    '/api/deriv/bot/stop',
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }
+  );
+  return res.snapshot;
+}
+
+export async function resetDerivBotEngine(): Promise<DerivEngineSnapshot> {
+  const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
+    '/api/deriv/bot/reset',
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }
+  );
+  return res.snapshot;
+}
+
+export async function sellDerivContract(contractId: number): Promise<{
+  sold: boolean;
+  contractId: number;
+  soldFor?: number;
+  message: string;
+  snapshot: DerivEngineSnapshot;
+}> {
+  return derivApiJson('/api/deriv/contract/sell', {
+    method: 'POST',
+    body: JSON.stringify({ contractId }),
+  });
+}
+
+export async function syncDerivEngine(): Promise<DerivEngineSnapshot> {
+  const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
+    '/api/deriv/sync',
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }
+  );
+  return res.snapshot;
 }

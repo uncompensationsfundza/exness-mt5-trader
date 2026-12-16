@@ -28,6 +28,7 @@ import {
   DerivDurationUnit,
   DerivGrowthRate,
   DerivOptionContractType,
+  DerivOptionDirectionMode,
   DerivStrategyId,
   DerivTradeType,
 } from '../types/deriv';
@@ -36,6 +37,7 @@ import {
   DERIV_GROWTH_RATES,
   DERIV_STRATEGY_TEMPLATES,
   getDefaultStrategyForTradeType,
+  normalizeOptionDirectionMode,
   validateDerivBotConfig,
 } from '../services/derivStrategies';
 
@@ -449,6 +451,17 @@ export function validatePersistedSettings(raw: unknown): {
           ? d.durationUnit
           : DEFAULT_DERIV_BOT_CONFIG.durationUnit;
 
+      const optionDirectionMode = normalizeOptionDirectionMode(
+        optionContractType,
+        typeof d.optionDirectionMode === 'string'
+          ? (d.optionDirectionMode as DerivOptionDirectionMode)
+          : undefined
+      );
+      const optionDigitBarrier =
+        typeof d.optionDigitBarrier === 'number' && Number.isInteger(d.optionDigitBarrier)
+          ? Math.max(0, Math.min(9, d.optionDigitBarrier))
+          : DEFAULT_DERIV_BOT_CONFIG.optionDigitBarrier;
+
       const candidateDeriv: DerivBotConfig = {
         tradeType,
         strategyId,
@@ -479,6 +492,8 @@ export function validatePersistedSettings(raw: unknown): {
             ? d.takeProfit
             : DEFAULT_DERIV_BOT_CONFIG.takeProfit,
         optionContractType,
+        optionDirectionMode,
+        optionDigitBarrier,
         duration:
           typeof d.duration === 'number' && Number.isFinite(d.duration)
             ? Math.round(d.duration)
@@ -490,8 +505,8 @@ export function validatePersistedSettings(raw: unknown): {
           typeof d.appId === 'string' && d.appId.trim().length > 0
             ? d.appId.trim().slice(0, 32)
             : DEFAULT_DERIV_BOT_CONFIG.appId,
-        apiToken:
-          typeof d.apiToken === 'string' ? d.apiToken.trim().slice(0, 128) : '',
+        // Never persist plain Deriv API tokens into ordinary settings files
+        apiToken: '',
       };
 
       const checkedDeriv = validateDerivBotConfig(candidateDeriv);

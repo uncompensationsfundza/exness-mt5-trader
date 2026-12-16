@@ -6,9 +6,34 @@ export type DerivSellCondition = 'TAKE_PROFIT';
 
 export type DerivOptionContractType = 'CALL_PUT' | 'EVEN_ODD' | 'OVER_UNDER';
 
+export type DerivOptionDirectionMode =
+  | 'TREND_FOLLOW'
+  | 'RISE'
+  | 'FALL'
+  | 'EVEN'
+  | 'ODD'
+  | 'ALTERNATE'
+  | 'OVER'
+  | 'UNDER';
+
 export type DerivDurationUnit = 't' | 's' | 'm';
 
 export type DerivAccountMode = 'DEMO' | 'REAL';
+
+export type DerivConnectionStatus =
+  | 'DISCONNECTED'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'ERROR';
+
+export type DerivExecutionPhase =
+  | 'IDLE'
+  | 'REQUESTING_PROPOSAL'
+  | 'PURCHASING'
+  | 'OPEN_CONTRACT'
+  | 'RECOVERING_PURCHASE'
+  | 'STOPPING';
 
 export type DerivStrategyId =
   | 'accu_martingale'
@@ -61,6 +86,8 @@ export interface DerivBotConfig {
   sellCondition: DerivSellCondition;
   takeProfit: number;
   optionContractType: DerivOptionContractType;
+  optionDirectionMode?: DerivOptionDirectionMode;
+  optionDigitBarrier?: number;
   duration: number;
   durationUnit: DerivDurationUnit;
   accountMode: DerivAccountMode;
@@ -119,24 +146,106 @@ export interface DerivSessionState {
   stoppedReason: 'PROFIT_THRESHOLD' | 'LOSS_THRESHOLD' | null;
 }
 
+export interface DerivAccountInfo {
+  connected: boolean;
+  authorized: boolean;
+  connectionStatus: DerivConnectionStatus;
+  accountMode: DerivAccountMode;
+  isVirtual: boolean;
+  loginid: string;
+  currency: string;
+  balance: number | null;
+  appId: string;
+  hasDemoToken: boolean;
+  hasRealToken: boolean;
+  maskedDemoToken?: string;
+  maskedRealToken?: string;
+  lastBalanceUpdate?: number;
+  lastError?: string | null;
+}
+
+export interface DerivProposalQuote {
+  id: string;
+  symbol: string;
+  tradeType: DerivTradeType;
+  contractType: string;
+  askPrice: number;
+  payout: number;
+  spot: number;
+  spotTime: number;
+  longcode: string;
+  stake: number;
+  currency: string;
+  growthRate?: DerivGrowthRate;
+  takeProfit?: number;
+  duration?: number;
+  durationUnit?: DerivDurationUnit;
+  barrier?: string;
+  dateExpiry?: number;
+  maximumPayout?: number;
+  maximumTicks?: number;
+  tickSizePercentage?: string;
+  fetchedAt: number;
+}
+
+export interface DerivOpenContract {
+  contractId: number;
+  transactionId?: number;
+  symbol: string;
+  tradeType: DerivTradeType;
+  contractType: string;
+  shortcode: string;
+  longcode: string;
+  accountMode: DerivAccountMode;
+  currency: string;
+  buyPrice: number;
+  bidPrice?: number;
+  payout?: number;
+  profit: number;
+  profitPercentage?: number;
+  status: 'open' | 'sold' | 'won' | 'lost';
+  isSold: boolean;
+  isSettled: boolean;
+  isValidToSell: boolean;
+  isExpired: boolean;
+  validationError?: string;
+  entrySpot?: number;
+  currentSpot?: number;
+  exitSpot?: number;
+  tickCount?: number;
+  dateStart?: number;
+  dateExpiry?: number;
+  takeProfit?: number;
+  growthRate?: DerivGrowthRate;
+  updatedAt: number;
+}
+
 export interface DerivTradeEntry {
   id: string;
   timestamp: number;
   symbol: string;
   tradeType: DerivTradeType;
-  strategyId: DerivStrategyId;
+  strategyId?: DerivStrategyId;
   strategyName: string;
   contractLabel: string;
+  contractType?: string;
   accountMode: DerivAccountMode;
   stake: number;
   payout: number;
   profit: number;
   outcome: 'WIN' | 'LOSS';
-  entrySpot: number;
-  exitSpot: number;
+  entrySpot?: number;
+  exitSpot?: number;
   growthRate?: DerivGrowthRate;
   takeProfit?: number;
-  contractId?: string;
+  contractId: string;
+  transactionId?: string;
+  purchaseTime?: number;
+  sellTime?: number;
+  balanceAfter?: number;
+  shortcode?: string;
+  longcode?: string;
+  source?: 'BOT_SETTLEMENT' | 'DERIV_PROFIT_TABLE' | 'DERIV_STATEMENT';
 }
 
 export interface DerivLogEntry {
@@ -144,4 +253,17 @@ export interface DerivLogEntry {
   timestamp: number;
   level: 'INFO' | 'WARN' | 'ERROR' | 'TRADE';
   message: string;
+}
+
+export interface DerivEngineSnapshot {
+  account: DerivAccountInfo;
+  running: boolean;
+  executionPhase: DerivExecutionPhase;
+  pendingRecovery: boolean;
+  activeProposal: DerivProposalQuote | null;
+  openContracts: DerivOpenContract[];
+  sessionState: DerivSessionState;
+  trades: DerivTradeEntry[];
+  logs: DerivLogEntry[];
+  lastError: string | null;
 }

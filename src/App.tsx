@@ -88,26 +88,37 @@ import {
   validateSlTpSettings,
 } from './services/mt5OrderMath';
 import {
-  authorizeDerivToken,
-  canStartDerivExecution,
+  connectDerivAccount,
+  disconnectDerivAccount,
   FALLBACK_VOLATILITY_INDEX_ASSETS,
+  fetchDerivEngineStatus,
   fetchDerivTickHistory,
   fetchDerivVolatilityAssets,
+  pushDerivConfigToServer,
+  requestDerivProposal,
+  resetDerivBotEngine,
+  sellDerivContract,
+  startDerivBotEngine,
+  stopDerivBotEngine,
   subscribeDerivTicks,
+  syncDerivEngine,
   verifyDerivContractAvailability,
 } from './services/derivApiClient';
 import {
-  advanceDerivSessionState,
   DEFAULT_DERIV_BOT_CONFIG,
-  getDerivStrategyTemplate,
   initDerivSessionState,
-  roundUsd,
   validateDerivBotConfig,
 } from './services/derivStrategies';
 import {
+  DerivAccountInfo,
+  DerivAccountMode,
   DerivBotConfig,
   DerivContractCheckResult,
+  DerivEngineSnapshot,
+  DerivExecutionPhase,
   DerivLogEntry,
+  DerivOpenContract,
+  DerivProposalQuote,
   DerivSessionState,
   DerivTickPoint,
   DerivTradeEntry,
@@ -310,12 +321,31 @@ export function App() {
     useState<DerivContractCheckResult | null>(null);
   const [derivLiveTick, setDerivLiveTick] = useState<DerivTickPoint | null>(null);
   const [derivTickHistory, setDerivTickHistory] = useState<DerivTickPoint[]>([]);
+  const [derivAccount, setDerivAccount] = useState<DerivAccountInfo>({
+    connected: false,
+    authorized: false,
+    connectionStatus: 'DISCONNECTED',
+    accountMode: 'DEMO',
+    isVirtual: true,
+    loginid: '',
+    currency: 'USD',
+    balance: null,
+    appId: DEFAULT_DERIV_BOT_CONFIG.appId,
+    hasDemoToken: false,
+    hasRealToken: false,
+  });
+  const [derivExecutionPhase, setDerivExecutionPhase] = useState<DerivExecutionPhase>('IDLE');
+  const [derivPendingRecovery, setDerivPendingRecovery] = useState<boolean>(false);
+  const [derivActiveProposal, setDerivActiveProposal] = useState<DerivProposalQuote | null>(null);
+  const [derivOpenContracts, setDerivOpenContracts] = useState<DerivOpenContract[]>([]);
   const [derivRunning, setDerivRunning] = useState<boolean>(false);
   const [derivSessionState, setDerivSessionState] = useState<DerivSessionState>(() =>
     initDerivSessionState(DEFAULT_DERIV_BOT_CONFIG)
   );
   const [derivTrades, setDerivTrades] = useState<DerivTradeEntry[]>([]);
   const [derivLogs, setDerivLogs] = useState<DerivLogEntry[]>([]);
+  const [derivActionError, setDerivActionError] = useState<string | null>(null);
+  const [derivActionBusy, setDerivActionBusy] = useState<boolean>(false);
   const [chartFeedMode, setChartFeedMode] = useState<'MT5' | 'DERIV'>('MT5');
 
   const [pivotTrendCandles, setPivotTrendCandles] = useState<Record<string, Candle[]>>({});
@@ -354,17 +384,6 @@ export function App() {
   const derivBotConfigRef = useRef<DerivBotConfig>(derivBotConfig);
   const derivRunningRef = useRef<boolean>(derivRunning);
   const derivSessionStateRef = useRef<DerivSessionState>(derivSessionState);
-  const derivActiveContractRef = useRef<{
-    id: string;
-    symbol: string;
-    tradeType: DerivBotConfig['tradeType'];
-    stake: number;
-    entrySpot: number;
-    prevSpot: number;
-    ticksElapsed: number;
-    targetTicks: number;
-    directionLabel: string;
-  } | null>(null);
   const persistedBotTradesRef = useRef<PersistedBotTradeRecord[]>(loadPersistedBotTradeRecords());
   const pivotTrendCandlesRef = useRef<Record<string, Candle[]>>(pivotTrendCandles);
   const marketsRef = useRef<MarketSymbol[]>(markets);
@@ -481,20 +500,40 @@ export function App() {
     [markets, selectedSymbol]
   );
 
-  const appendDerivLog = useCallback(
-    (message: string, level: DerivLogEntry['level'] = 'INFO') => {
-      setDerivLogs((prev) => [
-        {
-          id: `dlog-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: Date.now(),
-          level,
-          message,
-        },
-        ...prev.slice(0, 149),
-      ]);
+  const derivErrorSourceRef = useRef<'server' | 'client' | null>(null);
+
+  const applyDerivSnapshot = useCallback(
+    (snapshot: DerivEngineSnapshot, clearClientError = false) => {
+      setDerivAccount(snapshot.account);
+      setDerivRunning(snapshot.running);
+      derivRunningRef.current = snapshot.running;
+      setDerivExecutionPhase(snapshot.executionPhase);
+      setDerivPendingRecovery(snapshot.pendingRecovery);
+      setDerivActiveProposal(snapshot.activeProposal);
+      setDerivOpenContracts(snapshot.openContracts);
+      setDerivSessionState(snapshot.sessionState);
+      derivSessionStateRef.current = snapshot.sessionState;
+      setDerivTrades(snapshot.trades);
+      setDerivLogs(snapshot.logs);
+      if (snapshot.lastError) {
+        derivErrorSourceRef.current = 'server';
+        setDerivActionError(snapshot.lastError);
+      } else if (clearClientError || derivErrorSourceRef.current !== 'client') {
+        derivErrorSourceRef.current = null;
+        setDerivActionError(null);
+      }
     },
     []
   );
+
+  const refreshDerivStatus = useCallback(async () => {
+    try {
+      const snap = await fetchDerivEngineStatus();
+      applyDerivSnapshot(snap, false);
+    } catch {
+      // Server status polling silently skips when offline
+    }
+  }, [applyDerivSnapshot]);
 
   const handleRefreshDerivAssets = useCallback(async () => {
     setDerivAssetsLoading(true);
@@ -506,18 +545,7 @@ export function App() {
     setDerivAssetsFromApi(res.discoveredFromApi);
     setDerivAssetsError(res.error ?? null);
     setDerivAssetsLoading(false);
-    if (res.discoveredFromApi) {
-      appendDerivLog(
-        `Discovered ${res.assets.length} Deriv Volatility Indices via WebSocket API`,
-        'INFO'
-      );
-    } else if (res.error) {
-      appendDerivLog(
-        `Deriv asset discovery fallback active (${res.error})`,
-        'WARN'
-      );
-    }
-  }, [appendDerivLog]);
+  }, []);
 
   const handleVerifyDerivContract = useCallback(
     async (overrideConfig?: DerivBotConfig): Promise<DerivContractCheckResult> => {
@@ -553,266 +581,193 @@ export function App() {
         | Partial<DerivBotConfig>
     ) => {
       setDerivBotConfig((prev) => {
-        const next: DerivBotConfig =
+        const rawNext: DerivBotConfig =
           typeof updaterOrPatch === 'function'
             ? updaterOrPatch(prev)
             : { ...prev, ...updaterOrPatch };
+        // Keep Real trading strictly disabled while verifying Demo (VRTC)
+        const next: DerivBotConfig = {
+          ...rawNext,
+          accountMode: 'DEMO',
+          realConfirmed: false,
+          apiToken: '',
+        };
         derivBotConfigRef.current = next;
-        if (!derivRunningRef.current) {
-          setDerivSessionState((prevSession) => {
-            if (
-              prevSession.totalTrades === 0 ||
-              prevSession.strategyId !== next.strategyId ||
-              prevSession.tradeType !== next.tradeType ||
-              prevSession.initialStake !== next.initialStake
-            ) {
-              return initDerivSessionState(next);
-            }
-            return prevSession;
-          });
-        }
+        void pushDerivConfigToServer(next)
+          .then((snap) => applyDerivSnapshot(snap, false))
+          .catch(() => undefined);
         return next;
       });
     },
-    []
+    [applyDerivSnapshot]
+  );
+
+  const handleConnectDerivAccount = useCallback(
+    async (params: {
+      accountMode: DerivAccountMode;
+      appId: string;
+      token?: string;
+      useStoredToken?: boolean;
+      realConfirmed?: boolean;
+    }) => {
+      setDerivActionBusy(true);
+      derivErrorSourceRef.current = null;
+      setDerivActionError(null);
+      try {
+        const snap = await connectDerivAccount({
+          ...params,
+          accountMode: 'DEMO',
+          realConfirmed: false,
+        });
+        applyDerivSnapshot(snap, true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to connect Deriv Demo account';
+        derivErrorSourceRef.current = 'client';
+        setDerivActionError(`Connection failed: ${msg}`);
+      } finally {
+        setDerivActionBusy(false);
+      }
+    },
+    [applyDerivSnapshot]
+  );
+
+  const handleDisconnectDerivAccount = useCallback(
+    async (clearToken = false) => {
+      setDerivActionBusy(true);
+      derivErrorSourceRef.current = null;
+      setDerivActionError(null);
+      try {
+        const snap = await disconnectDerivAccount({
+          clearToken,
+          accountMode: derivBotConfigRef.current.accountMode,
+        });
+        applyDerivSnapshot(snap, true);
+      } catch (err) {
+        derivErrorSourceRef.current = 'client';
+        setDerivActionError(err instanceof Error ? err.message : 'Disconnect failed');
+      } finally {
+        setDerivActionBusy(false);
+      }
+    },
+    [applyDerivSnapshot]
+  );
+
+  const handleSyncDerivAccount = useCallback(async () => {
+    setDerivActionBusy(true);
+    derivErrorSourceRef.current = null;
+    setDerivActionError(null);
+    try {
+      const snap = await syncDerivEngine();
+      applyDerivSnapshot(snap, true);
+    } catch (err) {
+      derivErrorSourceRef.current = 'client';
+      setDerivActionError(err instanceof Error ? err.message : 'Sync failed');
+    } finally {
+      setDerivActionBusy(false);
+    }
+  }, [applyDerivSnapshot]);
+
+  const handlePreviewDerivProposal = useCallback(async () => {
+    setDerivActionBusy(true);
+    derivErrorSourceRef.current = null;
+    setDerivActionError(null);
+    try {
+      const res = await requestDerivProposal(derivBotConfigRef.current);
+      applyDerivSnapshot(res.snapshot, true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Quote request failed';
+      derivErrorSourceRef.current = 'client';
+      setDerivActionError(msg.startsWith('Proposal rejected:') ? msg : `Proposal rejected: ${msg}`);
+    } finally {
+      setDerivActionBusy(false);
+    }
+  }, [applyDerivSnapshot]);
+
+  const handleSellDerivContract = useCallback(
+    async (contractId: number) => {
+      setDerivActionBusy(true);
+      derivErrorSourceRef.current = null;
+      setDerivActionError(null);
+      try {
+        const res = await sellDerivContract(contractId);
+        applyDerivSnapshot(res.snapshot, true);
+      } catch (err) {
+        derivErrorSourceRef.current = 'client';
+        setDerivActionError(err instanceof Error ? err.message : 'Sell contract failed');
+      } finally {
+        setDerivActionBusy(false);
+      }
+    },
+    [applyDerivSnapshot]
   );
 
   const handleStopDerivBot = useCallback(
-    (reason = 'Stopped by user') => {
-      derivRunningRef.current = false;
-      derivActiveContractRef.current = null;
-      setDerivRunning(false);
-      appendDerivLog(`Deriv Bot stopped: ${reason}`, 'WARN');
+    async (reason = 'Stopped by user') => {
+      setDerivActionBusy(true);
+      try {
+        const snap = await stopDerivBotEngine(reason);
+        applyDerivSnapshot(snap, false);
+      } catch (err) {
+        derivErrorSourceRef.current = 'client';
+        setDerivActionError(err instanceof Error ? err.message : 'Unable to stop Deriv bot');
+      } finally {
+        setDerivActionBusy(false);
+      }
     },
-    [appendDerivLog]
+    [applyDerivSnapshot]
   );
 
-  const handleResetDerivSession = useCallback(() => {
-    derivRunningRef.current = false;
-    derivActiveContractRef.current = null;
-    setDerivRunning(false);
-    const fresh = initDerivSessionState(derivBotConfigRef.current);
-    derivSessionStateRef.current = fresh;
-    setDerivSessionState(fresh);
-    setDerivTrades([]);
-    appendDerivLog('Deriv Bot session statistics and trades reset', 'INFO');
-  }, [appendDerivLog]);
+  const handleResetDerivSession = useCallback(async () => {
+    setDerivActionBusy(true);
+    derivErrorSourceRef.current = null;
+    setDerivActionError(null);
+    try {
+      const snap = await resetDerivBotEngine();
+      applyDerivSnapshot(snap, true);
+    } catch (err) {
+      derivErrorSourceRef.current = 'client';
+      setDerivActionError(err instanceof Error ? err.message : 'Unable to reset Deriv session');
+    } finally {
+      setDerivActionBusy(false);
+    }
+  }, [applyDerivSnapshot]);
 
   const handleRunDerivBot = useCallback(async () => {
-    const cfg = derivBotConfigRef.current;
-    const validation = validateDerivBotConfig(cfg);
-    if (!validation.valid) {
-      const firstErr =
-        Object.values(validation.errors)[0] || 'Invalid Deriv Bot strategy configuration';
-      appendDerivLog(`Cannot start Deriv Bot: ${firstErr}`, 'ERROR');
-      return;
+    setDerivActionBusy(true);
+    derivErrorSourceRef.current = null;
+    setDerivActionError(null);
+    try {
+      const snap = await startDerivBotEngine(derivBotConfigRef.current);
+      applyDerivSnapshot(snap, true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to start Deriv Bot';
+      derivErrorSourceRef.current = 'client';
+      setDerivActionError(`Purchase / start failed: ${msg}`);
+    } finally {
+      setDerivActionBusy(false);
     }
+  }, [applyDerivSnapshot]);
 
-    let activeCheck = derivContractCheck;
-    if (
-      !activeCheck ||
-      !activeCheck.verified ||
-      activeCheck.symbol !== cfg.symbol ||
-      activeCheck.tradeType !== cfg.tradeType
-    ) {
-      activeCheck = await handleVerifyDerivContract(cfg);
-    }
-
-    const guard = canStartDerivExecution({
-      accountMode: cfg.accountMode,
-      realConfirmed: cfg.realConfirmed,
-      contractCheck: activeCheck,
-      apiToken: cfg.apiToken,
-    });
-    if (!guard.allowed) {
-      appendDerivLog(`Execution blocked: ${guard.reason}`, 'ERROR');
-      return;
-    }
-
-    if (cfg.accountMode === 'REAL') {
-      const auth = await authorizeDerivToken(cfg.apiToken, cfg.appId);
-      if (!auth.authorized) {
-        appendDerivLog(
-          `Deriv REAL authorization failed: ${auth.error || 'Invalid token'}`,
-          'ERROR'
-        );
-        return;
-      }
-      if (auth.isVirtual) {
-        appendDerivLog(
-          'Provided Deriv token belongs to a Virtual Demo account. Supply a Real account token to run in REAL mode.',
-          'ERROR'
-        );
-        return;
-      }
-    }
-
-    const freshSession = initDerivSessionState(cfg);
-    derivSessionStateRef.current = freshSession;
-    setDerivSessionState(freshSession);
-    derivActiveContractRef.current = null;
-    derivRunningRef.current = true;
-    setDerivRunning(true);
-
-    const template = getDerivStrategyTemplate(cfg.strategyId);
-    appendDerivLog(
-      `Started Deriv ${cfg.accountMode} Bot · ${cfg.tradeType} · ${template.name} on ${cfg.symbol} ($${cfg.initialStake.toFixed(
-        2
-      )} base)`,
-      'INFO'
-    );
-  }, [appendDerivLog, derivContractCheck, handleVerifyDerivContract]);
-
-  const processDerivTick = useCallback(
-    (tick: DerivTickPoint) => {
-      if (!derivRunningRef.current) return;
-      const cfg = derivBotConfigRef.current;
-      if (tick.symbol !== cfg.symbol) return;
-
-      const template = getDerivStrategyTemplate(cfg.strategyId);
-      const currentSession = derivSessionStateRef.current;
-      const active = derivActiveContractRef.current;
-
-      if (!active) {
-        const stake = currentSession.currentStake;
-        const targetTicks =
-          cfg.tradeType === 'OPTIONS'
-            ? cfg.durationUnit === 't'
-              ? Math.max(1, Math.min(25, cfg.duration))
-              : cfg.durationUnit === 's'
-              ? Math.max(1, Math.min(25, Math.round(cfg.duration / 2)))
-              : Math.max(2, Math.min(25, cfg.duration * 5))
-            : 12;
-
-        const directionLabel =
-          cfg.tradeType === 'ACCUMULATORS'
-            ? `ACCU ${(cfg.growthRate * 100).toFixed(0)}%`
-            : cfg.optionContractType === 'EVEN_ODD'
-            ? Math.round(tick.quote * 100) % 2 === 0
-              ? 'DIGIT EVEN'
-              : 'DIGIT ODD'
-            : cfg.optionContractType === 'OVER_UNDER'
-            ? 'DIGIT OVER 4'
-            : Number(tick.quote.toFixed(4)) >= Number((derivLiveTick?.quote ?? tick.quote).toFixed(4))
-            ? 'CALL'
-            : 'PUT';
-
-        derivActiveContractRef.current = {
-          id: `dc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          symbol: cfg.symbol,
-          tradeType: cfg.tradeType,
-          stake,
-          entrySpot: tick.quote,
-          prevSpot: tick.quote,
-          ticksElapsed: 0,
-          targetTicks,
-          directionLabel,
-        };
-        return;
-      }
-
-      const nextTicks = active.ticksElapsed + 1;
-      let settled = false;
-      let won = false;
-      let tradeProfit = 0;
-
-      if (active.tradeType === 'ACCUMULATORS') {
-        const relMove = Math.abs(tick.quote - active.prevSpot) / Math.max(1e-6, active.prevSpot);
-        const barrierPct = Math.max(0.00025, 0.0018 - cfg.growthRate * 0.025);
-        const knockedOut = relMove > barrierPct;
-        const accruedProfit = roundUsd(
-          active.stake * (Math.pow(1 + cfg.growthRate, nextTicks) - 1)
-        );
-        const hitTakeProfit = accruedProfit >= cfg.takeProfit || nextTicks >= active.targetTicks;
-
-        if (knockedOut) {
-          settled = true;
-          won = false;
-          tradeProfit = -active.stake;
-        } else if (hitTakeProfit) {
-          settled = true;
-          won = true;
-          tradeProfit = Math.min(cfg.takeProfit, Math.max(0.01, accruedProfit));
-        } else {
-          derivActiveContractRef.current = {
-            ...active,
-            prevSpot: tick.quote,
-            ticksElapsed: nextTicks,
-          };
-          return;
-        }
-      } else {
-        if (nextTicks < active.targetTicks) {
-          derivActiveContractRef.current = {
-            ...active,
-            prevSpot: tick.quote,
-            ticksElapsed: nextTicks,
-          };
-          return;
-        }
-        settled = true;
-        if (active.directionLabel === 'PUT') {
-          won = tick.quote < active.entrySpot;
-        } else if (active.directionLabel === 'DIGIT EVEN') {
-          won = Math.round(tick.quote * 100) % 2 === 0;
-        } else if (active.directionLabel === 'DIGIT ODD') {
-          won = Math.round(tick.quote * 100) % 2 !== 0;
-        } else if (active.directionLabel === 'DIGIT OVER 4') {
-          const lastDigit = Math.abs(Math.round(tick.quote * 100)) % 10;
-          won = lastDigit > 4;
-        } else {
-          won = tick.quote > active.entrySpot;
-        }
-        tradeProfit = won ? Number((active.stake * 0.95).toFixed(2)) : -active.stake;
-      }
-
-      if (!settled) return;
-
-      derivActiveContractRef.current = null;
-      const payout = won ? Number((active.stake + tradeProfit).toFixed(2)) : 0;
-      const entry: DerivTradeEntry = {
-        id: active.id,
-        timestamp: Date.now(),
-        symbol: active.symbol,
-        tradeType: active.tradeType,
-        strategyId: cfg.strategyId,
-        strategyName: template.name,
-        contractLabel: active.directionLabel,
-        accountMode: cfg.accountMode,
-        stake: active.stake,
-        payout,
-        profit: Number(tradeProfit.toFixed(2)),
-        outcome: won ? 'WIN' : 'LOSS',
-        entrySpot: active.entrySpot,
-        exitSpot: tick.quote,
-        growthRate: cfg.tradeType === 'ACCUMULATORS' ? cfg.growthRate : undefined,
-        takeProfit: cfg.tradeType === 'ACCUMULATORS' ? cfg.takeProfit : undefined,
-      };
-      setDerivTrades((prev) => [entry, ...prev.slice(0, 99)]);
-
-      const nextSession = advanceDerivSessionState(currentSession, cfg, tradeProfit);
-      derivSessionStateRef.current = nextSession;
-      setDerivSessionState(nextSession);
-
-      appendDerivLog(
-        `${active.directionLabel} on ${active.symbol}: ${entry.outcome} (${
-          tradeProfit >= 0 ? '+' : ''
-        }$${tradeProfit.toFixed(2)} USD · Next stake $${nextSession.currentStake.toFixed(2)})`,
-        'TRADE'
-      );
-
-      if (nextSession.stoppedReason === 'PROFIT_THRESHOLD') {
-        handleStopDerivBot(
-          `Profit threshold reached (+$${nextSession.sessionProfit.toFixed(2)} USD)`
-        );
-      } else if (nextSession.stoppedReason === 'LOSS_THRESHOLD') {
-        handleStopDerivBot(
-          `Loss threshold reached ($${nextSession.sessionProfit.toFixed(2)} USD)`
-        );
-      }
-    },
-    [appendDerivLog, derivLiveTick?.quote, handleStopDerivBot]
-  );
+  // Poll live Deriv engine state from server (authenticated balance, open contracts, profit_table settlements)
+  useEffect(() => {
+    void refreshDerivStatus();
+    const intervalMs =
+      derivRunning || derivOpenContracts.length > 0 || derivPendingRecovery
+        ? 1000
+        : derivAccount.authorized
+        ? 3000
+        : 5000;
+    const timer = setInterval(() => {
+      void refreshDerivStatus();
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [
+    derivAccount.authorized,
+    derivOpenContracts.length,
+    derivPendingRecovery,
+    derivRunning,
+    refreshDerivStatus,
+  ]);
 
   // Discover Deriv Volatility Indices on startup (isolated from MT5 bridge)
   useEffect(() => {
@@ -845,7 +800,7 @@ export function App() {
     derivBotConfig.appId,
   ]);
 
-  // Subscribe to live Deriv WebSocket tick feed for selected Volatility Index
+  // Subscribe to public Deriv WebSocket tick feed strictly for spot display and live Chart sparkline
   useEffect(() => {
     let active = true;
     setDerivTickHistory([]);
@@ -870,7 +825,6 @@ export function App() {
         if (!active) return;
         setDerivLiveTick(tick);
         setDerivTickHistory((prev) => [...prev.slice(-119), tick]);
-        processDerivTick(tick);
       },
     });
 
@@ -878,7 +832,7 @@ export function App() {
       active = false;
       unsubscribe();
     };
-  }, [derivBotConfig.symbol, derivBotConfig.appId, processDerivTick]);
+  }, [derivBotConfig.symbol, derivBotConfig.appId]);
 
   // Sync full live snapshot from local MT5 Bridge
   const syncFromLiveBridge = useCallback(
@@ -1289,9 +1243,7 @@ export function App() {
           setPivotEngulfing(restoredPivot);
           setTrendPullback(restoredTrendPullback);
           setDerivBotConfig(restoredDeriv);
-          const restoredDerivSession = initDerivSessionState(restoredDeriv);
-          derivSessionStateRef.current = restoredDerivSession;
-          setDerivSessionState(restoredDerivSession);
+          void pushDerivConfigToServer(restoredDeriv).catch(() => undefined);
           setManualLots(restored.manualLots);
           setSelectedSymbol(restored.selectedSymbol);
           setScannerEnabled(restored.scannerEnabled);
@@ -3002,6 +2954,8 @@ export function App() {
                 mt5OpenCount={openTrades.length}
                 mt5BotRunning={autoTrade}
                 derivConfig={derivBotConfig}
+                derivAccount={derivAccount}
+                derivOpenCount={derivOpenContracts.length}
                 derivRunning={derivRunning}
                 derivSession={derivSessionState}
                 onNavigate={setActiveTab}
@@ -3011,6 +2965,11 @@ export function App() {
             {activeTab === 'bot-builder' && (
               <DerivBotBuilderView
                 config={derivBotConfig}
+                account={derivAccount}
+                executionPhase={derivExecutionPhase}
+                pendingRecovery={derivPendingRecovery}
+                activeProposal={derivActiveProposal}
+                openContracts={derivOpenContracts}
                 assets={derivAssets}
                 assetsLoading={derivAssetsLoading}
                 assetsFromApi={derivAssetsFromApi}
@@ -3021,12 +2980,19 @@ export function App() {
                 sessionState={derivSessionState}
                 trades={derivTrades}
                 logs={derivLogs}
+                actionError={derivActionError}
+                actionBusy={derivActionBusy}
                 onChangeConfig={handleChangeDerivConfig}
+                onConnectAccount={handleConnectDerivAccount}
+                onDisconnectAccount={handleDisconnectDerivAccount}
+                onSyncAccount={handleSyncDerivAccount}
+                onPreviewProposal={handlePreviewDerivProposal}
+                onSellContract={handleSellDerivContract}
                 onRefreshAssets={() => void handleRefreshDerivAssets()}
                 onReverifyContract={() => void handleVerifyDerivContract()}
                 onRun={() => void handleRunDerivBot()}
-                onStop={() => handleStopDerivBot('Stopped by user')}
-                onResetSession={handleResetDerivSession}
+                onStop={() => void handleStopDerivBot('Stopped by user')}
+                onResetSession={() => void handleResetDerivSession()}
                 onOpenChart={() => {
                   setChartFeedMode('DERIV');
                   setActiveTab('chart');

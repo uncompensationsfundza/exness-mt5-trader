@@ -8,7 +8,7 @@ import {
   Settings,
   ShieldCheck,
 } from 'lucide-react';
-import { DerivBotConfig, DerivSessionState } from '../types/deriv';
+import { DerivAccountInfo, DerivBotConfig, DerivSessionState } from '../types/deriv';
 import { getDerivStrategyTemplate } from '../services/derivStrategies';
 
 export type PrimaryOrMenuTab =
@@ -32,6 +32,8 @@ interface HomeViewProps {
   mt5OpenCount: number;
   mt5BotRunning: boolean;
   derivConfig: DerivBotConfig;
+  derivAccount: DerivAccountInfo;
+  derivOpenCount: number;
   derivRunning: boolean;
   derivSession: DerivSessionState;
   onNavigate: (tab: PrimaryOrMenuTab) => void;
@@ -46,6 +48,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   mt5OpenCount,
   mt5BotRunning,
   derivConfig,
+  derivAccount,
+  derivOpenCount,
   derivRunning,
   derivSession,
   onNavigate,
@@ -61,7 +65,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             Trading Workspace Home
           </h2>
           <p className="text-sm text-slate-400 mt-1">
-            Run Deriv Volatility Indices strategies independently in Bot Builder or manage live Exness MT5 automation from Dashboard.
+            Run Deriv Volatility Indices strategies independently via official Deriv API in Bot Builder or manage live Exness MT5 automation from Dashboard.
           </p>
         </div>
 
@@ -96,9 +100,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <Bot className="w-5 h-5 text-[#ff444f]" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-white">Deriv Bot Builder</h3>
+                  <h3 className="text-sm font-bold text-white">Deriv Live Bot Engine</h3>
                   <p className="text-xs text-slate-400">
-                    13 Quick Strategies · Accumulators &amp; Options
+                    {derivAccount.authorized
+                      ? `${derivAccount.isVirtual ? 'Demo' : 'Real'} · ${derivAccount.loginid} · ${derivTemplate.name}`
+                      : `Not connected · 13 Quick Strategies`}
                   </p>
                 </div>
               </div>
@@ -106,24 +112,32 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 className={`text-xs font-semibold px-2.5 py-1 rounded border ${
                   derivRunning
                     ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
+                    : derivAccount.authorized
+                    ? 'bg-sky-950/60 border-sky-500/40 text-sky-200'
                     : 'bg-[#0b1018] border-[#26344a] text-slate-300'
                 }`}
               >
-                {derivRunning ? 'Bot Running' : `${derivConfig.accountMode} Mode`}
+                {derivRunning
+                  ? 'Bot Running'
+                  : derivAccount.authorized
+                  ? `${derivAccount.isVirtual ? 'Demo' : 'Real'} Connected`
+                  : `${derivConfig.accountMode} Disconnected`}
               </span>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
               <div className="rounded-lg bg-[#0b1018] border border-[#212e42] p-3">
-                <div className="text-[11px] text-slate-400">Trade Type</div>
-                <div className="text-xs font-bold text-white mt-0.5">
-                  {derivConfig.tradeType === 'ACCUMULATORS' ? 'Accumulators' : 'Options'}
+                <div className="text-[11px] text-slate-400">Deriv Balance</div>
+                <div className="text-xs font-bold text-white font-mono-num mt-0.5">
+                  {derivAccount.authorized && derivAccount.balance !== null
+                    ? `${derivAccount.currency} ${derivAccount.balance.toFixed(2)}`
+                    : 'Not connected'}
                 </div>
               </div>
               <div className="rounded-lg bg-[#0b1018] border border-[#212e42] p-3">
-                <div className="text-[11px] text-slate-400">Strategy</div>
-                <div className="text-xs font-bold text-white mt-0.5 truncate">
-                  {derivTemplate.name}
+                <div className="text-[11px] text-slate-400">Open Contracts</div>
+                <div className="text-xs font-bold text-white font-mono-num mt-0.5">
+                  {derivOpenCount}
                 </div>
               </div>
               <div className="rounded-lg bg-[#0b1018] border border-[#212e42] p-3">
@@ -149,14 +163,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div className="flex items-center justify-between pt-2 border-t border-[#1e2b3e]">
             <div className="flex items-center gap-1.5 text-xs text-slate-400">
               <ShieldCheck className="w-4 h-4 text-emerald-400" />
-              <span>Demo default enforced · Independent from MT5</span>
+              <span>Demo default enforced · Encrypted server vault</span>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('bot-builder')}
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#ff444f] hover:text-rose-300 cursor-pointer"
             >
-              <span>Configure Strategy</span>
+              <span>Configure &amp; Trade</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>

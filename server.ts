@@ -1,6 +1,7 @@
 import express from 'express';
 import { execFile } from 'child_process';
 import fs from 'fs';
+import http from 'http';
 import os from 'os';
 import path from 'path';
 import {
@@ -8,6 +9,8 @@ import {
   loadPersistedSettings,
   savePersistedSettings,
 } from './src/server/settingsStore';
+import { sharedDerivEngine } from './src/server/derivEngine';
+import { redactDerivSecrets } from './src/server/derivTokenStore';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -323,18 +326,217 @@ app.use('/api/bridge', async (req, res) => {
   }
 });
 
-// Serve built production frontend in packaged desktop mode
-if (distReady) {
-  app.use(express.static(distDir));
-  app.get('*', (_req, res) => {
-    res.sendFile(indexHtmlPath);
-  });
-} else {
-  writeLog('ERROR', `Frontend bundle missing at ${indexHtmlPath} (appRoot=${appRoot}, cwd=${process.cwd()})`);
-  app.get('*', (_req, res) => {
-    res.status(500).send(
-      `MT5 Trader frontend assets were not found at "${distDir}". Reinstall the application or verify the dist directory.`
+// Independent Deriv Trading Engine API endpoints (server-held encrypted tokens & WebSocket)
+app.get('/api/deriv/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.status(200).json({ ok: true, snapshot: sharedDerivEngine.getSnapshot() });
+});
+
+app.post('/api/deriv/connect', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const accountMode = body.accountMode === 'REAL' ? 'REAL' : 'DEMO';
+    const appId = typeof body.appId === 'string' ? body.appId.trim().slice(0, 32) : undefined;
+    const token = typeof body.token === 'string' ? body.token.trim() : undefined;
+    const useStoredToken = body.useStoredToken !== false;
+    const realConfirmed = body.realConfirmed === true;
+
+    const snapshot = await sharedDerivEngine.connect({
+      accountMode,
+      appId,
+      token,
+      useStoredToken,
+      realConfirmed,
+    });
+    writeLog(
+      'INFO',
+      `Deriv ${accountMode} account connected (${snapshot.account.loginid}, ${snapshot.account.currency})`
     );
+    res.status(200).json({ ok: true, snapshot });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'Unable to connect Deriv account';
+    const safeMsg = redactDerivSecrets(rawMsg, [
+      typeof req.body?.token === 'string' ? req.body.token : '',
+    ]);
+    writeLog('WARN', `POST /api/deriv/connect rejected: ${safeMsg}`);
+    res.status(400).json({ ok: false, error: safeMsg });
+  }
+});
+
+app.post('/api/deriv/disconnect', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const clearToken = body.clearToken === true;
+  const accountMode =
+    body.accountMode === 'REAL' || body.accountMode === 'DEMO' ? body.accountMode : undefined;
+  const snapshot = sharedDerivEngine.disconnect({ clearToken, accountMode });
+  res.status(200).json({ ok: true, snapshot });
+});
+
+app.post('/api/deriv/config', (req, res) => {
+  const cfg = req.body?.config;
+  if (cfg && typeof cfg === 'object') {
+    sharedDerivEngine.updateConfig(cfg);
+  }
+  res.status(200).json({ ok: true, snapshot: sharedDerivEngine.getSnapshot() });
+});
+
+app.post('/api/deriv/assets', async (req, res) => {
+  const appId = typeof req.body?.appId === 'string' ? req.body.appId : undefined;
+  const result = await sharedDerivEngine.fetchVolatilityAssets(appId);
+  res.status(200).json({ ok: true, ...result });
+});
+
+app.post('/api/deriv/verify-contract', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const symbol = typeof body.symbol === 'string' ? body.symbol.trim() : 'R_100';
+  const tradeType = body.tradeType === 'OPTIONS' ? 'OPTIONS' : 'ACCUMULATORS';
+  const growthRate =
+    typeof body.growthRate === 'number' && Number.isFinite(body.growthRate)
+      ? body.growthRate
+      : undefined;
+  const appId = typeof body.appId === 'string' ? body.appId : undefined;
+  const result = await sharedDerivEngine.verifyContractAvailability({
+    symbol,
+    tradeType,
+    growthRate: growthRate as any,
+    appId,
+  });
+  res.status(200).json({ ok: true, result });
+});
+
+app.post('/api/deriv/proposal', async (req, res) => {
+  try {
+    const quote = await sharedDerivEngine.requestProposal(req.body?.config);
+    res.status(200).json({ ok: true, quote, snapshot: sharedDerivEngine.getSnapshot() });
+  } catch (err) {
+    const safeMsg = redactDerivSecrets(
+      err instanceof Error ? err.message : 'Proposal request failed'
+    );
+    res.status(400).json({ ok: false, error: safeMsg });
+  }
+});
+
+app.post('/api/deriv/bot/start', async (req, res) => {
+  try {
+    const cfg = req.body?.config;
+    if (!cfg || typeof cfg !== 'object') {
+      res.status(400).json({ ok: false, error: 'Missing Deriv bot configuration' });
+      return;
+    }
+    const snapshot = await sharedDerivEngine.startBot(cfg);
+    res.status(200).json({ ok: true, snapshot });
+  } catch (err) {
+    const safeMsg = redactDerivSecrets(
+      err instanceof Error ? err.message : 'Unable to start Deriv bot'
+    );
+    writeLog('WARN', `POST /api/deriv/bot/start rejected: ${safeMsg}`);
+    res.status(400).json({ ok: false, error: safeMsg });
+  }
+});
+
+app.post('/api/deriv/bot/stop', (req, res) => {
+  const reason =
+    typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim()
+      : 'Stopped by user';
+  const snapshot = sharedDerivEngine.stopBot(reason);
+  res.status(200).json({ ok: true, snapshot });
+});
+
+app.post('/api/deriv/bot/reset', (_req, res) => {
+  try {
+    const snapshot = sharedDerivEngine.resetSession();
+    res.status(200).json({ ok: true, snapshot });
+  } catch (err) {
+    const safeMsg = redactDerivSecrets(
+      err instanceof Error ? err.message : 'Unable to reset Deriv session'
+    );
+    res.status(400).json({ ok: false, error: safeMsg });
+  }
+});
+
+app.post('/api/deriv/contract/sell', async (req, res) => {
+  try {
+    const contractId = Number(req.body?.contractId);
+    if (!Number.isFinite(contractId) || contractId <= 0) {
+      res.status(400).json({ ok: false, error: 'Invalid Deriv contractId' });
+      return;
+    }
+    const result = await sharedDerivEngine.sellContract(contractId);
+    res.status(200).json({ ok: true, ...result, snapshot: sharedDerivEngine.getSnapshot() });
+  } catch (err) {
+    const safeMsg = redactDerivSecrets(
+      err instanceof Error ? err.message : 'Unable to sell Deriv contract'
+    );
+    res.status(400).json({ ok: false, error: safeMsg });
+  }
+});
+
+app.post('/api/deriv/sync', async (_req, res) => {
+  try {
+    const snapshot = await sharedDerivEngine.syncAll();
+    res.status(200).json({ ok: true, snapshot });
+  } catch (err) {
+    const safeMsg = redactDerivSecrets(
+      err instanceof Error ? err.message : 'Unable to sync Deriv account'
+    );
+    res.status(400).json({ ok: false, error: safeMsg });
+  }
+});
+
+const isDevViteMode = process.argv.includes('--dev');
+
+async function startServer(): Promise<void> {
+  const httpServer = http.createServer(app);
+
+  if (isDevViteMode) {
+    // Non-literal specifier ensures esbuild production bundle (server.cjs) does not bundle vite
+    const vitePkg = 'vite';
+    const { createServer } = (await import(vitePkg)) as {
+      createServer: (opts: any) => Promise<{ middlewares: express.RequestHandler }>;
+    };
+    const hmrOption = process.env.DISABLE_HMR === 'true' ? false : { server: httpServer };
+    const vite = await createServer({
+      server: {
+        middlewareMode: true,
+        hmr: hmrOption,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (distReady) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(indexHtmlPath);
+    });
+  } else {
+    writeLog(
+      'ERROR',
+      `Frontend bundle missing at ${indexHtmlPath} (appRoot=${appRoot}, cwd=${process.cwd()})`
+    );
+    app.get('*', (_req, res) => {
+      res
+        .status(500)
+        .send(
+          `MT5 Trader frontend assets were not found at "${distDir}". Reinstall the application or verify the dist directory.`
+        );
+    });
+  }
+
+  const listenHost = isDevViteMode ? '0.0.0.0' : HOST;
+  httpServer.listen(PORT, listenHost, () => {
+    writeLog(
+      'INFO',
+      `MT5 Multi-Broker Trader UI listening on http://${listenHost}:${PORT} (bridge=${BRIDGE_ORIGIN}, appRoot=${appRoot}, distReady=${distReady}, devVite=${isDevViteMode})`
+    );
+  });
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    writeLog(
+      'ERROR',
+      `Failed to bind desktop server on http://${listenHost}:${PORT}: ${err.code || 'ERR'} ${err.message}`
+    );
+    process.exit(1);
   });
 }
 
@@ -347,17 +549,4 @@ process.on('unhandledRejection', (reason) => {
   writeLog('ERROR', `Unhandled rejection: ${String(reason)}`);
 });
 
-const server = app.listen(PORT, HOST, () => {
-  writeLog(
-    'INFO',
-    `MT5 Multi-Broker Trader Desktop UI listening on http://${HOST}:${PORT} (bridge=${BRIDGE_ORIGIN}, appRoot=${appRoot}, distReady=${distReady})`
-  );
-});
-
-server.on('error', (err: NodeJS.ErrnoException) => {
-  writeLog(
-    'ERROR',
-    `Failed to bind desktop server on http://${HOST}:${PORT}: ${err.code || 'ERR'} ${err.message}`
-  );
-  process.exit(1);
-});
+void startServer();
