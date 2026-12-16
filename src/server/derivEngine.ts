@@ -1088,6 +1088,13 @@ export class DerivTradingEngine {
     }
 
     if (this.settledContractIds.has(cid)) {
+      if (this.openContracts.size === 0 && this.executionPhase === 'OPEN_CONTRACT') {
+        this.executionPhase = this.pendingBuy
+          ? this.pendingRecovery
+            ? 'RECOVERING_PURCHASE'
+            : 'PURCHASING'
+          : 'IDLE';
+      }
       this.emitSnapshot();
       return;
     }
@@ -1171,18 +1178,20 @@ export class DerivTradingEngine {
 
       if (nextSession.stoppedReason === 'PROFIT_THRESHOLD') {
         this.running = false;
-        this.executionPhase = 'IDLE';
+        this.executionPhase = this.openContracts.size > 0 ? 'OPEN_CONTRACT' : 'IDLE';
         this.appendLog(
           `Profit threshold reached (+$${nextSession.sessionProfit.toFixed(2)}). Bot stopped.`,
           'WARN'
         );
       } else if (nextSession.stoppedReason === 'LOSS_THRESHOLD') {
         this.running = false;
-        this.executionPhase = 'IDLE';
+        this.executionPhase = this.openContracts.size > 0 ? 'OPEN_CONTRACT' : 'IDLE';
         this.appendLog(
           `Loss threshold reached ($${nextSession.sessionProfit.toFixed(2)}). Bot stopped.`,
           'WARN'
         );
+      } else if (this.openContracts.size > 0) {
+        this.executionPhase = 'OPEN_CONTRACT';
       } else if (this.running) {
         this.executionPhase = 'IDLE';
         this.scheduleNextCycle(1200);
@@ -1190,15 +1199,20 @@ export class DerivTradingEngine {
         this.executionPhase = 'IDLE';
       }
     } else {
-      if (!this.running) {
-        this.executionPhase = 'IDLE';
-      }
       this.appendLog(
         `Recovered contract #${cid} settled (${realizedProfit >= 0 ? '+' : ''}$${realizedProfit.toFixed(
           2
         )} ${updatedContract.currency})`,
         'TRADE'
       );
+      if (this.openContracts.size > 0) {
+        this.executionPhase = 'OPEN_CONTRACT';
+      } else {
+        this.executionPhase = 'IDLE';
+        if (this.running) {
+          this.scheduleNextCycle(1200);
+        }
+      }
     }
 
     // Refresh live balance right after settlement in case subscription update lags
@@ -1683,9 +1697,14 @@ export class DerivTradingEngine {
       }
     }
 
-    if (this.pendingRecovery || this.executionPhase === 'RECOVERING_PURCHASE') {
+    if (
+      this.pendingRecovery ||
+      this.pendingBuy ||
+      this.executionPhase === 'RECOVERING_PURCHASE' ||
+      this.executionPhase === 'PURCHASING'
+    ) {
       throw new Error(
-        'Cannot start new purchases while an earlier interrupted purchase is still being reconciled.'
+        'Cannot start new purchases while an in-flight or earlier interrupted purchase is still being reconciled.'
       );
     }
 
@@ -1775,6 +1794,12 @@ export class DerivTradingEngine {
       this.executionPhase = 'OPEN_CONTRACT';
       this.appendLog(
         `Deriv Bot stopped (${reason}). No new contracts will be placed; monitoring ${this.openContracts.size} open contract(s) until settlement.`,
+        'WARN'
+      );
+    } else if (this.executionPhase === 'PURCHASING' || (this.pendingBuy && !this.pendingRecovery)) {
+      this.executionPhase = 'PURCHASING';
+      this.appendLog(
+        `Deriv Bot stopped (${reason}). No new contracts will be placed; awaiting confirmation of in-flight purchase.`,
         'WARN'
       );
     } else if (this.executionPhase !== 'RECOVERING_PURCHASE') {

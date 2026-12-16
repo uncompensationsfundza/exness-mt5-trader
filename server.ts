@@ -495,11 +495,14 @@ async function startServer(): Promise<void> {
     const { createServer } = (await import(vitePkg)) as {
       createServer: (opts: any) => Promise<{ middlewares: express.RequestHandler }>;
     };
-    const hmrOption = process.env.DISABLE_HMR === 'true' ? false : { server: httpServer };
+    const disableHmr = process.env.DISABLE_HMR === 'true';
+    const hmrOption = disableHmr ? false : { server: httpServer };
     const vite = await createServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
         hmr: hmrOption,
+        ws: { server: httpServer },
       },
       appType: 'spa',
     });
@@ -538,6 +541,22 @@ async function startServer(): Promise<void> {
     );
     process.exit(1);
   });
+
+  const shutdown = (signal: string) => {
+    writeLog('INFO', `Received ${signal}; closing Deriv engine and HTTP server`);
+    try {
+      sharedDerivEngine.destroy();
+    } catch {
+      // ignore teardown errors
+    }
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 process.on('uncaughtException', (err) => {

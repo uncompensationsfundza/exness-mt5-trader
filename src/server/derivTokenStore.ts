@@ -19,6 +19,16 @@ interface TokenMap {
   REAL?: string;
 }
 
+interface VaultCacheEntry {
+  vaultPath: string;
+  exists: boolean;
+  mtimeMs: number;
+  size: number;
+  map: TokenMap;
+}
+
+let tokenMapCache: VaultCacheEntry | null = null;
+
 export function resolveDerivDataDir(): string {
   if (process.env.EXNESS_DATA_DIR && process.env.EXNESS_DATA_DIR.trim()) {
     return path.resolve(process.env.EXNESS_DATA_DIR.trim());
@@ -126,9 +136,34 @@ function decryptWithWinDpapi(ciphertextB64: string): string {
 
 function readTokenMap(): TokenMap {
   const vaultPath = getDerivTokenVaultPath();
-  if (!fs.existsSync(vaultPath)) {
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.statSync(vaultPath);
+  } catch {
+    stat = null;
+  }
+
+  if (!stat) {
+    tokenMapCache = {
+      vaultPath,
+      exists: false,
+      mtimeMs: 0,
+      size: 0,
+      map: {},
+    };
     return {};
   }
+
+  if (
+    tokenMapCache &&
+    tokenMapCache.exists &&
+    tokenMapCache.vaultPath === vaultPath &&
+    tokenMapCache.mtimeMs === stat.mtimeMs &&
+    tokenMapCache.size === stat.size
+  ) {
+    return { ...tokenMapCache.map };
+  }
+
   try {
     const raw = fs.readFileSync(vaultPath, 'utf8');
     const parsed = JSON.parse(raw) as EncryptedVaultFile;
@@ -164,7 +199,14 @@ function readTokenMap(): TokenMap {
     if (typeof tokenObj.REAL === 'string' && tokenObj.REAL.trim()) {
       result.REAL = tokenObj.REAL.trim();
     }
-    return result;
+    tokenMapCache = {
+      vaultPath,
+      exists: true,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      map: { ...result },
+    };
+    return { ...result };
   } catch {
     return {};
   }
@@ -187,6 +229,13 @@ function writeTokenMap(map: TokenMap): void {
     if (fs.existsSync(vaultPath)) {
       fs.unlinkSync(vaultPath);
     }
+    tokenMapCache = {
+      vaultPath,
+      exists: false,
+      mtimeMs: 0,
+      size: 0,
+      map: {},
+    };
     return;
   }
 
@@ -219,6 +268,18 @@ function writeTokenMap(map: TokenMap): void {
     fs.chmodSync(vaultPath, 0o600);
   } catch {
     // ignore chmod on Windows
+  }
+  try {
+    const stat = fs.statSync(vaultPath);
+    tokenMapCache = {
+      vaultPath,
+      exists: true,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      map: { ...cleanPayload },
+    };
+  } catch {
+    tokenMapCache = null;
   }
 }
 

@@ -818,4 +818,251 @@ describe('DerivTradingEngine Lifecycle (Mocked Official Deriv WebSocket Response
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('continues to next cycle after pre-existing recovered open contract settles while running and protects in-flight PURCHASING on stop/start', async () => {
+    const tmpDir = makeTempDataDir();
+    const prevDir = process.env.EXNESS_DATA_DIR;
+    process.env.EXNESS_DATA_DIR = tmpDir;
+
+    let currentSocket!: MockDerivSocket;
+    let portfolioPhase: 'PREEXISTING' | 'EMPTY' = 'PREEXISTING';
+    let holdBuyResponse = false;
+    const delayed: { reply: (() => void) | null } = { reply: null };
+    let buyCount = 0;
+
+    const engine = new DerivTradingEngine({
+      socketFactory: () => {
+        currentSocket = new MockDerivSocket((payload, s) => {
+          if (payload.authorize) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'authorize',
+              authorize: { loginid: 'VRTC555', currency: 'USD', balance: 400, is_virtual: 1 },
+            });
+          } else if (payload.balance) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'balance',
+              subscription: { id: 'b555' },
+              balance: { balance: 400, currency: 'USD', loginid: 'VRTC555' },
+            });
+          } else if (payload.portfolio) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'portfolio',
+              portfolio: {
+                contracts:
+                  portfolioPhase === 'PREEXISTING'
+                    ? [
+                        {
+                          contract_id: 660001,
+                          contract_type: 'ACCU',
+                          symbol: 'R_100',
+                          buy_price: 1,
+                          payout: 10,
+                          date_start: 1700003000,
+                          shortcode: 'ACCU_R_100_1',
+                        },
+                      ]
+                    : [],
+              },
+            });
+          } else if (payload.profit_table) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'profit_table',
+              profit_table: { transactions: [] },
+            });
+          } else if (payload.statement) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'statement',
+              statement: { transactions: [] },
+            });
+          } else if (payload.ticks) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'tick',
+              subscription: { id: 't555' },
+              tick: { symbol: payload.ticks, epoch: 1700003005, quote: 1500.0 },
+            });
+          } else if (payload.contracts_for) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'contracts_for',
+              contracts_for: {
+                available: [
+                  {
+                    contract_type: 'ACCU',
+                    contract_category: 'accumulator',
+                    growth_rate_range: [0.01, 0.02, 0.03, 0.04, 0.05],
+                  },
+                ],
+              },
+            });
+          } else if (payload.proposal) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'proposal',
+              proposal: {
+                id: 'prop-next-1',
+                ask_price: payload.amount,
+                payout: 15,
+                spot: 1500.0,
+                spot_time: 1700003010,
+                longcode: 'Accumulate',
+              },
+            });
+          } else if (payload.buy) {
+            buyCount += 1;
+            const reply = () => {
+              s.pushMessage({
+                req_id: payload.req_id,
+                msg_type: 'buy',
+                buy: {
+                  contract_id: 660000 + buyCount + 10,
+                  transaction_id: 9000 + buyCount,
+                  buy_price: payload.price,
+                  balance_after: 400 - payload.price,
+                  payout: 15,
+                  start_time: 1700003011,
+                },
+              });
+            };
+            if (holdBuyResponse) {
+              delayed.reply = reply;
+            } else {
+              reply();
+            }
+          } else if (payload.proposal_open_contract) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'proposal_open_contract',
+              ...(payload.subscribe ? { subscription: { id: `poc-${payload.contract_id}` } } : {}),
+              proposal_open_contract: {
+                contract_id: payload.contract_id,
+                contract_type: 'ACCU',
+                underlying: 'R_100',
+                buy_price: 1,
+                profit: 0.1,
+                status: 'open',
+                is_sold: 0,
+                is_settled: 0,
+                is_valid_to_sell: 1,
+              },
+            });
+          }
+        });
+        return currentSocket;
+      },
+    });
+
+    try {
+      await engine.connect({ accountMode: 'DEMO', appId: '1089', token: 'vrtc-555' });
+      const cfg = makeConfig({
+        tradeType: 'ACCUMULATORS',
+        strategyId: 'accu_martingale',
+        initialStake: 1,
+        growthRate: 0.02,
+        takeProfit: 2,
+        profitThreshold: 10,
+        lossThreshold: 10,
+      });
+
+      // Start bot while pre-existing contract #660001 (no trackedMeta) is open
+      await engine.startBot(cfg);
+      assert.equal(engine.getSnapshot().executionPhase, 'OPEN_CONTRACT');
+      assert.equal(buyCount, 0);
+
+      // Settle pre-existing contract #660001 while bot is still running
+      portfolioPhase = 'EMPTY';
+      currentSocket.pushMessage({
+        msg_type: 'proposal_open_contract',
+        proposal_open_contract: {
+          contract_id: 660001,
+          contract_type: 'ACCU',
+          underlying: 'R_100',
+          buy_price: 1,
+          sell_price: 1.5,
+          profit: 0.5,
+          status: 'sold',
+          is_sold: 1,
+          is_settled: 1,
+          is_valid_to_sell: 0,
+        },
+      });
+
+      // Wait >1.2s scheduled cycle to verify bot automatically proceeds to buy the next contract
+      await new Promise((r) => setTimeout(r, 1350));
+      assert.equal(buyCount, 1);
+
+      // Clean up open contract #660011 and verify PURCHASING stop/start guard
+      engine.stopBot('pause before delayed buy test');
+      currentSocket.pushMessage({
+        msg_type: 'proposal_open_contract',
+        proposal_open_contract: {
+          contract_id: 660011,
+          contract_type: 'ACCU',
+          underlying: 'R_100',
+          buy_price: 1,
+          sell_price: 1.2,
+          profit: 0.2,
+          status: 'sold',
+          is_sold: 1,
+          is_settled: 1,
+          is_valid_to_sell: 0,
+        },
+      });
+
+      holdBuyResponse = true;
+      await engine.startBot(cfg);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(engine.getSnapshot().executionPhase, 'PURCHASING');
+
+      // Stopping during an in-flight buy must preserve PURCHASING (not falsely flip IDLE)
+      const stoppedSnap = engine.stopBot('user clicked stop mid-buy');
+      assert.equal(stoppedSnap.running, false);
+      assert.equal(stoppedSnap.executionPhase, 'PURCHASING');
+
+      // Starting another cycle while in-flight buy has not settled must be blocked
+      await assert.rejects(() => engine.startBot(cfg), /in-flight/i);
+
+      // Resolve delayed buy reply cleanly
+      delayed.reply?.();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(engine.getSnapshot().executionPhase, 'OPEN_CONTRACT');
+      assert.equal(engine.getSnapshot().openContracts.length, 1);
+    } finally {
+      engine.destroy();
+      if (prevDir === undefined) delete process.env.EXNESS_DATA_DIR;
+      else process.env.EXNESS_DATA_DIR = prevDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates vault cache cleanly across EXNESS_DATA_DIR switches and token updates', () => {
+    const dirA = makeTempDataDir();
+    const dirB = makeTempDataDir();
+    const prevDir = process.env.EXNESS_DATA_DIR;
+
+    try {
+      process.env.EXNESS_DATA_DIR = dirA;
+      saveDerivToken('DEMO', 'tok-dir-a');
+      assert.equal(loadDerivToken('DEMO'), 'tok-dir-a');
+
+      process.env.EXNESS_DATA_DIR = dirB;
+      assert.equal(loadDerivToken('DEMO'), '');
+      saveDerivToken('DEMO', 'tok-dir-b');
+      assert.equal(loadDerivToken('DEMO'), 'tok-dir-b');
+
+      process.env.EXNESS_DATA_DIR = dirA;
+      assert.equal(loadDerivToken('DEMO'), 'tok-dir-a');
+    } finally {
+      if (prevDir === undefined) delete process.env.EXNESS_DATA_DIR;
+      else process.env.EXNESS_DATA_DIR = prevDir;
+      fs.rmSync(dirA, { recursive: true, force: true });
+      fs.rmSync(dirB, { recursive: true, force: true });
+    }
+  });
 });
+
