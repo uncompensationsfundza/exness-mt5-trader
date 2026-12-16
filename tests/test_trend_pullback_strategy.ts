@@ -30,7 +30,6 @@ import {
   savePersistedSettings,
   validatePersistedSettings,
 } from '../src/server/settingsStore';
-import { evaluateEquityKillSwitch } from '../src/services/riskProtection';
 import { APPROVED_INSTRUMENT_BASES } from '../src/services/instrumentUniverse';
 import { MarketSymbol, OpenTrade } from '../src/types/trading';
 
@@ -426,27 +425,6 @@ test('Preserves 0.01 fixed lots, Nearest Pivot SL / Pivot-RR TP, 8-symbol whitel
   const oil = makeTestMarket('USOILm', valid.bars, { spreadPoints: 10 });
   const oilEval = evaluateTrendPullbackForMarket(oil, DEFAULT_TREND_PULLBACK_CONFIG, 500, 0.01);
   assert.equal(oilEval.signal, null);
-
-  // Target Equity Goal Kill-Switch continues blocking auto-trade once reached
-  const killRes = evaluateEquityKillSwitch(
-    {
-      enabled: true,
-      targetType: 'PROFIT_TARGET',
-      targetAmount: 50,
-      baselineEquity: 500,
-      triggered: false,
-      triggeredAt: null,
-      triggeredEquity: null,
-      triggeredReason: null,
-    },
-    {
-      equity: 555,
-      dataSourceMode: 'SIMULATION',
-      mt5Connected: false,
-    }
-  );
-  assert.equal(killRes.reachedNow, true);
-  assert.equal(killRes.canExecuteAutoTrade, false);
 });
 
 test('Settings validation & persistence preserve Trend-Pullback Confluence EA configuration across restarts', () => {

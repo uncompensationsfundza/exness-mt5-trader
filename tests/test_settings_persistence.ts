@@ -580,9 +580,6 @@ test('migrates legacy saved settings (enableSessionFilter: true -> false) withou
     assert.equal(firstBoot.data.trendPullback.rsiBuyMax, 42);
     assert.equal(firstBoot.data.trendPullback.rsiSellMin, 58);
     assert.equal(firstBoot.data.trendPullback.maxSpreadPoints, 25);
-    assert.equal(firstBoot.data.equityKillSwitch.enabled, true);
-    assert.equal(firstBoot.data.equityKillSwitch.targetAmount, 250);
-    assert.equal(firstBoot.data.equityKillSwitch.baselineEquity, 1000);
 
     // Simulated Windows/app restart reloads cleanly and keeps Allow All Market Hours active
     const secondBoot = loadPersistedSettings(filePath);
@@ -609,7 +606,7 @@ test('migrates legacy saved settings (enableSessionFilter: true -> false) withou
   }
 });
 
-test('persists selected mt5TerminalPath, Equity Goal targetAction, and Emergency Equity Stop across restarts while rejecting invalid floor', async () => {
+test('persists selected mt5TerminalPath and derivBotConfig across restarts while rejecting invalid Deriv config', async () => {
   const workDir = makeTempDir('exness-universal-settings-');
   const localAppData = path.join(workDir, 'LocalAppData');
   const appDir = path.join(workDir, 'app');
@@ -654,7 +651,7 @@ test('persists selected mt5TerminalPath, Equity Goal targetAction, and Emergency
     try {
       await waitForServer(`http://127.0.0.1:${port}/health`);
 
-      const badFloorRes = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+      const badDerivRes = await fetch(`http://127.0.0.1:${port}/api/settings`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -664,17 +661,21 @@ test('persists selected mt5TerminalPath, Equity Goal targetAction, and Emergency
           scannerEnabled: true,
           disabledSymbols: [],
           preferredAccountMode: 'DEMO',
-          emergencyEquityStop: {
-            enabled: true,
-            stopBelowEquity: -10,
-            triggered: false,
-            triggeredAt: null,
-            triggeredEquity: null,
-            triggeredReason: null,
+          derivBotConfig: {
+            tradeType: 'ACCUMULATORS',
+            strategyId: 'accu_martingale',
+            symbol: 'R_100',
+            initialStake: 0,
+            growthRate: 0.03,
+            profitThreshold: 25,
+            lossThreshold: 15,
+            size: 2,
+            sellCondition: 'TAKE_PROFIT',
+            takeProfit: 4,
           },
         }),
       });
-      assert.equal(badFloorRes.status, 400);
+      assert.equal(badDerivRes.status, 400);
 
       const customTermPath = 'C:\\Program Files\\IC Markets MetaTrader 5\\terminal64.exe';
       const saveOk = await fetch(`http://127.0.0.1:${port}/api/settings`, {
@@ -688,24 +689,19 @@ test('persists selected mt5TerminalPath, Equity Goal targetAction, and Emergency
           scannerEnabled: true,
           disabledSymbols: [],
           preferredAccountMode: 'DEMO',
-          equityKillSwitch: {
-            enabled: true,
-            targetType: 'ACCOUNT_EQUITY',
-            targetAmount: 5000,
-            targetAction: 'CLOSE_BOT_POSITIONS',
-            baselineEquity: 4000,
-            triggered: false,
-            triggeredAt: null,
-            triggeredEquity: null,
-            triggeredReason: null,
-          },
-          emergencyEquityStop: {
-            enabled: true,
-            stopBelowEquity: 1500,
-            triggered: false,
-            triggeredAt: null,
-            triggeredEquity: null,
-            triggeredReason: null,
+          derivBotConfig: {
+            tradeType: 'ACCUMULATORS',
+            strategyId: 'accu_1_3_2_6',
+            symbol: '1HZ75V',
+            initialStake: 2,
+            growthRate: 0.04,
+            profitThreshold: 30,
+            lossThreshold: 12,
+            size: 1,
+            sellCondition: 'TAKE_PROFIT',
+            takeProfit: 5,
+            accountMode: 'DEMO',
+            realConfirmed: false,
           },
         }),
       });
@@ -715,15 +711,29 @@ test('persists selected mt5TerminalPath, Equity Goal targetAction, and Emergency
       const json = (await reloaded.json()) as {
         data: {
           mt5TerminalPath?: string;
-          equityKillSwitch: { targetAction?: string; targetAmount: number };
-          emergencyEquityStop?: { enabled: boolean; stopBelowEquity: number };
+          derivBotConfig?: {
+            tradeType: string;
+            strategyId: string;
+            symbol: string;
+            initialStake: number;
+            growthRate: number;
+            profitThreshold: number;
+            lossThreshold: number;
+            takeProfit: number;
+            accountMode: string;
+          };
         };
       };
       assert.equal(json.data.mt5TerminalPath, customTermPath);
-      assert.equal(json.data.equityKillSwitch.targetAction, 'CLOSE_BOT_POSITIONS');
-      assert.equal(json.data.equityKillSwitch.targetAmount, 5000);
-      assert.equal(json.data.emergencyEquityStop?.enabled, true);
-      assert.equal(json.data.emergencyEquityStop?.stopBelowEquity, 1500);
+      assert.equal(json.data.derivBotConfig?.tradeType, 'ACCUMULATORS');
+      assert.equal(json.data.derivBotConfig?.strategyId, 'accu_1_3_2_6');
+      assert.equal(json.data.derivBotConfig?.symbol, '1HZ75V');
+      assert.equal(json.data.derivBotConfig?.initialStake, 2);
+      assert.equal(json.data.derivBotConfig?.growthRate, 0.04);
+      assert.equal(json.data.derivBotConfig?.profitThreshold, 30);
+      assert.equal(json.data.derivBotConfig?.lossThreshold, 12);
+      assert.equal(json.data.derivBotConfig?.takeProfit, 5);
+      assert.equal(json.data.derivBotConfig?.accountMode, 'DEMO');
     } finally {
       child.kill();
     }

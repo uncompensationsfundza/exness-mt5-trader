@@ -1,8 +1,10 @@
 export type NavTab =
+  | 'home'
   | 'dashboard'
+  | 'bot-builder'
+  | 'chart'
+  | 'menu'
   | 'strategies'
-  | 'recovery'
-  | 'risk-control'
   | 'open-trades'
   | 'settings'
   | 'logs'
@@ -37,8 +39,6 @@ export type DataSourceMode = 'LIVE_MT5' | 'SIMULATION';
 export type AccountTradeMode = 'DEMO' | 'REAL' | 'CONTEST' | 'UNKNOWN';
 
 export type AccountMarginMode = 'HEDGING' | 'NETTING' | 'EXCHANGE' | 'UNKNOWN';
-
-export type EquityGoalTargetAction = 'PAUSE_NEW_ENTRIES' | 'CLOSE_BOT_POSITIONS';
 
 export interface Candle {
   time?: number;
@@ -139,179 +139,7 @@ export interface ClosedTrade extends OpenTrade {
     | 'Manual Close'
     | 'Take Profit'
     | 'Stop Loss'
-    | 'Quick Take Profit'
-    | 'Equity Goal Target'
-    | 'Emergency Stop'
-    | 'Hedge Basket Target'
-    | 'Hedge Basket Protection'
-    | 'Hedge Orphan Close'
-    | 'Manual Basket Close'
-    | 'Recovery Basket Target'
-    | 'Recovery Max Loss Limit'
-    | 'Recovery Orphan Close'
-    | 'Manual Recovery Close'
     | 'MT5 History';
-}
-
-export type BasketExitPolicy = 'CLOSE_ALL' | 'CLOSE_ORIGINAL_FIRST' | 'CLOSE_HEDGE_FIRST';
-
-export type OrphanHedgeAction = 'CLOSE_IMMEDIATELY' | 'KEEP_OPEN';
-
-export type HedgeStatusState =
-  | 'MONITORING_ORIGINAL'
-  | 'ADVERSE_DETECTED'
-  | 'HEDGE_SUBMITTED'
-  | 'HEDGE_CONFIRMED'
-  | 'HEDGE_REJECTED'
-  | 'BASKET_ACTIVE'
-  | 'BASKET_CLOSED';
-
-export interface ImmediateHedgeConfig {
-  enabled: boolean;
-  observationSeconds: number;
-  adverseTriggerPipsByBase: Record<string, number>;
-  hedgeRatio: number;
-  maxHedgesPerPosition: number;
-  maxTotalOpenPositions: number;
-  maxSpreadPoints: number;
-  minFreeMargin: number;
-  retryLimit: number;
-  basketNetProfitTarget: number;
-  basketExitPolicy: BasketExitPolicy;
-  enableMaxBasketLoss: boolean;
-  maxBasketLoss: number;
-  orphanHedgeAction: OrphanHedgeAction;
-}
-
-export interface HedgeLegRecord {
-  ticket: number;
-  symbol: string;
-  side: OrderSide;
-  requestedLots: number;
-  filledLots: number;
-  entryPrice: number;
-  currentPrice: number;
-  floatingProfit: number;
-  openedAt: string;
-  openTimeSec?: number;
-  partialFill: boolean;
-  comment: string;
-  isOpen: boolean;
-}
-
-export interface HedgeBasket {
-  basketId: string;
-  dataSourceMode: DataSourceMode;
-  symbol: string;
-  canonicalBase: string;
-  originalTicket: number;
-  originalSide: OrderSide;
-  originalLots: number;
-  originalEntryPrice: number;
-  originalCurrentPrice: number;
-  originalFloatingProfit: number;
-  originalOpenTimeSec?: number;
-  originalOpenedAt: string;
-  originalComment: string;
-  originalOpen: boolean;
-  hedges: HedgeLegRecord[];
-  status: HedgeStatusState;
-  statusDetail: string;
-  rejectionReason: string | null;
-  retryCount: number;
-  adverseMovePips: number;
-  triggerPips: number;
-  currentHedgeRatio: number;
-  combinedNetPnL: number;
-  createdAt: string;
-  updatedAt: string;
-  closedAt?: string;
-  closeReason?: string;
-}
-
-export type RecoveryLossTriggerMode = 'LOSS_AMOUNT' | 'ADVERSE_PIPS';
-
-export type RecoveryLotSizingMode = 'MATCH_ORIGINAL' | 'FIXED_LOTS';
-
-export type RecoveryOrphanAction = 'CLOSE_IMMEDIATELY' | 'KEEP_UNTIL_TARGET';
-
-export type RecoveryStatusState =
-  | 'MONITORING_ORIGINAL'
-  | 'LOSS_TRIGGER_REACHED'
-  | 'RECOVERY_SUBMITTED'
-  | 'RECOVERY_ACTIVE'
-  | 'RECOVERY_REJECTED'
-  | 'RECOVERY_CLOSED';
-
-export interface AutomaticRecoveryConfig {
-  enabled: boolean;
-  martingaleEnabled: false;
-  lossTriggerMode: RecoveryLossTriggerMode;
-  triggerLossAmount: number;
-  triggerAdversePips: number;
-  tradesPerBatch: number;
-  lotSizingMode: RecoveryLotSizingMode;
-  fixedRecoveryLots: number;
-  maxBatches: number;
-  batchStepLossAmount: number;
-  batchStepPips: number;
-  basketProfitTarget: number;
-  enableMaxBasketLoss: boolean;
-  maxBasketLoss: number;
-  maxTotalOpenPositions: number;
-  maxSpreadPoints: number;
-  minFreeMargin: number;
-  includeManualTrades: boolean;
-  orphanAction: RecoveryOrphanAction;
-}
-
-export interface RecoveryLegRecord {
-  ticket: number;
-  batchNumber: number;
-  legIndex: number;
-  symbol: string;
-  side: OrderSide;
-  requestedLots: number;
-  filledLots: number;
-  entryPrice: number;
-  currentPrice: number;
-  floatingProfit: number;
-  openedAt: string;
-  openTimeSec?: number;
-  partialFill: boolean;
-  comment: string;
-  isOpen: boolean;
-}
-
-export interface RecoveryBasket {
-  basketId: string;
-  dataSourceMode: DataSourceMode;
-  symbol: string;
-  canonicalBase: string;
-  originalTicket: number;
-  originalSide: OrderSide;
-  originalLots: number;
-  originalEntryPrice: number;
-  originalCurrentPrice: number;
-  originalFloatingProfit: number;
-  originalOpenTimeSec?: number;
-  originalOpenedAt: string;
-  originalComment: string;
-  originalOpen: boolean;
-  batchesOpened: number;
-  lastBatchAtMs?: number;
-  lastBatchEntryCombinedPnL?: number;
-  lastBatchAdversePips?: number;
-  legs: RecoveryLegRecord[];
-  status: RecoveryStatusState;
-  statusDetail: string;
-  rejectionReason: string | null;
-  adverseMovePips: number;
-  combinedNetPnL: number;
-  createdAt: string;
-  updatedAt: string;
-  closedAt?: string;
-  closeReason?: string;
 }
 
 export type LogLevel = 'success' | 'info' | 'warning' | 'error';
@@ -322,39 +150,6 @@ export interface ActivityLogItem {
   level: LogLevel;
   iconType: 'check' | 'search' | 'chart' | 'bridge' | 'rocket' | 'stop' | 'order' | 'info';
   message: string;
-}
-
-export type EquityKillSwitchTargetType = 'ACCOUNT_EQUITY' | 'PROFIT_TARGET';
-
-export interface EquityKillSwitchConfig {
-  enabled: boolean;
-  targetType: EquityKillSwitchTargetType;
-  targetAmount: number;
-  targetAction?: EquityGoalTargetAction;
-  baselineEquity: number | null;
-  triggered: boolean;
-  triggeredAt: string | null;
-  triggeredEquity: number | null;
-  triggeredReason: string | null;
-}
-
-export interface EmergencyEquityStopConfig {
-  enabled: boolean;
-  stopBelowEquity: number;
-  triggered: boolean;
-  triggeredAt: string | null;
-  triggeredEquity: number | null;
-  triggeredReason: string | null;
-}
-
-export interface FastProfitProtectionConfig {
-  enableQuickTakeProfit: boolean;
-  quickProfitPips: number;
-  enableTrailingProfit: boolean;
-  trailingActivationPips: number;
-  trailingDistancePips: number;
-  enableBreakEven: boolean;
-  breakEvenActivationPips: number;
 }
 
 export interface TradingSettings {

@@ -6,43 +6,35 @@ import {
   ArrowUpRight,
   BarChart2,
   Briefcase,
+  CandlestickChart as ChartIcon,
   Check,
   CheckCircle2,
   Clock,
   FileText,
-  Link2,
   Maximize2,
   Minimize2,
   Minus,
-  OctagonAlert,
   Pause,
   Play,
   RefreshCw,
-  Rocket,
-  Search,
-  Settings as SettingsIcon,
-  Shield,
   ShieldAlert,
-  ShieldCheck,
   Smartphone,
   Square,
   TrendingUp,
-  User,
   Wallet,
-  Wrench,
   X,
-  Zap,
 } from 'lucide-react';
 import { AboutView } from './components/AboutView';
 import { BrokerConnectionModal } from './components/BrokerConnectionModal';
 import { CandlestickChart } from './components/CandlestickChart';
+import { DerivBotBuilderView } from './components/DerivBotBuilderView';
 import { UniversalBotMark } from './components/ExnessLogo';
-import { HedgeMonitorPanel } from './components/HedgeMonitorPanel';
+import { HomeView } from './components/HomeView';
 import { LogsView } from './components/LogsView';
+import { MenuView } from './components/MenuView';
 import { MobileAppModal } from './components/MobileAppModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OpenTradesView } from './components/OpenTradesView';
-import { RecoveryMonitorPanel } from './components/RecoveryMonitorPanel';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { TrendPullbackDiagnosticsPanel } from './components/TrendPullbackDiagnosticsPanel';
@@ -93,58 +85,34 @@ import {
 } from './services/instrumentUniverse';
 import {
   calculateOrderStopsFromPips,
-  captureKillSwitchBaselineIfMissing,
-  DEFAULT_EMERGENCY_EQUITY_STOP,
-  DEFAULT_EQUITY_KILL_SWITCH,
-  DEFAULT_FAST_PROFIT_PROTECTION,
-  EMERGENCY_EQUITY_STOP_BANNER_TEXT,
-  evaluateEmergencyEquityStop,
-  evaluateEquityKillSwitch,
-  evaluatePositionFastProfitProtection,
-  isBotManagedTrade,
-  PROFIT_TARGET_BANNER_TEXT,
-  resetEmergencyEquityStopState,
-  resetEquityKillSwitchState,
-  SL_TP_MAX_PIPS,
-  SL_TP_MIN_PIPS,
-  triggerEmergencyEquityStopState,
-  triggerEquityKillSwitchState,
-  updateEquityGoalAndRearm,
-  validateEmergencyEquityStopConfig,
-  validateEquityKillSwitchConfig,
-  validateFastProfitProtectionConfig,
   validateSlTpSettings,
-} from './services/riskProtection';
+} from './services/mt5OrderMath';
 import {
-  assertOppositeDirection,
-  BOT_AUTO_COMMENT,
-  BOT_MANUAL_COMMENT,
-  buildHedgeOrderComment,
-  createDefaultImmediateHedgeConfig,
-  evaluateBasketExitDecision,
-  evaluateImmediateHedgeCandidates,
-  getOppositeSide,
-  isHedgeOrderComment,
-  reconcileHedgeBaskets,
-  validateImmediateHedgeConfig,
-} from './services/immediateHedgeManager';
+  authorizeDerivToken,
+  canStartDerivExecution,
+  FALLBACK_VOLATILITY_INDEX_ASSETS,
+  fetchDerivTickHistory,
+  fetchDerivVolatilityAssets,
+  subscribeDerivTicks,
+  verifyDerivContractAvailability,
+} from './services/derivApiClient';
 import {
-  loadPersistedHedgeBasketsClient,
-  savePersistedHedgeBasketsClient,
-} from './services/hedgeBasketsClient';
+  advanceDerivSessionState,
+  DEFAULT_DERIV_BOT_CONFIG,
+  getDerivStrategyTemplate,
+  initDerivSessionState,
+  roundUsd,
+  validateDerivBotConfig,
+} from './services/derivStrategies';
 import {
-  buildRecoveryOrderComment,
-  createDefaultAutomaticRecoveryConfig,
-  evaluateRecoveryCandidates,
-  evaluateRecoveryExitDecision,
-  isRecoveryOrderComment,
-  reconcileRecoveryBaskets,
-  validateAutomaticRecoveryConfig,
-} from './services/automaticRecoveryManager';
-import {
-  loadPersistedRecoveryBasketsClient,
-  savePersistedRecoveryBasketsClient,
-} from './services/recoveryBasketsClient';
+  DerivBotConfig,
+  DerivContractCheckResult,
+  DerivLogEntry,
+  DerivSessionState,
+  DerivTickPoint,
+  DerivTradeEntry,
+  DerivVolatilityAsset,
+} from './types/deriv';
 import {
   collectKnownBotTicketSets,
   loadPersistedBotTradeRecords,
@@ -156,30 +124,24 @@ import { calculateCompliantLotSize, evaluateMarketStrategy } from './services/st
 import {
   AccountInfo,
   ActivityLogItem,
-  AutomaticRecoveryConfig,
   BridgeStatus,
   Candle,
   ClosedTrade,
   DataSourceMode,
-  EmergencyEquityStopConfig,
-  EquityKillSwitchConfig,
-  FastProfitProtectionConfig,
-  HedgeBasket,
-  ImmediateHedgeConfig,
   MarketSymbol,
   MT5TerminalInfo,
   NavTab,
   OpenTrade,
   OrderSide,
   PivotEngulfingConfig,
-  RecoveryBasket,
-  RecoveryLegRecord,
   Timeframe,
-  TradingMode,
   TradingSettings,
   TradingStrategy,
   TrendPullbackConfig,
 } from './types/trading';
+
+const BOT_AUTO_COMMENT = 'ExnessMT5Trader-AUTO';
+const BOT_MANUAL_COMMENT = 'ExnessMT5Trader-MANUAL';
 
 function evaluateSelectedStrategy(
   mkt: MarketSymbol,
@@ -334,31 +296,28 @@ export function App() {
     ...DEFAULT_TREND_PULLBACK_CONFIG,
     tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
   }));
-  const [equityKillSwitch, setEquityKillSwitch] = useState<EquityKillSwitchConfig>(() => ({
-    ...DEFAULT_EQUITY_KILL_SWITCH,
+  // Independent Deriv Bot Builder state (isolated from MT5 bridge execution)
+  const [derivBotConfig, setDerivBotConfig] = useState<DerivBotConfig>(() => ({
+    ...DEFAULT_DERIV_BOT_CONFIG,
   }));
-  const [emergencyEquityStop, setEmergencyEquityStop] = useState<EmergencyEquityStopConfig>(() => ({
-    ...DEFAULT_EMERGENCY_EQUITY_STOP,
-  }));
-  const [inlineNextTarget, setInlineNextTarget] = useState<string>(
-    String(DEFAULT_EQUITY_KILL_SWITCH.targetAmount)
+  const [derivAssets, setDerivAssets] = useState<DerivVolatilityAsset[]>(
+    FALLBACK_VOLATILITY_INDEX_ASSETS
   );
-  const [fastProfitProtection, setFastProfitProtection] = useState<FastProfitProtectionConfig>(() => ({
-    ...DEFAULT_FAST_PROFIT_PROTECTION,
-  }));
-  const [immediateHedge, setImmediateHedge] = useState<ImmediateHedgeConfig>(() =>
-    createDefaultImmediateHedgeConfig()
+  const [derivAssetsLoading, setDerivAssetsLoading] = useState<boolean>(false);
+  const [derivAssetsFromApi, setDerivAssetsFromApi] = useState<boolean>(false);
+  const [derivAssetsError, setDerivAssetsError] = useState<string | null>(null);
+  const [derivContractCheck, setDerivContractCheck] =
+    useState<DerivContractCheckResult | null>(null);
+  const [derivLiveTick, setDerivLiveTick] = useState<DerivTickPoint | null>(null);
+  const [derivTickHistory, setDerivTickHistory] = useState<DerivTickPoint[]>([]);
+  const [derivRunning, setDerivRunning] = useState<boolean>(false);
+  const [derivSessionState, setDerivSessionState] = useState<DerivSessionState>(() =>
+    initDerivSessionState(DEFAULT_DERIV_BOT_CONFIG)
   );
-  const [hedgeBaskets, setHedgeBaskets] = useState<HedgeBasket[]>([]);
-  const [hedgeAccountBlockedReason, setHedgeAccountBlockedReason] = useState<string | null>(null);
-  const [automaticRecovery, setAutomaticRecovery] = useState<AutomaticRecoveryConfig>(() =>
-    createDefaultAutomaticRecoveryConfig()
-  );
-  const [recoveryBaskets, setRecoveryBaskets] = useState<RecoveryBasket[]>([]);
-  const [recoveryAccountBlockedReason, setRecoveryAccountBlockedReason] = useState<string | null>(
-    null
-  );
-  const [showKillSwitchResetModal, setShowKillSwitchResetModal] = useState(false);
+  const [derivTrades, setDerivTrades] = useState<DerivTradeEntry[]>([]);
+  const [derivLogs, setDerivLogs] = useState<DerivLogEntry[]>([]);
+  const [chartFeedMode, setChartFeedMode] = useState<'MT5' | 'DERIV'>('MT5');
+
   const [pivotTrendCandles, setPivotTrendCandles] = useState<Record<string, Candle[]>>({});
   const [manualLots, setManualLots] = useState<number>(0.10);
   const [isScanning, setIsScanning] = useState(false);
@@ -379,24 +338,10 @@ export function App() {
   const nextSimTradeIdRef = useRef<number>(3);
   const autoTickCounterRef = useRef<number>(0);
   const isPollingBridgeRef = useRef<boolean>(false);
-  const isFastHedgeTickingRef = useRef<boolean>(false);
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
-  const inFlightProtectionTicketsRef = useRef<Set<number>>(new Set());
-  const inFlightHedgeOriginalsRef = useRef<Set<number>>(new Set());
-  const inFlightBasketCloseRef = useRef<Set<string>>(new Set());
-  const inFlightRecoveryOriginalsRef = useRef<Set<number>>(new Set());
-  const inFlightRecoveryCloseRef = useRef<Set<string>>(new Set());
   const positionFirstSeenMsRef = useRef<Map<number, number>>(new Map());
-  const hedgeLogCooldownRef = useRef<Map<string, number>>(new Map());
-  const recoveryLogCooldownRef = useRef<Map<string, number>>(new Map());
-  const protectionCooldownRef = useRef<Map<string, number>>(new Map());
-  const executeEquityGoalTargetActionRef = useRef<
-    ((cfg: EquityKillSwitchConfig, equityAtTrigger: number) => Promise<void>) | null
-  >(null);
 
   const hasHydratedSettingsRef = useRef<boolean>(false);
-  const hasHydratedBasketsRef = useRef<boolean>(false);
-  const hasHydratedRecoveryBasketsRef = useRef<boolean>(false);
   const lastSavedSnapshotRef = useRef<string>('');
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestPayloadRef = useRef<PersistedSettingsPayload | null>(null);
@@ -406,13 +351,20 @@ export function App() {
   const settingsRef = useRef<TradingSettings>(settings);
   const pivotEngulfingRef = useRef<PivotEngulfingConfig>(pivotEngulfing);
   const trendPullbackRef = useRef<TrendPullbackConfig>(trendPullback);
-  const equityKillSwitchRef = useRef<EquityKillSwitchConfig>(equityKillSwitch);
-  const emergencyEquityStopRef = useRef<EmergencyEquityStopConfig>(emergencyEquityStop);
-  const fastProfitProtectionRef = useRef<FastProfitProtectionConfig>(fastProfitProtection);
-  const immediateHedgeRef = useRef<ImmediateHedgeConfig>(immediateHedge);
-  const hedgeBasketsRef = useRef<HedgeBasket[]>(hedgeBaskets);
-  const automaticRecoveryRef = useRef<AutomaticRecoveryConfig>(automaticRecovery);
-  const recoveryBasketsRef = useRef<RecoveryBasket[]>(recoveryBaskets);
+  const derivBotConfigRef = useRef<DerivBotConfig>(derivBotConfig);
+  const derivRunningRef = useRef<boolean>(derivRunning);
+  const derivSessionStateRef = useRef<DerivSessionState>(derivSessionState);
+  const derivActiveContractRef = useRef<{
+    id: string;
+    symbol: string;
+    tradeType: DerivBotConfig['tradeType'];
+    stake: number;
+    entrySpot: number;
+    prevSpot: number;
+    ticksElapsed: number;
+    targetTicks: number;
+    directionLabel: string;
+  } | null>(null);
   const persistedBotTradesRef = useRef<PersistedBotTradeRecord[]>(loadPersistedBotTradeRecords());
   const pivotTrendCandlesRef = useRef<Record<string, Candle[]>>(pivotTrendCandles);
   const marketsRef = useRef<MarketSymbol[]>(markets);
@@ -447,13 +399,9 @@ export function App() {
   settingsRef.current = settings;
   pivotEngulfingRef.current = pivotEngulfing;
   trendPullbackRef.current = trendPullback;
-  equityKillSwitchRef.current = equityKillSwitch;
-  emergencyEquityStopRef.current = emergencyEquityStop;
-  fastProfitProtectionRef.current = fastProfitProtection;
-  immediateHedgeRef.current = immediateHedge;
-  hedgeBasketsRef.current = hedgeBaskets;
-  automaticRecoveryRef.current = automaticRecovery;
-  recoveryBasketsRef.current = recoveryBaskets;
+  derivBotConfigRef.current = derivBotConfig;
+  derivRunningRef.current = derivRunning;
+  derivSessionStateRef.current = derivSessionState;
   pivotTrendCandlesRef.current = pivotTrendCandles;
   marketsRef.current = markets;
   openTradesRef.current = openTrades;
@@ -477,8 +425,6 @@ export function App() {
   const getKnownBotTicketSets = useCallback(() => {
     return collectKnownBotTicketSets({
       persistedRecords: persistedBotTradesRef.current,
-      hedgeBaskets: hedgeBasketsRef.current,
-      recoveryBaskets: recoveryBasketsRef.current,
     });
   }, []);
 
@@ -535,1360 +481,404 @@ export function App() {
     [markets, selectedSymbol]
   );
 
-  // Prompt Fast Profit Protection evaluation on live MT5 positions (BUY & SELL, strategy-independent)
-  const runLiveFastProfitProtection = useCallback(
-    async (positions: OpenTrade[], liveMarkets: MarketSymbol[]) => {
-      if (dataSourceModeRef.current !== 'LIVE_MT5' || !bridgeConnectedRef.current) return;
-      if (emergencyStoppedRef.current) return;
-      if (accountModeRef.current === 'REAL' && !realConfirmedRef.current) return;
-
-      const cfg = fastProfitProtectionRef.current;
-      if (!cfg.enableQuickTakeProfit && !cfg.enableTrailingProfit && !cfg.enableBreakEven) {
-        return;
-      }
-      if (!validateFastProfitProtectionConfig(cfg).valid || positions.length === 0) {
-        return;
-      }
-
-      const now = Date.now();
-      for (const [k, expiresAt] of protectionCooldownRef.current.entries()) {
-        if (expiresAt <= now) protectionCooldownRef.current.delete(k);
-      }
-
-      const hedgedLegTickets = new Set<number>();
-      for (const b of hedgeBasketsRef.current) {
-        if (b.status !== 'BASKET_CLOSED' && b.hedges.some((h) => h.isOpen)) {
-          hedgedLegTickets.add(b.originalTicket);
-          for (const h of b.hedges) {
-            if (h.isOpen) hedgedLegTickets.add(h.ticket);
-          }
-        }
-      }
-
-      const recoveryLegTickets = new Set<number>();
-      for (const rb of recoveryBasketsRef.current) {
-        if (rb.status !== 'RECOVERY_CLOSED' && rb.legs.some((l) => l.isOpen)) {
-          recoveryLegTickets.add(rb.originalTicket);
-          for (const leg of rb.legs) {
-            if (leg.isOpen) recoveryLegTickets.add(leg.ticket);
-          }
-        }
-      }
-
-      for (const trade of positions) {
-        if (inFlightProtectionTicketsRef.current.has(trade.id)) continue;
-        // Let Basket Management govern active hedged & recovery baskets rather than closing legs independently
-        if (
-          hedgedLegTickets.has(trade.id) ||
-          isHedgeOrderComment(trade.comment) ||
-          recoveryLegTickets.has(trade.id) ||
-          isRecoveryOrderComment(trade.comment)
-        ) {
-          continue;
-        }
-        const market =
-          liveMarkets.find((m) => m.symbol === trade.symbol) ||
-          liveMarkets.find((m) => m.symbol.toLowerCase() === trade.symbol.toLowerCase());
-        if (!market || market.bid <= 0 || market.ask <= 0) continue;
-
-        const decision = evaluatePositionFastProfitProtection({
-          trade,
-          market,
-          config: cfg,
-        });
-
-        if (decision.action === 'NOOP') continue;
-
-        if (decision.action === 'BLOCKED_STOPS_LEVEL') {
-          const logKey = `stops:${trade.id}:${trade.sl}:${trade.symbol}`;
-          if ((protectionCooldownRef.current.get(logKey) ?? 0) <= now) {
-            protectionCooldownRef.current.set(logKey, now + 15000);
-            appendLog(decision.reason, 'warning', 'stop');
-          }
-          continue;
-        }
-
-        if (decision.action === 'CLOSE_QUICK_TP') {
-          const cdKey = `close:${trade.id}`;
-          if ((protectionCooldownRef.current.get(cdKey) ?? 0) > now) continue;
-          inFlightProtectionTicketsRef.current.add(trade.id);
-          try {
-            const res = await bridgeClientRef.current.closePosition(trade.id, {
-              expectedMode: accountModeRef.current,
-              confirmReal: realConfirmedRef.current,
-              comment: 'MT5Trader-QuickTP',
-            });
-            appendLog(
-              `Quick Take Profit Closed ${trade.type} #${trade.id} (${trade.symbol}) @ ${res.close_price} — ${decision.reason}`,
-              'success',
-              'check'
-            );
-            setOpenTrades((prev) => prev.filter((p) => p.id !== trade.id));
-          } catch (err) {
-            protectionCooldownRef.current.set(cdKey, Date.now() + 5000);
-            const msg = err instanceof Error ? err.message : 'Quick Take Profit close failed';
-            appendLog(`Quick Take Profit Rejected (#${trade.id} ${trade.symbol}): ${msg}`, 'error', 'stop');
-          } finally {
-            inFlightProtectionTicketsRef.current.delete(trade.id);
-          }
-          continue;
-        }
-
-        if (decision.action === 'MODIFY_SL') {
-          const cdKey = `sl:${trade.id}:${decision.nextSl}`;
-          if ((protectionCooldownRef.current.get(cdKey) ?? 0) > now) continue;
-          inFlightProtectionTicketsRef.current.add(trade.id);
-          try {
-            await bridgeClientRef.current.modifyPosition(
-              trade.id,
-              decision.nextSl,
-              decision.keepTp,
-              {
-                expectedMode: accountModeRef.current,
-                confirmReal: realConfirmedRef.current,
-                neverWorsen: true,
-              }
-            );
-            setOpenTrades((prev) =>
-              prev.map((p) => (p.id === trade.id ? { ...p, sl: decision.nextSl } : p))
-            );
-            appendLog(decision.reason, 'info', 'check');
-          } catch (err) {
-            protectionCooldownRef.current.set(cdKey, Date.now() + 6000);
-            const msg = err instanceof Error ? err.message : 'Stop Loss modify rejected';
-            appendLog(`Profit Protection Modify Rejected (#${trade.id} ${trade.symbol}): ${msg}`, 'warning', 'stop');
-          } finally {
-            inFlightProtectionTicketsRef.current.delete(trade.id);
-          }
-        }
-      }
+  const appendDerivLog = useCallback(
+    (message: string, level: DerivLogEntry['level'] = 'INFO') => {
+      setDerivLogs((prev) => [
+        {
+          id: `dlog-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: Date.now(),
+          level,
+          message,
+        },
+        ...prev.slice(0, 149),
+      ]);
     },
-    [appendLog]
+    []
   );
 
-  const runImmediateHedgeCycle = useCallback(
-    async (params: {
-      positions: OpenTrade[];
-      history: ClosedTrade[];
-      liveMarkets: MarketSymbol[];
-      account: { freeMargin: number; tradeAllowed: boolean; marginMode?: AccountInfo['marginMode'] } | null;
-      mode: DataSourceMode;
-      serverTimeSec?: number;
-    }) => {
-      const cfg = immediateHedgeRef.current;
-      const cfgCheck = validateImmediateHedgeConfig(cfg);
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-
-      // Ensure active session positions keep a first-seen timestamp
-      const activeIds = new Set(params.positions.map((p) => p.id));
-      for (const existingId of positionFirstSeenMsRef.current.keys()) {
-        if (!activeIds.has(existingId)) {
-          positionFirstSeenMsRef.current.delete(existingId);
-        }
-      }
-      const enrichedPositions = params.positions.map((p) => {
-        let seenMs = p.openTimestampMs ?? positionFirstSeenMsRef.current.get(p.id);
-        if (!seenMs) {
-          seenMs = nowMs;
-          positionFirstSeenMsRef.current.set(p.id, seenMs);
-        }
-        return { ...p, openTimestampMs: seenMs };
-      });
-
-      const hasActiveBaskets = hedgeBasketsRef.current.some((b) => b.status !== 'BASKET_CLOSED');
-      if (!cfg.enabled && !hasActiveBaskets) {
-        setHedgeAccountBlockedReason(null);
-        return;
-      }
-
-      const knownTickets = getKnownBotTicketSets();
-      let nextBaskets = reconcileHedgeBaskets({
-        existingBaskets: hedgeBasketsRef.current,
-        openTrades: enrichedPositions,
-        closedTrades: params.history,
-        markets: params.liveMarkets,
-        config: cfg,
-        dataSourceMode: params.mode,
-        persistedBotRecords: persistedBotTradesRef.current,
-        nowIso,
-      });
-
-      const logThrottled = (
-        key: string,
-        message: string,
-        level: ActivityLogItem['level'],
-        icon: ActivityLogItem['iconType'],
-        cooldownMs = 15000
-      ) => {
-        const exp = hedgeLogCooldownRef.current.get(key) ?? 0;
-        if (exp <= Date.now()) {
-          hedgeLogCooldownRef.current.set(key, Date.now() + cooldownMs);
-          appendLog(message, level, icon);
-        }
-      };
-
-      const closeTicketSafe = async (
-        ticket: number,
-        closeCategory: ClosedTrade['closeReason'],
-        commentTag: string
-      ) => {
-        if (params.mode === 'LIVE_MT5') {
-          try {
-            await bridgeClientRef.current.closePosition(ticket, {
-              expectedMode: accountModeRef.current,
-              confirmReal: realConfirmedRef.current,
-              comment: commentTag,
-            });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : '';
-            if (!/not found|404/i.test(msg)) {
-              throw err;
-            }
-          }
-          return;
-        }
-
-        setOpenTrades((prev) => {
-          const target = prev.find((t) => t.id === ticket);
-          if (!target) return prev;
-          const mkt =
-            params.liveMarkets.find((m) => m.symbol === target.symbol) ||
-            marketsRef.current.find((m) => m.symbol === target.symbol);
-          const closePrice = mkt ? (target.type === 'BUY' ? mkt.bid : mkt.ask) : target.entryPrice;
-          setSimBalance((b) => Number((b + target.profit).toFixed(2)));
-          setClosedTrades((hist) => [
-            {
-              ...target,
-              closePrice,
-              closedAt: formatTimestamp(new Date()),
-              closeReason: closeCategory,
-            },
-            ...hist,
-          ]);
-          return prev.filter((t) => t.id !== ticket);
-        });
-      };
-
-      // 1. Evaluate basket exits (profit target, max basket loss, orphan hedge handling)
-      if (!emergencyStoppedRef.current && !(accountModeRef.current === 'REAL' && !realConfirmedRef.current)) {
-        for (let i = 0; i < nextBaskets.length; i++) {
-          const b = nextBaskets[i];
-          if (b.status === 'BASKET_CLOSED') continue;
-          if (inFlightBasketCloseRef.current.has(b.basketId)) continue;
-
-          const exitDecision = evaluateBasketExitDecision(b, cfg);
-          if (!exitDecision.shouldExit || exitDecision.orderedTicketsToClose.length === 0) continue;
-
-          inFlightBasketCloseRef.current.add(b.basketId);
-          try {
-            for (const ticket of exitDecision.orderedTicketsToClose) {
-              await closeTicketSafe(ticket, exitDecision.closeCategory, exitDecision.closeCategory);
-            }
-            nextBaskets[i] = {
-              ...b,
-              originalOpen: false,
-              hedges: b.hedges.map((h) => ({ ...h, isOpen: false })),
-              status: 'BASKET_CLOSED',
-              statusDetail: exitDecision.reason,
-              closeReason: exitDecision.reason,
-              closedAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            };
-            appendLog(
-              `Basket Closed (${b.symbol} #${b.originalTicket}): ${exitDecision.reason}`,
-              exitDecision.closeCategory === 'Hedge Basket Protection' ? 'warning' : 'success',
-              'check'
-            );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Basket exit close failed';
-            logThrottled(
-              `basket-exit-err:${b.basketId}`,
-              `Basket Exit Error (${b.symbol} #${b.originalTicket}): ${msg}`,
-              'error',
-              'stop',
-              5000
-            );
-          } finally {
-            inFlightBasketCloseRef.current.delete(b.basketId);
-          }
-        }
-      }
-
-      // 2. Evaluate new Immediate Hedge triggers on eligible bot-managed open positions
-      if (cfg.enabled && cfgCheck.valid && !(accountModeRef.current === 'REAL' && !realConfirmedRef.current)) {
-        const activeRecoveryOriginals = new Set<number>(
-          recoveryBasketsRef.current
-            .filter((rb) => rb.status !== 'RECOVERY_CLOSED' && rb.legs.length > 0)
-            .map((rb) => rb.originalTicket)
-        );
-        const evalRes = evaluateImmediateHedgeCandidates({
-          config: cfg,
-          dataSourceMode: params.mode,
-          marginMode: params.account?.marginMode ?? bridgeStatus?.marginMode,
-          tradeAllowed: params.account?.tradeAllowed ?? true,
-          freeMargin: params.account?.freeMargin ?? null,
-          openTrades: enrichedPositions,
-          markets: params.liveMarkets,
-          baskets: nextBaskets,
-          nowMs,
-          brokerServerTimeSec: params.serverTimeSec,
-          inFlightOriginals: inFlightHedgeOriginalsRef.current,
-          activeRecoveryOriginals,
-          persistedAutoTickets: knownTickets.autoOriginalTickets,
-          emergencyStopped: emergencyStoppedRef.current,
-        });
-
-        setHedgeAccountBlockedReason(evalRes.accountBlockedReason);
-        if (evalRes.accountBlockedReason) {
-          logThrottled(
-            `hedge-acct-block:${evalRes.accountBlockedReason}`,
-            evalRes.accountBlockedReason,
-            'warning',
-            'stop',
-            30000
-          );
-        }
-
-        const basketIdxByOrig = new Map<number, number>();
-        nextBaskets.forEach((b, idx) => basketIdxByOrig.set(b.originalTicket, idx));
-        const upsertBasket = (updatedBasket: HedgeBasket) => {
-          const idx = basketIdxByOrig.get(updatedBasket.originalTicket);
-          if (idx !== undefined) {
-            nextBaskets[idx] = updatedBasket;
-          } else {
-            basketIdxByOrig.set(updatedBasket.originalTicket, nextBaskets.length);
-            nextBaskets.push(updatedBasket);
-          }
-        };
-
-        for (const decision of evalRes.decisions) {
-          if (decision.action !== 'READY_TO_HEDGE') {
-            if (decision.action === 'BLOCKED') {
-              logThrottled(
-                `hedge-blocked:${decision.originalTrade.id}:${decision.reason}`,
-                `Hedge Blocked (#${decision.originalTrade.id} ${decision.originalTrade.symbol}): ${decision.reason}`,
-                'warning',
-                'stop',
-                15000
-              );
-            }
-            upsertBasket(decision.basket);
-            continue;
-          }
-
-          const orig = decision.originalTrade;
-          if (inFlightHedgeOriginalsRef.current.has(orig.id)) continue;
-
-          inFlightHedgeOriginalsRef.current.add(orig.id);
-          const submittedBasket: HedgeBasket = {
-            ...decision.basket,
-            status: 'HEDGE_SUBMITTED',
-            statusDetail: `Submitting ${decision.oppositeSide} hedge (${decision.hedgeLots.toFixed(2)} lots)`,
-            rejectionReason: null,
-            updatedAt: new Date().toISOString(),
-          };
-          upsertBasket(submittedBasket);
-          hedgeBasketsRef.current = nextBaskets;
-          setHedgeBaskets([...nextBaskets]);
-
-          appendLog(
-            `Adverse movement detected on ${orig.type} #${orig.id} (${orig.symbol}, ${decision.adversePips.toFixed(
-              1
-            )} pips) — Hedge order submitted (${decision.oppositeSide} ${decision.hedgeLots.toFixed(2)} lots)`,
-            'warning',
-            'order'
-          );
-
-          try {
-            if (params.mode === 'LIVE_MT5') {
-              const client = bridgeClientRef.current;
-              const [freshSnap, freshAcct, freshSymResp] = await Promise.all([
-                client.getPositionsSnapshot(knownTickets),
-                client.getAccount(),
-                client.getSymbols(20, '', [orig.symbol]),
-              ]);
-              const freshOrig = freshSnap.positions.find((p) => p.id === orig.id);
-              if (!freshOrig) {
-                const closedEarly: HedgeBasket = {
-                  ...submittedBasket,
-                  originalOpen: false,
-                  status: 'BASKET_CLOSED',
-                  statusDetail: 'Original position closed before hedge execution',
-                  closeReason: 'Original position closed before hedge execution',
-                  closedAt: new Date().toISOString(),
-                  updatedAt: new Date().toISOString(),
-                };
-                upsertBasket(closedEarly);
-                appendLog(
-                  `Hedge Aborted (#${orig.id} ${orig.symbol}): Original position closed before hedge order submission`,
-                  'info',
-                  'info'
-                );
-                continue;
-              }
-
-              const freshMarket =
-                freshSymResp.symbols.find((m) => m.symbol === orig.symbol) ||
-                params.liveMarkets.find((m) => m.symbol === orig.symbol);
-
-              if (!freshMarket) {
-                throw new Error(`Live quotes unavailable for ${orig.symbol}`);
-              }
-              if (!symbolsMatchCanonical(freshOrig.symbol, freshMarket.symbol)) {
-                throw new Error(
-                  `Hedge symbol mismatch: original #${freshOrig.id} is ${freshOrig.symbol}, market is ${freshMarket.symbol}`
-                );
-              }
-              const requiredOppositeSide = getOppositeSide(freshOrig.type);
-
-              // Re-confirm adverse trigger, spread, permissions, and margin right before order_send
-              const recheck = evaluateImmediateHedgeCandidates({
-                config: cfg,
-                dataSourceMode: 'LIVE_MT5',
-                marginMode: freshAcct.marginMode,
-                tradeAllowed: freshAcct.tradeAllowed,
-                freeMargin: freshAcct.freeMargin,
-                openTrades: freshSnap.positions.map((p) => ({
-                  ...p,
-                  openTimestampMs:
-                    p.openTimestampMs ?? positionFirstSeenMsRef.current.get(p.id) ?? nowMs,
-                })),
-                markets: [freshMarket],
-                baskets: nextBaskets.map((b) =>
-                  b.originalTicket === orig.id ? { ...b, status: 'ADVERSE_DETECTED' } : b
-                ),
-                nowMs: Date.now(),
-                brokerServerTimeSec: freshSnap.serverTime ?? params.serverTimeSec,
-                inFlightOriginals: new Set(),
-                persistedAutoTickets: knownTickets.autoOriginalTickets,
-                emergencyStopped: emergencyStoppedRef.current,
-              });
-              const recheckDecision = recheck.decisions.find(
-                (d) => d.originalTrade.id === orig.id
-              );
-              if (!recheckDecision || recheckDecision.action !== 'READY_TO_HEDGE') {
-                const abortReason = recheckDecision?.reason || 'Pre-execution recheck aborted';
-                upsertBasket({
-                  ...submittedBasket,
-                  status: recheckDecision?.status ?? 'MONITORING_ORIGINAL',
-                  statusDetail: abortReason,
-                  rejectionReason:
-                    recheckDecision?.status === 'HEDGE_REJECTED' ? abortReason : null,
-                  updatedAt: new Date().toISOString(),
-                });
-                continue;
-              }
-              assertOppositeDirection(
-                freshOrig.type,
-                recheckDecision.oppositeSide,
-                `Immediate Hedge (#${freshOrig.id})`
-              );
-
-              const hedgeComment = buildHedgeOrderComment(orig.id);
-              const res = await client.placeOrder({
-                symbol: freshMarket.symbol,
-                side: requiredOppositeSide,
-                lots: recheckDecision.hedgeLots,
-                slPips: 0,
-                tpPips: 0,
-                expectedMode: accountModeRef.current,
-                confirmReal: realConfirmedRef.current,
-                source: 'AUTO',
-                comment: hedgeComment,
-                originalTicket: freshOrig.id,
-                oppositeOfSide: freshOrig.type,
-                clientOrderId: `hedge:${orig.id}:${submittedBasket.retryCount}:${Date.now()}`,
-              });
-              assertOppositeDirection(
-                freshOrig.type,
-                res.side,
-                `Executed MT5 Hedge (#${freshOrig.id} -> #${res.position_ticket})`
-              );
-
-              const filledLots = res.lots;
-              const requestedLots = res.requested_lots ?? recheckDecision.hedgeLots;
-              const isPartial = Boolean(res.partial_fill);
-              positionFirstSeenMsRef.current.set(res.position_ticket, Date.now());
-              recordBotTrade({
-                ticket: res.position_ticket,
-                symbol: res.symbol,
-                side: res.side,
-                role: 'HEDGE',
-                originalTicket: freshOrig.id,
-                basketId: submittedBasket.basketId,
-                comment: res.position_comment || hedgeComment,
-                openedAt: new Date().toISOString(),
-              });
-
-              const newLeg = {
-                ticket: res.position_ticket,
-                symbol: res.symbol,
-                side: res.side,
-                requestedLots,
-                filledLots,
-                entryPrice: res.entry_price,
-                currentPrice: res.entry_price,
-                floatingProfit: 0,
-                openedAt: formatTimestamp(new Date()),
-                openTimeSec: res.open_time,
-                partialFill: isPartial,
-                comment: res.position_comment || hedgeComment,
-                isOpen: true,
-              };
-
-              const updatedHedges = [...submittedBasket.hedges, newLeg];
-              const openHedgeLots = updatedHedges
-                .filter((h) => h.isOpen)
-                .reduce((s, h) => s + h.filledLots, 0);
-
-              upsertBasket({
-                ...submittedBasket,
-                originalSide: freshOrig.type,
-                hedges: updatedHedges,
-                status: 'HEDGE_CONFIRMED',
-                statusDetail: isPartial
-                  ? `Hedge confirmed (partial fill ${filledLots}/${requestedLots} lots)`
-                  : `Hedge #${res.position_ticket} confirmed (${filledLots.toFixed(2)} lots)`,
-                rejectionReason: null,
-                currentHedgeRatio:
-                  orig.lots > 0 ? Number((openHedgeLots / orig.lots).toFixed(2)) : 0,
-                updatedAt: new Date().toISOString(),
-              });
-
-              appendLog(
-                `Hedge confirmed: ${res.side} #${res.position_ticket} (${filledLots.toFixed(2)} lots${
-                  isPartial ? ` partial of ${requestedLots.toFixed(2)}` : ''
-                }) @ ${res.entry_price.toFixed(freshMarket.decimals)} linked to #${orig.id}`,
-                'success',
-                'check'
-              );
-            } else {
-              // SIMULATION execution
-              const simOrig = openTradesRef.current.find((t) => t.id === orig.id);
-              if (!simOrig) {
-                upsertBasket({
-                  ...submittedBasket,
-                  originalOpen: false,
-                  status: 'BASKET_CLOSED',
-                  statusDetail: 'Original position closed before hedge execution',
-                  closeReason: 'Original position closed before hedge execution',
-                  closedAt: new Date().toISOString(),
-                  updatedAt: new Date().toISOString(),
-                });
-                continue;
-              }
-              const simMarket =
-                params.liveMarkets.find((m) => m.symbol === orig.symbol) ||
-                marketsRef.current.find((m) => m.symbol === orig.symbol);
-              if (!simMarket) throw new Error(`Missing market ${orig.symbol}`);
-              const simOppositeSide = getOppositeSide(simOrig.type);
-              assertOppositeDirection(
-                simOrig.type,
-                simOppositeSide,
-                `[SIM] Immediate Hedge (#${simOrig.id})`
-              );
-
-              const entryPx = simOppositeSide === 'BUY' ? simMarket.ask : simMarket.bid;
-              const hedgeTicketId = nextSimTradeIdRef.current++;
-              const hedgeComment = buildHedgeOrderComment(orig.id);
-              const initProfit = Number(
-                (-(simMarket.spreadPips * decision.hedgeLots * 0.5)).toFixed(2)
-              );
-              const simHedgeTrade: OpenTrade = {
-                id: hedgeTicketId,
-                symbol: simMarket.symbol,
-                type: simOppositeSide,
-                lots: decision.hedgeLots,
-                entryPrice: Number(entryPx.toFixed(simMarket.decimals)),
-                currentPrice: Number(entryPx.toFixed(simMarket.decimals)),
-                sl: 0,
-                tp: 0,
-                profit: initProfit,
-                netProfit: initProfit,
-                openedAt: formatTimestamp(new Date()),
-                openTimestampMs: Date.now(),
-                comment: hedgeComment,
-                source: 'AUTO',
-              };
-              positionFirstSeenMsRef.current.set(hedgeTicketId, Date.now());
-              recordBotTrade({
-                ticket: hedgeTicketId,
-                symbol: simMarket.symbol,
-                side: simOppositeSide,
-                role: 'HEDGE',
-                originalTicket: simOrig.id,
-                basketId: submittedBasket.basketId,
-                comment: hedgeComment,
-                openedAt: new Date().toISOString(),
-              });
-              setOpenTrades((prev) => [simHedgeTrade, ...prev]);
-
-              const updatedHedges = [
-                ...submittedBasket.hedges,
-                {
-                  ticket: hedgeTicketId,
-                  symbol: simMarket.symbol,
-                  side: simOppositeSide,
-                  requestedLots: decision.hedgeLots,
-                  filledLots: decision.hedgeLots,
-                  entryPrice: simHedgeTrade.entryPrice,
-                  currentPrice: simHedgeTrade.entryPrice,
-                  floatingProfit: initProfit,
-                  openedAt: simHedgeTrade.openedAt,
-                  partialFill: false,
-                  comment: hedgeComment,
-                  isOpen: true,
-                },
-              ];
-              const openHedgeLots = updatedHedges
-                .filter((h) => h.isOpen)
-                .reduce((s, h) => s + h.filledLots, 0);
-
-              upsertBasket({
-                ...submittedBasket,
-                originalSide: simOrig.type,
-                hedges: updatedHedges,
-                status: 'HEDGE_CONFIRMED',
-                statusDetail: `[SIM] Hedge #${hedgeTicketId} confirmed (${decision.hedgeLots.toFixed(2)} lots)`,
-                rejectionReason: null,
-                currentHedgeRatio:
-                  orig.lots > 0 ? Number((openHedgeLots / orig.lots).toFixed(2)) : 0,
-                combinedNetPnL: Number((submittedBasket.originalFloatingProfit + initProfit).toFixed(2)),
-                updatedAt: new Date().toISOString(),
-              });
-              appendLog(
-                `[SIM] Hedge confirmed: ${simOppositeSide} #${hedgeTicketId} (${decision.hedgeLots.toFixed(
-                  2
-                )} lots) @ ${simHedgeTrade.entryPrice.toFixed(simMarket.decimals)} linked to #${orig.id}`,
-                'success',
-                'check'
-              );
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Hedge order rejected by broker';
-            const nextRetry = submittedBasket.retryCount + 1;
-            upsertBasket({
-              ...submittedBasket,
-              retryCount: nextRetry,
-              status: 'HEDGE_REJECTED',
-              statusDetail: msg,
-              rejectionReason: msg,
-              updatedAt: new Date().toISOString(),
-            });
-            appendLog(`Hedge Rejected (#${orig.id} ${orig.symbol}): ${msg}`, 'error', 'stop');
-          } finally {
-            inFlightHedgeOriginalsRef.current.delete(orig.id);
-          }
-        }
-      } else {
-        setHedgeAccountBlockedReason(null);
-      }
-
-      hedgeBasketsRef.current = nextBaskets;
-      setHedgeBaskets(nextBaskets);
-    },
-    [appendLog, bridgeStatus?.marginMode]
-  );
-
-  const handleCloseHedgeBasket = useCallback(
-    async (basketId: string) => {
-      const target = hedgeBasketsRef.current.find((b) => b.basketId === basketId);
-      if (!target || inFlightBasketCloseRef.current.has(basketId)) return;
-
-      const ticketsToClose = [
-        ...(target.originalOpen ? [target.originalTicket] : []),
-        ...target.hedges.filter((h) => h.isOpen).map((h) => h.ticket),
-      ];
-      if (ticketsToClose.length === 0) return;
-
-      inFlightBasketCloseRef.current.add(basketId);
-      try {
-        if (dataSourceModeRef.current === 'LIVE_MT5') {
-          for (const ticket of ticketsToClose) {
-            try {
-              await bridgeClientRef.current.closePosition(ticket, {
-                expectedMode: accountModeRef.current,
-                confirmReal: realConfirmedRef.current,
-                comment: 'ManualBasketClose',
-              });
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : '';
-              if (!/not found|404/i.test(msg)) throw err;
-            }
-          }
-        } else {
-          const closeSet = new Set(ticketsToClose);
-          setOpenTrades((prev) => {
-            const closing = prev.filter((t) => closeSet.has(t.id));
-            let realized = 0;
-            const nowStr = formatTimestamp(new Date());
-            const closedList: ClosedTrade[] = closing.map((t) => {
-              realized += t.profit;
-              const m = marketsRef.current.find((mk) => mk.symbol === t.symbol);
-              return {
-                ...t,
-                closePrice: m ? (t.type === 'BUY' ? m.bid : m.ask) : t.entryPrice,
-                closedAt: nowStr,
-                closeReason: 'Manual Basket Close',
-              };
-            });
-            if (closedList.length > 0) {
-              setSimBalance((b) => Number((b + realized).toFixed(2)));
-              setClosedTrades((hist) => [...closedList, ...hist]);
-            }
-            return prev.filter((t) => !closeSet.has(t.id));
-          });
-        }
-
-        const updated = hedgeBasketsRef.current.map((b) =>
-          b.basketId === basketId
-            ? {
-                ...b,
-                originalOpen: false,
-                hedges: b.hedges.map((h) => ({ ...h, isOpen: false })),
-                status: 'BASKET_CLOSED' as const,
-                statusDetail: 'Manually closed by user',
-                closeReason: 'Manual Basket Close',
-                closedAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              }
-            : b
-        );
-        hedgeBasketsRef.current = updated;
-        setHedgeBaskets(updated);
-        appendLog(
-          `Closed Hedge Basket (${target.symbol} #${target.originalTicket})`,
-          'info',
-          'order'
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to close hedge basket';
-        appendLog(`Close Basket Failed (${target.symbol}): ${msg}`, 'error', 'stop');
-      } finally {
-        inFlightBasketCloseRef.current.delete(basketId);
-      }
-    },
-    [appendLog]
-  );
-
-  const runAutomaticRecoveryCycle = useCallback(
-    async (params: {
-      positions: OpenTrade[];
-      history: ClosedTrade[];
-      liveMarkets: MarketSymbol[];
-      account: { freeMargin: number; tradeAllowed: boolean; marginMode?: AccountInfo['marginMode'] } | null;
-      mode: DataSourceMode;
-    }) => {
-      const cfg = automaticRecoveryRef.current;
-      const cfgCheck = validateAutomaticRecoveryConfig(cfg);
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-
-      const hasActiveBaskets = recoveryBasketsRef.current.some(
-        (b) => b.status !== 'RECOVERY_CLOSED'
+  const handleRefreshDerivAssets = useCallback(async () => {
+    setDerivAssetsLoading(true);
+    setDerivAssetsError(null);
+    const res = await fetchDerivVolatilityAssets({
+      appId: derivBotConfigRef.current.appId,
+    });
+    setDerivAssets(res.assets);
+    setDerivAssetsFromApi(res.discoveredFromApi);
+    setDerivAssetsError(res.error ?? null);
+    setDerivAssetsLoading(false);
+    if (res.discoveredFromApi) {
+      appendDerivLog(
+        `Discovered ${res.assets.length} Deriv Volatility Indices via WebSocket API`,
+        'INFO'
       );
-      if (!cfg.enabled && !hasActiveBaskets) {
-        setRecoveryAccountBlockedReason(null);
+    } else if (res.error) {
+      appendDerivLog(
+        `Deriv asset discovery fallback active (${res.error})`,
+        'WARN'
+      );
+    }
+  }, [appendDerivLog]);
+
+  const handleVerifyDerivContract = useCallback(
+    async (overrideConfig?: DerivBotConfig): Promise<DerivContractCheckResult> => {
+      const cfg = overrideConfig ?? derivBotConfigRef.current;
+      setDerivContractCheck((prev) => ({
+        symbol: cfg.symbol,
+        tradeType: cfg.tradeType,
+        verified: false,
+        available: false,
+        checking: true,
+        source: prev?.source ?? 'UNVERIFIED',
+        supportedGrowthRates: prev?.supportedGrowthRates ?? [],
+        supportedOptionTypes: prev?.supportedOptionTypes ?? [],
+        message: `Checking ${cfg.tradeType} availability for ${cfg.symbol} via Deriv API...`,
+        checkedAt: Date.now(),
+      }));
+      const result = await verifyDerivContractAvailability({
+        symbol: cfg.symbol,
+        tradeType: cfg.tradeType,
+        growthRate: cfg.tradeType === 'ACCUMULATORS' ? cfg.growthRate : undefined,
+        appId: cfg.appId,
+      });
+      setDerivContractCheck(result);
+      return result;
+    },
+    []
+  );
+
+  const handleChangeDerivConfig = useCallback(
+    (
+      updaterOrPatch:
+        | ((prev: DerivBotConfig) => DerivBotConfig)
+        | Partial<DerivBotConfig>
+    ) => {
+      setDerivBotConfig((prev) => {
+        const next: DerivBotConfig =
+          typeof updaterOrPatch === 'function'
+            ? updaterOrPatch(prev)
+            : { ...prev, ...updaterOrPatch };
+        derivBotConfigRef.current = next;
+        if (!derivRunningRef.current) {
+          setDerivSessionState((prevSession) => {
+            if (
+              prevSession.totalTrades === 0 ||
+              prevSession.strategyId !== next.strategyId ||
+              prevSession.tradeType !== next.tradeType ||
+              prevSession.initialStake !== next.initialStake
+            ) {
+              return initDerivSessionState(next);
+            }
+            return prevSession;
+          });
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleStopDerivBot = useCallback(
+    (reason = 'Stopped by user') => {
+      derivRunningRef.current = false;
+      derivActiveContractRef.current = null;
+      setDerivRunning(false);
+      appendDerivLog(`Deriv Bot stopped: ${reason}`, 'WARN');
+    },
+    [appendDerivLog]
+  );
+
+  const handleResetDerivSession = useCallback(() => {
+    derivRunningRef.current = false;
+    derivActiveContractRef.current = null;
+    setDerivRunning(false);
+    const fresh = initDerivSessionState(derivBotConfigRef.current);
+    derivSessionStateRef.current = fresh;
+    setDerivSessionState(fresh);
+    setDerivTrades([]);
+    appendDerivLog('Deriv Bot session statistics and trades reset', 'INFO');
+  }, [appendDerivLog]);
+
+  const handleRunDerivBot = useCallback(async () => {
+    const cfg = derivBotConfigRef.current;
+    const validation = validateDerivBotConfig(cfg);
+    if (!validation.valid) {
+      const firstErr =
+        Object.values(validation.errors)[0] || 'Invalid Deriv Bot strategy configuration';
+      appendDerivLog(`Cannot start Deriv Bot: ${firstErr}`, 'ERROR');
+      return;
+    }
+
+    let activeCheck = derivContractCheck;
+    if (
+      !activeCheck ||
+      !activeCheck.verified ||
+      activeCheck.symbol !== cfg.symbol ||
+      activeCheck.tradeType !== cfg.tradeType
+    ) {
+      activeCheck = await handleVerifyDerivContract(cfg);
+    }
+
+    const guard = canStartDerivExecution({
+      accountMode: cfg.accountMode,
+      realConfirmed: cfg.realConfirmed,
+      contractCheck: activeCheck,
+      apiToken: cfg.apiToken,
+    });
+    if (!guard.allowed) {
+      appendDerivLog(`Execution blocked: ${guard.reason}`, 'ERROR');
+      return;
+    }
+
+    if (cfg.accountMode === 'REAL') {
+      const auth = await authorizeDerivToken(cfg.apiToken, cfg.appId);
+      if (!auth.authorized) {
+        appendDerivLog(
+          `Deriv REAL authorization failed: ${auth.error || 'Invalid token'}`,
+          'ERROR'
+        );
+        return;
+      }
+      if (auth.isVirtual) {
+        appendDerivLog(
+          'Provided Deriv token belongs to a Virtual Demo account. Supply a Real account token to run in REAL mode.',
+          'ERROR'
+        );
+        return;
+      }
+    }
+
+    const freshSession = initDerivSessionState(cfg);
+    derivSessionStateRef.current = freshSession;
+    setDerivSessionState(freshSession);
+    derivActiveContractRef.current = null;
+    derivRunningRef.current = true;
+    setDerivRunning(true);
+
+    const template = getDerivStrategyTemplate(cfg.strategyId);
+    appendDerivLog(
+      `Started Deriv ${cfg.accountMode} Bot · ${cfg.tradeType} · ${template.name} on ${cfg.symbol} ($${cfg.initialStake.toFixed(
+        2
+      )} base)`,
+      'INFO'
+    );
+  }, [appendDerivLog, derivContractCheck, handleVerifyDerivContract]);
+
+  const processDerivTick = useCallback(
+    (tick: DerivTickPoint) => {
+      if (!derivRunningRef.current) return;
+      const cfg = derivBotConfigRef.current;
+      if (tick.symbol !== cfg.symbol) return;
+
+      const template = getDerivStrategyTemplate(cfg.strategyId);
+      const currentSession = derivSessionStateRef.current;
+      const active = derivActiveContractRef.current;
+
+      if (!active) {
+        const stake = currentSession.currentStake;
+        const targetTicks =
+          cfg.tradeType === 'OPTIONS'
+            ? cfg.durationUnit === 't'
+              ? Math.max(1, Math.min(25, cfg.duration))
+              : cfg.durationUnit === 's'
+              ? Math.max(1, Math.min(25, Math.round(cfg.duration / 2)))
+              : Math.max(2, Math.min(25, cfg.duration * 5))
+            : 12;
+
+        const directionLabel =
+          cfg.tradeType === 'ACCUMULATORS'
+            ? `ACCU ${(cfg.growthRate * 100).toFixed(0)}%`
+            : cfg.optionContractType === 'EVEN_ODD'
+            ? Math.round(tick.quote * 100) % 2 === 0
+              ? 'DIGIT EVEN'
+              : 'DIGIT ODD'
+            : cfg.optionContractType === 'OVER_UNDER'
+            ? 'DIGIT OVER 4'
+            : Number(tick.quote.toFixed(4)) >= Number((derivLiveTick?.quote ?? tick.quote).toFixed(4))
+            ? 'CALL'
+            : 'PUT';
+
+        derivActiveContractRef.current = {
+          id: `dc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          symbol: cfg.symbol,
+          tradeType: cfg.tradeType,
+          stake,
+          entrySpot: tick.quote,
+          prevSpot: tick.quote,
+          ticksElapsed: 0,
+          targetTicks,
+          directionLabel,
+        };
         return;
       }
 
-      const knownTickets = getKnownBotTicketSets();
-      const nextBaskets = reconcileRecoveryBaskets({
-        existingBaskets: recoveryBasketsRef.current,
-        openTrades: params.positions,
-        closedTrades: params.history,
-        markets: params.liveMarkets,
-        dataSourceMode: params.mode,
-        config: cfg,
-        persistedBotRecords: persistedBotTradesRef.current,
-        nowIso,
-      });
+      const nextTicks = active.ticksElapsed + 1;
+      let settled = false;
+      let won = false;
+      let tradeProfit = 0;
 
-      const logThrottled = (
-        key: string,
-        message: string,
-        level: ActivityLogItem['level'],
-        icon: ActivityLogItem['iconType'],
-        cooldownMs = 15000
-      ) => {
-        const exp = recoveryLogCooldownRef.current.get(key) ?? 0;
-        if (exp <= Date.now()) {
-          recoveryLogCooldownRef.current.set(key, Date.now() + cooldownMs);
-          appendLog(message, level, icon);
-        }
-      };
+      if (active.tradeType === 'ACCUMULATORS') {
+        const relMove = Math.abs(tick.quote - active.prevSpot) / Math.max(1e-6, active.prevSpot);
+        const barrierPct = Math.max(0.00025, 0.0018 - cfg.growthRate * 0.025);
+        const knockedOut = relMove > barrierPct;
+        const accruedProfit = roundUsd(
+          active.stake * (Math.pow(1 + cfg.growthRate, nextTicks) - 1)
+        );
+        const hitTakeProfit = accruedProfit >= cfg.takeProfit || nextTicks >= active.targetTicks;
 
-      const closeTicketSafe = async (
-        ticket: number,
-        closeCategory: ClosedTrade['closeReason'],
-        commentTag: string
-      ) => {
-        if (params.mode === 'LIVE_MT5') {
-          try {
-            await bridgeClientRef.current.closePosition(ticket, {
-              expectedMode: accountModeRef.current,
-              confirmReal: realConfirmedRef.current,
-              comment: commentTag,
-            });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : '';
-            if (!/not found|404/i.test(msg)) {
-              throw err;
-            }
-          }
+        if (knockedOut) {
+          settled = true;
+          won = false;
+          tradeProfit = -active.stake;
+        } else if (hitTakeProfit) {
+          settled = true;
+          won = true;
+          tradeProfit = Math.min(cfg.takeProfit, Math.max(0.01, accruedProfit));
+        } else {
+          derivActiveContractRef.current = {
+            ...active,
+            prevSpot: tick.quote,
+            ticksElapsed: nextTicks,
+          };
           return;
         }
-
-        setOpenTrades((prev) => {
-          const target = prev.find((t) => t.id === ticket);
-          if (!target) return prev;
-          const mkt =
-            params.liveMarkets.find((m) => m.symbol === target.symbol) ||
-            marketsRef.current.find((m) => m.symbol === target.symbol);
-          const closePrice = mkt ? (target.type === 'BUY' ? mkt.bid : mkt.ask) : target.entryPrice;
-          setSimBalance((b) => Number((b + target.profit).toFixed(2)));
-          setClosedTrades((hist) => [
-            {
-              ...target,
-              closePrice,
-              closedAt: formatTimestamp(new Date()),
-              closeReason: closeCategory,
-            },
-            ...hist,
-          ]);
-          return prev.filter((t) => t.id !== ticket);
-        });
-      };
-
-      // 1. Evaluate basket exits (Combined Net Profit Target, Max Basket Loss Limit, Orphan Close)
-      if (
-        !emergencyStoppedRef.current &&
-        !(accountModeRef.current === 'REAL' && !realConfirmedRef.current)
-      ) {
-        for (let i = 0; i < nextBaskets.length; i++) {
-          const b = nextBaskets[i];
-          if (b.status === 'RECOVERY_CLOSED') continue;
-          if (inFlightRecoveryCloseRef.current.has(b.basketId)) continue;
-
-          const exitDecision = evaluateRecoveryExitDecision(b, cfg);
-          if (!exitDecision.shouldExit || exitDecision.orderedTicketsToClose.length === 0) continue;
-
-          inFlightRecoveryCloseRef.current.add(b.basketId);
-          try {
-            for (const ticket of exitDecision.orderedTicketsToClose) {
-              await closeTicketSafe(ticket, exitDecision.closeCategory, exitDecision.closeCategory);
-            }
-            nextBaskets[i] = {
-              ...b,
-              originalOpen: false,
-              legs: b.legs.map((l) => ({ ...l, isOpen: false })),
-              status: 'RECOVERY_CLOSED',
-              statusDetail: exitDecision.reason,
-              closeReason: exitDecision.reason,
-              closedAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            };
-            appendLog(
-              `Recovery Basket Closed (${b.symbol} #${b.originalTicket}): ${exitDecision.reason}`,
-              exitDecision.closeCategory === 'Recovery Basket Target' ? 'success' : 'warning',
-              'check'
-            );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Recovery basket close failed';
-            logThrottled(
-              `recovery-exit-err:${b.basketId}`,
-              `Recovery Basket Exit Error (${b.symbol} #${b.originalTicket}): ${msg}`,
-              'error',
-              'stop',
-              5000
-            );
-          } finally {
-            inFlightRecoveryCloseRef.current.delete(b.basketId);
-          }
-        }
-      }
-
-      // 2. Evaluate new Automatic Recovery batches on eligible losing original positions
-      if (
-        cfg.enabled &&
-        cfgCheck.valid &&
-        !(accountModeRef.current === 'REAL' && !realConfirmedRef.current)
-      ) {
-        const evalRes = evaluateRecoveryCandidates({
-          config: cfg,
-          dataSourceMode: params.mode,
-          marginMode: params.account?.marginMode ?? bridgeStatus?.marginMode,
-          tradeAllowed: params.account?.tradeAllowed ?? true,
-          freeMargin: params.account?.freeMargin ?? null,
-          openTrades: params.positions,
-          markets: params.liveMarkets,
-          baskets: nextBaskets,
-          hedgeBaskets: hedgeBasketsRef.current,
-          nowMs,
-          inFlightOriginals: inFlightRecoveryOriginalsRef.current,
-          persistedAutoTickets: knownTickets.autoOriginalTickets,
-          emergencyStopped: emergencyStoppedRef.current,
-        });
-
-        setRecoveryAccountBlockedReason(evalRes.accountBlockedReason);
-        if (evalRes.accountBlockedReason) {
-          logThrottled(
-            `recovery-acct-block:${evalRes.accountBlockedReason}`,
-            evalRes.accountBlockedReason,
-            'warning',
-            'stop',
-            30000
-          );
-        }
-
-        const basketIdxByOrig = new Map<number, number>();
-        nextBaskets.forEach((b, idx) => basketIdxByOrig.set(b.originalTicket, idx));
-        const upsertBasket = (updatedBasket: RecoveryBasket) => {
-          const idx = basketIdxByOrig.get(updatedBasket.originalTicket);
-          if (idx !== undefined) {
-            nextBaskets[idx] = updatedBasket;
-          } else {
-            basketIdxByOrig.set(updatedBasket.originalTicket, nextBaskets.length);
-            nextBaskets.push(updatedBasket);
-          }
-        };
-
-        for (const decision of evalRes.decisions) {
-          if (decision.action !== 'READY_FOR_BATCH') {
-            if (decision.action === 'BLOCKED') {
-              logThrottled(
-                `recovery-blocked:${decision.originalTrade.id}:${decision.reason}`,
-                `Automatic Recovery Blocked (#${decision.originalTrade.id} ${decision.originalTrade.symbol}): ${decision.reason}`,
-                'warning',
-                'stop',
-                15000
-              );
-            }
-            upsertBasket(decision.basket);
-            continue;
-          }
-
-          const orig = decision.originalTrade;
-          if (inFlightRecoveryOriginalsRef.current.has(orig.id)) continue;
-
-          inFlightRecoveryOriginalsRef.current.add(orig.id);
-          const batchComment = buildRecoveryOrderComment(orig.id, decision.nextBatchNumber);
-          const submittedBasket: RecoveryBasket = {
-            ...decision.basket,
-            status: 'RECOVERY_SUBMITTED',
-            statusDetail: `Opening Recovery Batch ${decision.nextBatchNumber}/${cfg.maxBatches} (${decision.tradesToOpen}x ${decision.oppositeSide} @ ${decision.lotsPerTrade.toFixed(2)} lots)`,
-            rejectionReason: null,
-            updatedAt: new Date().toISOString(),
-          };
-          upsertBasket(submittedBasket);
-          recoveryBasketsRef.current = nextBaskets;
-          setRecoveryBaskets([...nextBaskets]);
-
-          appendLog(
-            `Automatic Recovery triggered on ${orig.type} #${orig.id} (${orig.symbol}) — opening Batch ${decision.nextBatchNumber}/${cfg.maxBatches}: ${decision.tradesToOpen}x ${decision.oppositeSide} @ ${decision.lotsPerTrade.toFixed(2)} lots (Martingale OFF)`,
-            'warning',
-            'order'
-          );
-
-          const openedBatchLegs: RecoveryLegRecord[] = [];
-          try {
-            if (params.mode === 'LIVE_MT5') {
-              const client = bridgeClientRef.current;
-              const [freshSnap, freshAcct, freshSymResp] = await Promise.all([
-                client.getPositionsSnapshot(knownTickets),
-                client.getAccount(),
-                client.getSymbols(20, '', [orig.symbol]),
-              ]);
-              const freshOrig = freshSnap.positions.find((p) => p.id === orig.id);
-              if (!freshOrig) {
-                upsertBasket({
-                  ...submittedBasket,
-                  originalOpen: false,
-                  status: submittedBasket.legs.some((l) => l.isOpen)
-                    ? 'RECOVERY_ACTIVE'
-                    : 'RECOVERY_CLOSED',
-                  statusDetail: 'Original position closed before recovery batch execution',
-                  closeReason: submittedBasket.legs.some((l) => l.isOpen)
-                    ? undefined
-                    : 'Original position closed before recovery batch execution',
-                  closedAt: submittedBasket.legs.some((l) => l.isOpen)
-                    ? undefined
-                    : new Date().toISOString(),
-                  updatedAt: new Date().toISOString(),
-                });
-                continue;
-              }
-
-              const freshMarket =
-                freshSymResp.symbols.find((m) => m.symbol === orig.symbol) ||
-                params.liveMarkets.find((m) => m.symbol === orig.symbol);
-              if (!freshMarket) {
-                throw new Error(`Live quotes unavailable for ${orig.symbol}`);
-              }
-              if (!symbolsMatchCanonical(freshOrig.symbol, freshMarket.symbol)) {
-                throw new Error(
-                  `Recovery symbol mismatch: original #${freshOrig.id} is ${freshOrig.symbol}, market is ${freshMarket.symbol}`
-                );
-              }
-              const requiredOppositeSide = getOppositeSide(freshOrig.type);
-
-              const recheck = evaluateRecoveryCandidates({
-                config: cfg,
-                dataSourceMode: 'LIVE_MT5',
-                marginMode: freshAcct.marginMode,
-                tradeAllowed: freshAcct.tradeAllowed,
-                freeMargin: freshAcct.freeMargin,
-                openTrades: freshSnap.positions,
-                markets: [freshMarket],
-                baskets: nextBaskets.map((b) =>
-                  b.originalTicket === orig.id ? { ...b, status: 'LOSS_TRIGGER_REACHED' } : b
-                ),
-                hedgeBaskets: hedgeBasketsRef.current,
-                nowMs: Date.now(),
-                inFlightOriginals: new Set(),
-                persistedAutoTickets: knownTickets.autoOriginalTickets,
-                emergencyStopped: emergencyStoppedRef.current,
-              });
-              const recheckDecision = recheck.decisions.find((d) => d.originalTrade.id === orig.id);
-              if (!recheckDecision || recheckDecision.action !== 'READY_FOR_BATCH') {
-                const abortReason = recheckDecision?.reason || 'Pre-execution recheck aborted';
-                upsertBasket({
-                  ...submittedBasket,
-                  status: recheckDecision?.status ?? 'MONITORING_ORIGINAL',
-                  statusDetail: abortReason,
-                  rejectionReason:
-                    recheckDecision?.status === 'RECOVERY_REJECTED' ? abortReason : null,
-                  updatedAt: new Date().toISOString(),
-                });
-                continue;
-              }
-              assertOppositeDirection(
-                freshOrig.type,
-                recheckDecision.oppositeSide,
-                `Automatic Recovery (#${freshOrig.id})`
-              );
-
-              for (let legIdx = 0; legIdx < recheckDecision.tradesToOpen; legIdx++) {
-                const res = await client.placeOrder({
-                  symbol: freshMarket.symbol,
-                  side: requiredOppositeSide,
-                  lots: recheckDecision.lotsPerTrade,
-                  slPips: 0,
-                  tpPips: 0,
-                  expectedMode: accountModeRef.current,
-                  confirmReal: realConfirmedRef.current,
-                  source: 'AUTO',
-                  comment: batchComment,
-                  originalTicket: freshOrig.id,
-                  oppositeOfSide: freshOrig.type,
-                  clientOrderId: `recovery:${orig.id}:b${recheckDecision.nextBatchNumber}:i${legIdx}:${Date.now()}`,
-                });
-                assertOppositeDirection(
-                  freshOrig.type,
-                  res.side,
-                  `Executed MT5 Recovery Leg (#${freshOrig.id} -> #${res.position_ticket})`
-                );
-
-                const filledLots = res.lots;
-                const requestedLots = res.requested_lots ?? recheckDecision.lotsPerTrade;
-                const isPartial = Boolean(res.partial_fill);
-                positionFirstSeenMsRef.current.set(res.position_ticket, Date.now());
-                recordBotTrade({
-                  ticket: res.position_ticket,
-                  symbol: res.symbol,
-                  side: res.side,
-                  role: 'RECOVERY',
-                  originalTicket: freshOrig.id,
-                  basketId: submittedBasket.basketId,
-                  comment: res.position_comment || batchComment,
-                  openedAt: new Date().toISOString(),
-                });
-
-                openedBatchLegs.push({
-                  ticket: res.position_ticket,
-                  batchNumber: recheckDecision.nextBatchNumber,
-                  legIndex: legIdx + 1,
-                  symbol: res.symbol,
-                  side: res.side,
-                  requestedLots,
-                  filledLots,
-                  entryPrice: res.entry_price,
-                  currentPrice: res.entry_price,
-                  floatingProfit: 0,
-                  openedAt: formatTimestamp(new Date()),
-                  openTimeSec: res.open_time,
-                  partialFill: isPartial,
-                  comment: res.position_comment || batchComment,
-                  isOpen: true,
-                });
-              }
-
-              const allLegs = [...submittedBasket.legs, ...openedBatchLegs];
-              upsertBasket({
-                ...submittedBasket,
-                originalSide: freshOrig.type,
-                batchesOpened: recheckDecision.nextBatchNumber,
-                legs: allLegs,
-                status: 'RECOVERY_ACTIVE',
-                statusDetail: `Batch ${recheckDecision.nextBatchNumber}/${cfg.maxBatches} opened (${openedBatchLegs.length}x ${recheckDecision.oppositeSide})`,
-                rejectionReason: null,
-                lastBatchAtMs: Date.now(),
-                lastBatchEntryCombinedPnL: submittedBasket.combinedNetPnL,
-                lastBatchAdversePips: recheckDecision.adversePips,
-                updatedAt: new Date().toISOString(),
-              });
-
-              appendLog(
-                `Recovery Batch ${recheckDecision.nextBatchNumber}/${cfg.maxBatches} confirmed: ${openedBatchLegs.length}x ${recheckDecision.oppositeSide} ${freshMarket.symbol} @ ${recheckDecision.lotsPerTrade.toFixed(
-                  2
-                )} lots linked to #${orig.id}`,
-                'success',
-                'check'
-              );
-            } else {
-              // SIMULATION execution
-              const simOrig = openTradesRef.current.find((t) => t.id === orig.id);
-              if (!simOrig) {
-                upsertBasket({
-                  ...submittedBasket,
-                  originalOpen: false,
-                  status: submittedBasket.legs.some((l) => l.isOpen)
-                    ? 'RECOVERY_ACTIVE'
-                    : 'RECOVERY_CLOSED',
-                  statusDetail: 'Original position closed before recovery batch execution',
-                  closeReason: submittedBasket.legs.some((l) => l.isOpen)
-                    ? undefined
-                    : 'Original position closed before recovery batch execution',
-                  closedAt: submittedBasket.legs.some((l) => l.isOpen)
-                    ? undefined
-                    : new Date().toISOString(),
-                  updatedAt: new Date().toISOString(),
-                });
-                continue;
-              }
-              const simMarket =
-                params.liveMarkets.find((m) => m.symbol === orig.symbol) ||
-                marketsRef.current.find((m) => m.symbol === orig.symbol);
-              if (!simMarket) throw new Error(`Missing market ${orig.symbol}`);
-              const simOppositeSide = getOppositeSide(simOrig.type);
-              assertOppositeDirection(
-                simOrig.type,
-                simOppositeSide,
-                `[SIM] Automatic Recovery (#${simOrig.id})`
-              );
-
-              const entryPx = simOppositeSide === 'BUY' ? simMarket.ask : simMarket.bid;
-              const simOpenedTrades: OpenTrade[] = [];
-              let batchInitProfit = 0;
-
-              for (let legIdx = 0; legIdx < decision.tradesToOpen; legIdx++) {
-                const legTicketId = nextSimTradeIdRef.current++;
-                const initProfit = Number(
-                  (-(simMarket.spreadPips * decision.lotsPerTrade * 0.5)).toFixed(2)
-                );
-                batchInitProfit += initProfit;
-                const simLegTrade: OpenTrade = {
-                  id: legTicketId,
-                  symbol: simMarket.symbol,
-                  type: simOppositeSide,
-                  lots: decision.lotsPerTrade,
-                  entryPrice: Number(entryPx.toFixed(simMarket.decimals)),
-                  currentPrice: Number(entryPx.toFixed(simMarket.decimals)),
-                  sl: 0,
-                  tp: 0,
-                  profit: initProfit,
-                  netProfit: initProfit,
-                  openedAt: formatTimestamp(new Date()),
-                  openTimestampMs: Date.now(),
-                  comment: batchComment,
-                  source: 'AUTO',
-                };
-                positionFirstSeenMsRef.current.set(legTicketId, Date.now());
-                recordBotTrade({
-                  ticket: legTicketId,
-                  symbol: simMarket.symbol,
-                  side: simOppositeSide,
-                  role: 'RECOVERY',
-                  originalTicket: simOrig.id,
-                  basketId: submittedBasket.basketId,
-                  comment: batchComment,
-                  openedAt: new Date().toISOString(),
-                });
-                simOpenedTrades.push(simLegTrade);
-                openedBatchLegs.push({
-                  ticket: legTicketId,
-                  batchNumber: decision.nextBatchNumber,
-                  legIndex: legIdx + 1,
-                  symbol: simMarket.symbol,
-                  side: simOppositeSide,
-                  requestedLots: decision.lotsPerTrade,
-                  filledLots: decision.lotsPerTrade,
-                  entryPrice: simLegTrade.entryPrice,
-                  currentPrice: simLegTrade.entryPrice,
-                  floatingProfit: initProfit,
-                  openedAt: simLegTrade.openedAt,
-                  partialFill: false,
-                  comment: batchComment,
-                  isOpen: true,
-                });
-              }
-
-              setOpenTrades((prev) => [...simOpenedTrades, ...prev]);
-              const allLegs = [...submittedBasket.legs, ...openedBatchLegs];
-              const nextCombined = Number(
-                (
-                  submittedBasket.originalFloatingProfit +
-                  allLegs.reduce((s, l) => s + l.floatingProfit, 0)
-                ).toFixed(2)
-              );
-
-              upsertBasket({
-                ...submittedBasket,
-                originalSide: simOrig.type,
-                batchesOpened: decision.nextBatchNumber,
-                legs: allLegs,
-                status: 'RECOVERY_ACTIVE',
-                statusDetail: `[SIM] Batch ${decision.nextBatchNumber}/${cfg.maxBatches} opened (${openedBatchLegs.length}x ${simOppositeSide})`,
-                rejectionReason: null,
-                combinedNetPnL: nextCombined,
-                lastBatchAtMs: Date.now(),
-                lastBatchEntryCombinedPnL: Number(
-                  (submittedBasket.combinedNetPnL + batchInitProfit).toFixed(2)
-                ),
-                lastBatchAdversePips: decision.adversePips,
-                updatedAt: new Date().toISOString(),
-              });
-
-              appendLog(
-                `[SIM] Recovery Batch ${decision.nextBatchNumber}/${cfg.maxBatches} opened: ${openedBatchLegs.length}x ${simOppositeSide} ${simMarket.symbol} @ ${decision.lotsPerTrade.toFixed(
-                  2
-                )} lots linked to #${orig.id}`,
-                'success',
-                'check'
-              );
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Recovery batch rejected by broker';
-            const allLegs = [...submittedBasket.legs, ...openedBatchLegs];
-            const anyPlaced = openedBatchLegs.length > 0;
-            upsertBasket({
-              ...submittedBasket,
-              batchesOpened: anyPlaced ? decision.nextBatchNumber : submittedBasket.batchesOpened,
-              legs: allLegs,
-              status: anyPlaced ? 'RECOVERY_ACTIVE' : 'RECOVERY_REJECTED',
-              statusDetail: anyPlaced
-                ? `Partial batch (${openedBatchLegs.length}/${decision.tradesToOpen} legs): ${msg}`
-                : msg,
-              rejectionReason: msg,
-              lastBatchAtMs: anyPlaced ? Date.now() : submittedBasket.lastBatchAtMs,
-              lastBatchEntryCombinedPnL: anyPlaced
-                ? submittedBasket.combinedNetPnL
-                : submittedBasket.lastBatchEntryCombinedPnL,
-              lastBatchAdversePips: anyPlaced
-                ? decision.adversePips
-                : submittedBasket.lastBatchAdversePips,
-              updatedAt: new Date().toISOString(),
-            });
-            appendLog(
-              `Automatic Recovery Error (#${orig.id} ${orig.symbol}): ${msg}`,
-              'error',
-              'stop'
-            );
-          } finally {
-            inFlightRecoveryOriginalsRef.current.delete(orig.id);
-          }
-        }
       } else {
-        setRecoveryAccountBlockedReason(null);
-      }
-
-      recoveryBasketsRef.current = nextBaskets;
-      setRecoveryBaskets(nextBaskets);
-    },
-    [appendLog, bridgeStatus?.marginMode]
-  );
-
-  const handleCloseRecoveryBasket = useCallback(
-    async (basketId: string) => {
-      const target = recoveryBasketsRef.current.find((b) => b.basketId === basketId);
-      if (!target || inFlightRecoveryCloseRef.current.has(basketId)) return;
-
-      const ticketsToClose = [
-        ...(target.originalOpen ? [target.originalTicket] : []),
-        ...target.legs.filter((l) => l.isOpen).map((l) => l.ticket),
-      ];
-      if (ticketsToClose.length === 0) return;
-
-      inFlightRecoveryCloseRef.current.add(basketId);
-      try {
-        if (dataSourceModeRef.current === 'LIVE_MT5') {
-          for (const ticket of ticketsToClose) {
-            try {
-              await bridgeClientRef.current.closePosition(ticket, {
-                expectedMode: accountModeRef.current,
-                confirmReal: realConfirmedRef.current,
-                comment: 'Manual Recovery Close',
-              });
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : '';
-              if (!/not found|404/i.test(msg)) throw err;
-            }
-          }
-        } else {
-          const closeSet = new Set(ticketsToClose);
-          setOpenTrades((prev) => {
-            const closing = prev.filter((t) => closeSet.has(t.id));
-            let realized = 0;
-            const nowStr = formatTimestamp(new Date());
-            const closedList: ClosedTrade[] = closing.map((t) => {
-              realized += t.profit;
-              const m = marketsRef.current.find((mk) => mk.symbol === t.symbol);
-              return {
-                ...t,
-                closePrice: m ? (t.type === 'BUY' ? m.bid : m.ask) : t.entryPrice,
-                closedAt: nowStr,
-                closeReason: 'Manual Recovery Close',
-              };
-            });
-            if (closedList.length > 0) {
-              setSimBalance((b) => Number((b + realized).toFixed(2)));
-              setClosedTrades((hist) => [...closedList, ...hist]);
-            }
-            return prev.filter((t) => !closeSet.has(t.id));
-          });
+        if (nextTicks < active.targetTicks) {
+          derivActiveContractRef.current = {
+            ...active,
+            prevSpot: tick.quote,
+            ticksElapsed: nextTicks,
+          };
+          return;
         }
+        settled = true;
+        if (active.directionLabel === 'PUT') {
+          won = tick.quote < active.entrySpot;
+        } else if (active.directionLabel === 'DIGIT EVEN') {
+          won = Math.round(tick.quote * 100) % 2 === 0;
+        } else if (active.directionLabel === 'DIGIT ODD') {
+          won = Math.round(tick.quote * 100) % 2 !== 0;
+        } else if (active.directionLabel === 'DIGIT OVER 4') {
+          const lastDigit = Math.abs(Math.round(tick.quote * 100)) % 10;
+          won = lastDigit > 4;
+        } else {
+          won = tick.quote > active.entrySpot;
+        }
+        tradeProfit = won ? Number((active.stake * 0.95).toFixed(2)) : -active.stake;
+      }
 
-        const updated = recoveryBasketsRef.current.map((b) =>
-          b.basketId === basketId
-            ? {
-                ...b,
-                originalOpen: false,
-                legs: b.legs.map((l) => ({ ...l, isOpen: false })),
-                status: 'RECOVERY_CLOSED' as const,
-                statusDetail: 'Manually closed by user',
-                closeReason: 'Manual Recovery Close',
-                closedAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              }
-            : b
+      if (!settled) return;
+
+      derivActiveContractRef.current = null;
+      const payout = won ? Number((active.stake + tradeProfit).toFixed(2)) : 0;
+      const entry: DerivTradeEntry = {
+        id: active.id,
+        timestamp: Date.now(),
+        symbol: active.symbol,
+        tradeType: active.tradeType,
+        strategyId: cfg.strategyId,
+        strategyName: template.name,
+        contractLabel: active.directionLabel,
+        accountMode: cfg.accountMode,
+        stake: active.stake,
+        payout,
+        profit: Number(tradeProfit.toFixed(2)),
+        outcome: won ? 'WIN' : 'LOSS',
+        entrySpot: active.entrySpot,
+        exitSpot: tick.quote,
+        growthRate: cfg.tradeType === 'ACCUMULATORS' ? cfg.growthRate : undefined,
+        takeProfit: cfg.tradeType === 'ACCUMULATORS' ? cfg.takeProfit : undefined,
+      };
+      setDerivTrades((prev) => [entry, ...prev.slice(0, 99)]);
+
+      const nextSession = advanceDerivSessionState(currentSession, cfg, tradeProfit);
+      derivSessionStateRef.current = nextSession;
+      setDerivSessionState(nextSession);
+
+      appendDerivLog(
+        `${active.directionLabel} on ${active.symbol}: ${entry.outcome} (${
+          tradeProfit >= 0 ? '+' : ''
+        }$${tradeProfit.toFixed(2)} USD · Next stake $${nextSession.currentStake.toFixed(2)})`,
+        'TRADE'
+      );
+
+      if (nextSession.stoppedReason === 'PROFIT_THRESHOLD') {
+        handleStopDerivBot(
+          `Profit threshold reached (+$${nextSession.sessionProfit.toFixed(2)} USD)`
         );
-        recoveryBasketsRef.current = updated;
-        setRecoveryBaskets(updated);
-        appendLog(
-          `Closed Recovery Basket (${target.symbol} #${target.originalTicket})`,
-          'info',
-          'order'
+      } else if (nextSession.stoppedReason === 'LOSS_THRESHOLD') {
+        handleStopDerivBot(
+          `Loss threshold reached ($${nextSession.sessionProfit.toFixed(2)} USD)`
         );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to close recovery basket';
-        appendLog(`Close Recovery Basket Failed (${target.symbol}): ${msg}`, 'error', 'stop');
-      } finally {
-        inFlightRecoveryCloseRef.current.delete(basketId);
       }
     },
-    [appendLog]
+    [appendDerivLog, derivLiveTick?.quote, handleStopDerivBot]
   );
+
+  // Discover Deriv Volatility Indices on startup (isolated from MT5 bridge)
+  useEffect(() => {
+    void handleRefreshDerivAssets();
+  }, [handleRefreshDerivAssets]);
+
+  // Verify Deriv contract availability whenever asset, trade type, or growth rate changes
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      const check = await verifyDerivContractAvailability({
+        symbol: derivBotConfig.symbol,
+        tradeType: derivBotConfig.tradeType,
+        growthRate:
+          derivBotConfig.tradeType === 'ACCUMULATORS' ? derivBotConfig.growthRate : undefined,
+        appId: derivBotConfig.appId,
+      });
+      if (!cancelled) {
+        setDerivContractCheck(check);
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    derivBotConfig.symbol,
+    derivBotConfig.tradeType,
+    derivBotConfig.growthRate,
+    derivBotConfig.appId,
+  ]);
+
+  // Subscribe to live Deriv WebSocket tick feed for selected Volatility Index
+  useEffect(() => {
+    let active = true;
+    setDerivTickHistory([]);
+    setDerivLiveTick(null);
+
+    void fetchDerivTickHistory(derivBotConfig.symbol, 60, {
+      appId: derivBotConfig.appId,
+    })
+      .then((hist) => {
+        if (!active || hist.length === 0) return;
+        setDerivTickHistory(hist);
+        setDerivLiveTick(hist[hist.length - 1]);
+      })
+      .catch(() => {
+        // Live stream below still provides ticks when available
+      });
+
+    const unsubscribe = subscribeDerivTicks({
+      symbol: derivBotConfig.symbol,
+      appId: derivBotConfig.appId,
+      onTick: (tick) => {
+        if (!active) return;
+        setDerivLiveTick(tick);
+        setDerivTickHistory((prev) => [...prev.slice(-119), tick]);
+        processDerivTick(tick);
+      },
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [derivBotConfig.symbol, derivBotConfig.appId, processDerivTick]);
 
   // Sync full live snapshot from local MT5 Bridge
   const syncFromLiveBridge = useCallback(
@@ -2195,22 +1185,6 @@ export function App() {
           });
         });
 
-        await runLiveFastProfitProtection(positions, liveProtectionMarkets);
-        await runImmediateHedgeCycle({
-          positions,
-          history,
-          liveMarkets: liveProtectionMarkets,
-          account: acct,
-          mode: 'LIVE_MT5',
-          serverTimeSec: posSnap.serverTime ?? (brokerNowSec > 0 ? brokerNowSec : undefined),
-        });
-        await runAutomaticRecoveryCycle({
-          positions,
-          history,
-          liveMarkets: liveProtectionMarkets,
-          account: acct,
-          mode: 'LIVE_MT5',
-        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Lost connection to local MT5 bridge';
         setBridgeError(msg);
@@ -2222,7 +1196,7 @@ export function App() {
         isPollingBridgeRef.current = false;
       }
     },
-    [appendLog, runLiveFastProfitProtection, runImmediateHedgeCycle, runAutomaticRecoveryCycle]
+    [appendLog, getKnownBotTicketSets]
   );
 
   // Hydrate persisted settings before probing local MT5 bridge on startup
@@ -2263,32 +1237,23 @@ export function App() {
                 ...DEFAULT_TREND_PULLBACK_CONFIG,
                 tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
               };
-          const restoredKillSwitch = restored.equityKillSwitch
-            ? validateEquityKillSwitchConfig(restored.equityKillSwitch).normalized
-            : { ...DEFAULT_EQUITY_KILL_SWITCH };
-          const restoredEmergencyStop = restored.emergencyEquityStop
-            ? validateEmergencyEquityStopConfig(restored.emergencyEquityStop).normalized
-            : { ...DEFAULT_EMERGENCY_EQUITY_STOP };
-          const restoredFastProfit = restored.fastProfitProtection
-            ? validateFastProfitProtectionConfig(restored.fastProfitProtection).normalized
-            : { ...DEFAULT_FAST_PROFIT_PROTECTION };
-          const restoredImmediateHedge = restored.immediateHedge
-            ? validateImmediateHedgeConfig(restored.immediateHedge).normalized
-            : createDefaultImmediateHedgeConfig();
-          const restoredAutomaticRecovery = restored.automaticRecovery
-            ? validateAutomaticRecoveryConfig(restored.automaticRecovery).normalized
-            : createDefaultAutomaticRecoveryConfig();
+          const restoredDeriv: DerivBotConfig = restored.derivBotConfig
+            ? {
+                ...DEFAULT_DERIV_BOT_CONFIG,
+                ...restored.derivBotConfig,
+                // Safety invariant: always boot Deriv Bot Builder in DEMO mode by default
+                accountMode: 'DEMO',
+                realConfirmed: false,
+                apiToken: '',
+              }
+            : { ...DEFAULT_DERIV_BOT_CONFIG };
 
           selectedSymbolRef.current = restored.selectedSymbol;
           mt5TerminalPathRef.current = restoredTerminalPath;
           settingsRef.current = restored.settings;
           pivotEngulfingRef.current = restoredPivot;
           trendPullbackRef.current = restoredTrendPullback;
-          equityKillSwitchRef.current = restoredKillSwitch;
-          emergencyEquityStopRef.current = restoredEmergencyStop;
-          fastProfitProtectionRef.current = restoredFastProfit;
-          immediateHedgeRef.current = restoredImmediateHedge;
-          automaticRecoveryRef.current = restoredAutomaticRecovery;
+          derivBotConfigRef.current = restoredDeriv;
           hydratedOverrides = {
             selectedSymbol: restored.selectedSymbol,
             settings: restored.settings,
@@ -2307,11 +1272,7 @@ export function App() {
             preferredAccountMode: restored.preferredAccountMode,
             pivotEngulfing: restoredPivot,
             trendPullback: restoredTrendPullback,
-            equityKillSwitch: restoredKillSwitch,
-            emergencyEquityStop: restoredEmergencyStop,
-            fastProfitProtection: restoredFastProfit,
-            immediateHedge: restoredImmediateHedge,
-            automaticRecovery: restoredAutomaticRecovery,
+            derivBotConfig: restoredDeriv,
           });
           lastSavedSnapshotRef.current = restoredSnapshotKey;
           latestPayloadRef.current = {
@@ -2319,11 +1280,7 @@ export function App() {
             mt5TerminalPath: restoredTerminalPath,
             pivotEngulfing: restoredPivot,
             trendPullback: restoredTrendPullback,
-            equityKillSwitch: restoredKillSwitch,
-            emergencyEquityStop: restoredEmergencyStop,
-            fastProfitProtection: restoredFastProfit,
-            immediateHedge: restoredImmediateHedge,
-            automaticRecovery: restoredAutomaticRecovery,
+            derivBotConfig: restoredDeriv,
           };
           pendingUnsavedRef.current = false;
 
@@ -2331,12 +1288,10 @@ export function App() {
           setSettings(restored.settings);
           setPivotEngulfing(restoredPivot);
           setTrendPullback(restoredTrendPullback);
-          setEquityKillSwitch(restoredKillSwitch);
-          setEmergencyEquityStop(restoredEmergencyStop);
-          setInlineNextTarget(String(restoredKillSwitch.targetAmount));
-          setFastProfitProtection(restoredFastProfit);
-          setImmediateHedge(restoredImmediateHedge);
-          setAutomaticRecovery(restoredAutomaticRecovery);
+          setDerivBotConfig(restoredDeriv);
+          const restoredDerivSession = initDerivSessionState(restoredDeriv);
+          derivSessionStateRef.current = restoredDerivSession;
+          setDerivSessionState(restoredDerivSession);
           setManualLots(restored.manualLots);
           setSelectedSymbol(restored.selectedSymbol);
           setScannerEnabled(restored.scannerEnabled);
@@ -2361,21 +1316,6 @@ export function App() {
           );
           setLastSavedAt(restored.updatedAt || null);
           setHasUnsavedChanges(false);
-
-          if (restoredKillSwitch.triggered) {
-            appendLog(
-              `${PROFIT_TARGET_BANNER_TEXT} (Adjust Equity Goal, set a new target, or turn off to resume Auto Trade)`,
-              'warning',
-              'stop'
-            );
-          }
-          if (restoredEmergencyStop.triggered) {
-            appendLog(
-              `${EMERGENCY_EQUITY_STOP_BANNER_TEXT} (Reset Emergency Equity Floor when ready)`,
-              'error',
-              'stop'
-            );
-          }
 
           if (loaded.migrated) {
             appendLog(
@@ -2412,29 +1352,9 @@ export function App() {
             preferredAccountMode: 'DEMO',
             pivotEngulfing: DEFAULT_PIVOT_ENGULFING_CONFIG,
             trendPullback: DEFAULT_TREND_PULLBACK_CONFIG,
-            equityKillSwitch: DEFAULT_EQUITY_KILL_SWITCH,
-            emergencyEquityStop: DEFAULT_EMERGENCY_EQUITY_STOP,
-            fastProfitProtection: DEFAULT_FAST_PROFIT_PROTECTION,
-            immediateHedge: createDefaultImmediateHedgeConfig(),
-            automaticRecovery: createDefaultAutomaticRecoveryConfig(),
+            derivBotConfig: DEFAULT_DERIV_BOT_CONFIG,
           });
         }
-
-        // Load persisted hedge & recovery baskets cleanly across restarts
-        const [restoredBaskets, restoredRecoveryBaskets] = await Promise.all([
-          loadPersistedHedgeBasketsClient().catch(() => []),
-          loadPersistedRecoveryBasketsClient().catch(() => []),
-        ]);
-        if (!cancelled && Array.isArray(restoredBaskets) && restoredBaskets.length > 0) {
-          hedgeBasketsRef.current = restoredBaskets;
-          setHedgeBaskets(restoredBaskets);
-        }
-        hasHydratedBasketsRef.current = true;
-        if (!cancelled && Array.isArray(restoredRecoveryBaskets) && restoredRecoveryBaskets.length > 0) {
-          recoveryBasketsRef.current = restoredRecoveryBaskets;
-          setRecoveryBaskets(restoredRecoveryBaskets);
-        }
-        hasHydratedRecoveryBasketsRef.current = true;
       } catch {
         // Keep safe defaults if local storage read fails
       } finally {
@@ -2621,76 +1541,8 @@ export function App() {
       source: 'MANUAL' | 'AUTO',
       overrides?: { slPips?: number; tpPips?: number }
     ) => {
-      if (source === 'AUTO') {
-        if (emergencyStoppedRef.current) {
-          return;
-        }
-        const liveEq =
-          dataSourceModeRef.current === 'LIVE_MT5'
-            ? bridgeConnectedRef.current && liveAccountRef.current
-              ? liveAccountRef.current.equity
-              : null
-            : Number(
-                (
-                  simBalanceRef.current +
-                  openTradesRef.current.reduce((sum, t) => sum + t.profit, 0)
-                ).toFixed(2)
-              );
-        const emergencyCheck = evaluateEmergencyEquityStop(emergencyEquityStopRef.current, {
-          dataSourceMode: dataSourceModeRef.current,
-          mt5Connected: bridgeConnectedRef.current,
-          equity: liveEq,
-        });
-        if (!emergencyCheck.canExecuteAutoTrade) {
-          if (
-            emergencyCheck.reachedNow &&
-            !emergencyEquityStopRef.current.triggered &&
-            liveEq !== null
-          ) {
-            const nextStop = triggerEmergencyEquityStopState(
-              emergencyEquityStopRef.current,
-              liveEq
-            );
-            emergencyEquityStopRef.current = nextStop;
-            setEmergencyEquityStop(nextStop);
-            setAutoTrade(false);
-            appendLog(nextStop.triggeredReason || EMERGENCY_EQUITY_STOP_BANNER_TEXT, 'error', 'stop');
-          } else if (autoTradeRef.current) {
-            setAutoTrade(false);
-            appendLog(
-              `Auto order blocked: ${emergencyCheck.statusMessage || EMERGENCY_EQUITY_STOP_BANNER_TEXT}`,
-              'error',
-              'stop'
-            );
-          }
-          return;
-        }
-        const killCheck = evaluateEquityKillSwitch(equityKillSwitchRef.current, {
-          dataSourceMode: dataSourceModeRef.current,
-          mt5Connected: bridgeConnectedRef.current,
-          equity: liveEq,
-        });
-        if (!killCheck.canExecuteAutoTrade) {
-          if (killCheck.reachedNow && !equityKillSwitchRef.current.triggered && liveEq !== null) {
-            if (executeEquityGoalTargetActionRef.current) {
-              await executeEquityGoalTargetActionRef.current(equityKillSwitchRef.current, liveEq);
-            } else {
-              const nextKill = triggerEquityKillSwitchState(equityKillSwitchRef.current, liveEq);
-              equityKillSwitchRef.current = nextKill;
-              setEquityKillSwitch(nextKill);
-              setAutoTrade(false);
-              appendLog(nextKill.triggeredReason || PROFIT_TARGET_BANNER_TEXT, 'error', 'stop');
-            }
-          } else if (autoTradeRef.current) {
-            setAutoTrade(false);
-            appendLog(
-              `Auto order blocked: ${killCheck.statusMessage || PROFIT_TARGET_BANNER_TEXT}`,
-              'warning',
-              'stop'
-            );
-          }
-          return;
-        }
+      if (source === 'AUTO' && emergencyStoppedRef.current) {
+        return;
       }
 
       if (openTrades.length >= settings.maxOpenTrades) {
@@ -3046,61 +1898,7 @@ export function App() {
     [settings.enableTakeProfit, settings.takeProfitPips, settings.stopLossPips]
   );
 
-  const killSwitchValidation = useMemo(
-    () => validateEquityKillSwitchConfig(equityKillSwitch),
-    [equityKillSwitch]
-  );
-
-  const killSwitchEvaluation = useMemo(
-    () =>
-      evaluateEquityKillSwitch(equityKillSwitch, {
-        dataSourceMode,
-        mt5Connected: Boolean(bridgeStatus?.mt5Connected),
-        equity: monitoredEquity,
-      }),
-    [equityKillSwitch, dataSourceMode, bridgeStatus?.mt5Connected, monitoredEquity]
-  );
-
-  const emergencyEquityStopValidation = useMemo(
-    () => validateEmergencyEquityStopConfig(emergencyEquityStop),
-    [emergencyEquityStop]
-  );
-
-  const emergencyEquityStopEvaluation = useMemo(
-    () =>
-      evaluateEmergencyEquityStop(emergencyEquityStop, {
-        dataSourceMode,
-        mt5Connected: Boolean(bridgeStatus?.mt5Connected),
-        equity: monitoredEquity,
-      }),
-    [emergencyEquityStop, dataSourceMode, bridgeStatus?.mt5Connected, monitoredEquity]
-  );
-
   const handleAutoTradeOn = () => {
-    if (emergencyEquityStopEvaluation.triggered || emergencyEquityStopEvaluation.reachedNow) {
-      appendLog(
-        `Cannot start Auto Trade: ${EMERGENCY_EQUITY_STOP_BANNER_TEXT} (reset Emergency Equity Floor in Settings or banner first)`,
-        'error',
-        'stop'
-      );
-      return;
-    }
-    if (killSwitchEvaluation.triggered || killSwitchEvaluation.reachedNow) {
-      appendLog(
-        `Cannot start Auto Trade: ${PROFIT_TARGET_BANNER_TEXT} — enter a new Equity Goal target, reset, or turn off Equity Goal to resume Auto Trade`,
-        'warning',
-        'stop'
-      );
-      return;
-    }
-    if (killSwitchEvaluation.failSafeBlocked) {
-      appendLog(
-        `Cannot start Auto Trade: ${killSwitchEvaluation.statusMessage || 'Equity protection check failed'}`,
-        'warning',
-        'stop'
-      );
-      return;
-    }
     if (dataSourceMode === 'LIVE_MT5' && !bridgeStatus?.mt5Connected) {
       appendLog('Cannot start Auto Trade: MT5 Bridge disconnected', 'error', 'stop');
       return;
@@ -3197,49 +1995,6 @@ export function App() {
     setTrendPullback((prev) => ({ ...prev, [key]: value }));
   };
 
-  const updateKillSwitchSetting = <K extends keyof EquityKillSwitchConfig>(
-    key: K,
-    value: EquityKillSwitchConfig[K]
-  ) => {
-    setEquityKillSwitch((prev) => {
-      const next = updateEquityGoalAndRearm(prev, { [key]: value }, monitoredEquity);
-      equityKillSwitchRef.current = next;
-      return next;
-    });
-  };
-
-  const handleUpdateEmergencyEquityStop = <K extends keyof EmergencyEquityStopConfig>(
-    key: K,
-    value: EmergencyEquityStopConfig[K]
-  ) => {
-    setEmergencyEquityStop((prev) => {
-      const next: EmergencyEquityStopConfig = { ...prev, [key]: value };
-      emergencyEquityStopRef.current = next;
-      return next;
-    });
-  };
-
-  const updateFastProfitSetting = <K extends keyof FastProfitProtectionConfig>(
-    key: K,
-    value: FastProfitProtectionConfig[K]
-  ) => {
-    setFastProfitProtection((prev) => ({ ...prev, [key]: value }));
-  };
-
-  const updateImmediateHedgeSetting = <K extends keyof ImmediateHedgeConfig>(
-    key: K,
-    value: ImmediateHedgeConfig[K]
-  ) => {
-    setImmediateHedge((prev) => ({ ...prev, [key]: value }));
-  };
-
-  const updateAutomaticRecoverySetting = <K extends keyof AutomaticRecoveryConfig>(
-    key: K,
-    value: AutomaticRecoveryConfig[K]
-  ) => {
-    setAutomaticRecovery((prev) => ({ ...prev, [key]: value, martingaleEnabled: false }));
-  };
-
   const pivotValidation = useMemo(
     () => validatePivotEngulfingConfig(pivotEngulfing),
     [pivotEngulfing]
@@ -3250,19 +2005,9 @@ export function App() {
     [trendPullback]
   );
 
-  const fastProfitValidation = useMemo(
-    () => validateFastProfitProtectionConfig(fastProfitProtection),
-    [fastProfitProtection]
-  );
-
-  const immediateHedgeValidation = useMemo(
-    () => validateImmediateHedgeConfig(immediateHedge),
-    [immediateHedge]
-  );
-
-  const automaticRecoveryValidation = useMemo(
-    () => validateAutomaticRecoveryConfig(automaticRecovery),
-    [automaticRecovery]
+  const derivValidation = useMemo(
+    () => validateDerivBotConfig(derivBotConfig),
+    [derivBotConfig]
   );
 
   // Immediately re-evaluate scanner scores & biases on settings change (never places any trade)
@@ -3317,11 +2062,7 @@ export function App() {
       preferredAccountMode: accountMode,
       pivotEngulfing,
       trendPullback,
-      equityKillSwitch,
-      emergencyEquityStop,
-      fastProfitProtection,
-      immediateHedge,
-      automaticRecovery,
+      derivBotConfig,
     }),
     [
       mt5TerminalPath,
@@ -3333,11 +2074,7 @@ export function App() {
       accountMode,
       pivotEngulfing,
       trendPullback,
-      equityKillSwitch,
-      emergencyEquityStop,
-      fastProfitProtection,
-      immediateHedge,
-      automaticRecovery,
+      derivBotConfig,
     ]
   );
 
@@ -3370,76 +2107,6 @@ export function App() {
         return;
       }
 
-      if (payload.equityKillSwitch) {
-        const killCheck = validateEquityKillSwitchConfig(payload.equityKillSwitch);
-        if (!killCheck.valid) {
-          const firstErr =
-            Object.values(killCheck.errors)[0] ||
-            'Fix invalid Equity Goal target before saving';
-          setSaveSettingsError(firstErr);
-          if (source === 'manual') {
-            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
-          }
-          return;
-        }
-      }
-
-      if (payload.emergencyEquityStop) {
-        const stopCheck = validateEmergencyEquityStopConfig(payload.emergencyEquityStop);
-        if (!stopCheck.valid) {
-          const firstErr =
-            Object.values(stopCheck.errors)[0] ||
-            'Fix invalid Emergency Equity Floor before saving';
-          setSaveSettingsError(firstErr);
-          if (source === 'manual') {
-            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
-          }
-          return;
-        }
-      }
-
-      if (payload.fastProfitProtection) {
-        const fastCheck = validateFastProfitProtectionConfig(payload.fastProfitProtection);
-        if (!fastCheck.valid) {
-          const firstErr =
-            Object.values(fastCheck.errors)[0] ||
-            'Fix invalid Fast Profit Protection pips (1-100) before saving';
-          setSaveSettingsError(firstErr);
-          if (source === 'manual') {
-            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
-          }
-          return;
-        }
-      }
-
-      if (payload.immediateHedge) {
-        const hedgeCheck = validateImmediateHedgeConfig(payload.immediateHedge);
-        if (!hedgeCheck.valid) {
-          const firstErr =
-            Object.values(hedgeCheck.errors)[0] ||
-            'Fix invalid Immediate Hedge Management parameters before saving';
-          setSaveSettingsError(firstErr);
-          if (source === 'manual') {
-            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
-          }
-          return;
-        }
-      }
-
-      if (payload.automaticRecovery) {
-        const recCheck = validateAutomaticRecoveryConfig(payload.automaticRecovery);
-        if (!recCheck.valid) {
-          const firstErr =
-            Object.values(recCheck.errors)[0] ||
-            'Fix invalid Automatic Recovery Trade System parameters before saving';
-          setSaveSettingsError(firstErr);
-          if (source === 'manual') {
-            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
-          }
-          return;
-        }
-      }
-
       if (payload.pivotEngulfing) {
         const check = validatePivotEngulfingConfig(payload.pivotEngulfing);
         if (!check.valid) {
@@ -3459,6 +2126,24 @@ export function App() {
           const firstErr =
             Object.values(checkTp.errors)[0] ||
             'Fix invalid Trend-Pullback Confluence parameters before saving';
+          setSaveSettingsError(firstErr);
+          if (source === 'manual') {
+            appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
+          }
+          return;
+        }
+      }
+
+      if (payload.derivBotConfig) {
+        const derivCheck = validateDerivBotConfig({
+          ...payload.derivBotConfig,
+          accountMode: 'DEMO',
+          realConfirmed: false,
+        });
+        if (!derivCheck.valid) {
+          const firstErr =
+            Object.values(derivCheck.errors)[0] ||
+            'Fix invalid Deriv Bot Builder parameters before saving';
           setSaveSettingsError(firstErr);
           if (source === 'manual') {
             appendLog(`Settings save blocked: ${firstErr}`, 'warning', 'stop');
@@ -3502,262 +2187,6 @@ export function App() {
     void performSaveSettings(currentSettingsPayload, 'manual');
   }, [performSaveSettings, currentSettingsPayload]);
 
-  const handleConfirmResetKillSwitch = useCallback(() => {
-    const nextKill = resetEquityKillSwitchState(equityKillSwitchRef.current, monitoredEquity);
-    equityKillSwitchRef.current = nextKill;
-    setEquityKillSwitch(nextKill);
-    setAutoTrade(false);
-    setShowKillSwitchResetModal(false);
-    appendLog(
-      'Equity Goal target reset & baseline updated (you can edit target or enable Auto Trade anytime)',
-      'info',
-      'check'
-    );
-    const nextPayload: PersistedSettingsPayload = {
-      ...currentSettingsPayload,
-      equityKillSwitch: nextKill,
-    };
-    void performSaveSettings(nextPayload, 'auto');
-  }, [monitoredEquity, currentSettingsPayload, performSaveSettings, appendLog]);
-
-  const handleUpdateKillSwitchAndRearm = useCallback(
-    (
-      patch: Partial<Pick<EquityKillSwitchConfig, 'enabled' | 'targetType' | 'targetAmount' | 'targetAction'>> & {
-        rearm?: boolean;
-        resetBaseline?: boolean;
-      },
-      resumeAutoTrade = false
-    ) => {
-      const nextKill = updateEquityGoalAndRearm(
-        equityKillSwitchRef.current,
-        patch,
-        monitoredEquity
-      );
-      equityKillSwitchRef.current = nextKill;
-      setEquityKillSwitch(nextKill);
-      setInlineNextTarget(String(nextKill.targetAmount));
-
-      const nextPayload: PersistedSettingsPayload = {
-        ...currentSettingsPayload,
-        equityKillSwitch: nextKill,
-      };
-      void performSaveSettings(nextPayload, 'auto');
-
-      if (resumeAutoTrade) {
-        if (emergencyEquityStopRef.current.triggered || emergencyEquityStopEvaluation.reachedNow) {
-          appendLog(
-            'Equity Goal updated, but Emergency Equity Floor stop is active — reset floor stop before resuming Auto Trade',
-            'warning',
-            'stop'
-          );
-          return;
-        }
-        const recheck = evaluateEquityKillSwitch(nextKill, {
-          dataSourceMode: dataSourceModeRef.current,
-          mt5Connected: bridgeConnectedRef.current,
-          equity: monitoredEquity,
-        });
-        if (!recheck.canExecuteAutoTrade) {
-          appendLog(
-            `Equity Goal updated, but Auto Trade stays paused: ${recheck.statusMessage || 'Current equity already meets this target'}`,
-            'warning',
-            'stop'
-          );
-          return;
-        }
-        if (dataSourceModeRef.current === 'LIVE_MT5' && !bridgeConnectedRef.current) {
-          appendLog('Equity Goal updated; connect MT5 terminal before resuming Auto Trade', 'warning', 'info');
-          return;
-        }
-        if (accountModeRef.current === 'REAL' && !realConfirmedRef.current) {
-          setShowRealConfirmModal(true);
-          return;
-        }
-        emergencyStoppedRef.current = false;
-        setEmergencyStopped(false);
-        setAutoTrade(true);
-        appendLog(
-          `Equity Goal updated (${nextKill.enabled ? `${nextKill.targetType === 'PROFIT_TARGET' ? '+' : ''}${nextKill.targetAmount}` : 'Disabled'}) — Auto Trade resumed`,
-          'success',
-          'rocket'
-        );
-      } else {
-        appendLog(
-          `Equity Goal updated (${nextKill.enabled ? `${nextKill.targetType === 'PROFIT_TARGET' ? '+' : ''}${nextKill.targetAmount}` : 'Disabled'})`,
-          'info',
-          'check'
-        );
-      }
-    },
-    [
-      monitoredEquity,
-      currentSettingsPayload,
-      performSaveSettings,
-      appendLog,
-      emergencyEquityStopEvaluation.reachedNow,
-    ]
-  );
-
-  const handleResetEmergencyEquityStop = useCallback(() => {
-    const nextStop = resetEmergencyEquityStopState(emergencyEquityStopRef.current);
-    emergencyEquityStopRef.current = nextStop;
-    setEmergencyEquityStop(nextStop);
-    setAutoTrade(false);
-    appendLog(
-      'Emergency Equity Floor Stop reset (Auto Trade stays OFF until you turn it ON)',
-      'info',
-      'check'
-    );
-    void performSaveSettings(
-      {
-        ...currentSettingsPayload,
-        emergencyEquityStop: nextStop,
-      },
-      'auto'
-    );
-  }, [currentSettingsPayload, performSaveSettings, appendLog]);
-
-  const executeEquityGoalTargetAction = useCallback(
-    async (killCfg: EquityKillSwitchConfig, equityAtTrigger: number) => {
-      const nextKill = triggerEquityKillSwitchState(killCfg, equityAtTrigger);
-      equityKillSwitchRef.current = nextKill;
-      setEquityKillSwitch(nextKill);
-      setAutoTrade(false);
-      appendLog(nextKill.triggeredReason || PROFIT_TARGET_BANNER_TEXT, 'success', 'check');
-
-      const actionMode = killCfg.targetAction ?? 'PAUSE_NEW_ENTRIES';
-      if (actionMode === 'CLOSE_BOT_POSITIONS') {
-        const botPositions = openTradesRef.current.filter((t) => isBotManagedTrade(t));
-        if (botPositions.length > 0) {
-          if (dataSourceModeRef.current === 'LIVE_MT5' && bridgeConnectedRef.current) {
-            let closedCount = 0;
-            for (const pos of botPositions) {
-              try {
-                await bridgeClientRef.current.closePosition(pos.id, {
-                  expectedMode: accountModeRef.current,
-                  confirmReal: realConfirmedRef.current,
-                  comment: 'EquityGoalTarget',
-                });
-                closedCount += 1;
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : 'Close failed';
-                appendLog(
-                  `Equity Goal: Failed closing bot position #${pos.id} (${pos.symbol}): ${msg}`,
-                  'warning',
-                  'stop'
-                );
-              }
-            }
-            appendLog(
-              `Equity Goal Action: Closed ${closedCount}/${botPositions.length} bot-managed MT5 position(s)`,
-              'success',
-              'order'
-            );
-            await syncFromLiveBridge();
-          } else {
-            for (const pos of botPositions) {
-              await handleCloseTrade(pos.id, 'Equity Goal Target');
-            }
-          }
-        }
-      }
-
-      void performSaveSettings(
-        {
-          ...currentSettingsPayload,
-          equityKillSwitch: nextKill,
-        },
-        'auto'
-      );
-    },
-    [appendLog, currentSettingsPayload, handleCloseTrade, performSaveSettings, syncFromLiveBridge]
-  );
-
-  executeEquityGoalTargetActionRef.current = executeEquityGoalTargetAction;
-
-  useEffect(() => {
-    setInlineNextTarget(String(equityKillSwitch.targetAmount));
-  }, [equityKillSwitch.targetAmount, equityKillSwitch.triggered]);
-
-  // Monitor actual account equity, capture missing activation baseline, & disarm Auto-Trade on target or emergency floor hit
-  useEffect(() => {
-    if (!hasHydratedSettingsRef.current) return;
-
-    if (
-      emergencyEquityStopEvaluation.reachedNow &&
-      !emergencyEquityStop.triggered &&
-      monitoredEquity !== null
-    ) {
-      const nextStop = triggerEmergencyEquityStopState(emergencyEquityStop, monitoredEquity);
-      emergencyEquityStopRef.current = nextStop;
-      setEmergencyEquityStop(nextStop);
-      setAutoTrade(false);
-      appendLog(nextStop.triggeredReason || EMERGENCY_EQUITY_STOP_BANNER_TEXT, 'error', 'stop');
-      void performSaveSettings(
-        {
-          ...currentSettingsPayload,
-          emergencyEquityStop: nextStop,
-        },
-        'auto'
-      );
-      return;
-    }
-
-    if (
-      equityKillSwitch.enabled &&
-      !equityKillSwitch.triggered &&
-      equityKillSwitch.baselineEquity === null &&
-      monitoredEquity !== null &&
-      Number.isFinite(monitoredEquity)
-    ) {
-      const nextWithBaseline = captureKillSwitchBaselineIfMissing(equityKillSwitch, monitoredEquity);
-      if (nextWithBaseline.baselineEquity !== null) {
-        equityKillSwitchRef.current = nextWithBaseline;
-        setEquityKillSwitch(nextWithBaseline);
-        appendLog(
-          `Equity Goal activation baseline recorded (${nextWithBaseline.baselineEquity.toFixed(2)})`,
-          'info',
-          'check'
-        );
-        void performSaveSettings(
-          {
-            ...currentSettingsPayload,
-            equityKillSwitch: nextWithBaseline,
-          },
-          'auto'
-        );
-        return;
-      }
-    }
-
-    if (killSwitchEvaluation.failSafeBlocked && autoTrade) {
-      setAutoTrade(false);
-      appendLog(
-        killSwitchEvaluation.statusMessage ||
-          'Auto-Trade paused: MT5 account equity unavailable for Equity Goal protection',
-        'warning',
-        'stop'
-      );
-      return;
-    }
-    if (killSwitchEvaluation.reachedNow && !equityKillSwitch.triggered && monitoredEquity !== null) {
-      void executeEquityGoalTargetAction(equityKillSwitch, monitoredEquity);
-    }
-  }, [
-    emergencyEquityStopEvaluation.reachedNow,
-    emergencyEquityStop,
-    killSwitchEvaluation.reachedNow,
-    killSwitchEvaluation.failSafeBlocked,
-    killSwitchEvaluation.statusMessage,
-    equityKillSwitch,
-    monitoredEquity,
-    autoTrade,
-    currentSettingsPayload,
-    performSaveSettings,
-    executeEquityGoalTargetAction,
-    appendLog,
-  ]);
-
   // Track changes cleanly & trigger debounced automatic settings memory without executing any trades
   useEffect(() => {
     latestPayloadRef.current = currentSettingsPayload;
@@ -3781,11 +2210,7 @@ export function App() {
       !pivotValidation.valid ||
       !trendPullbackValidation.valid ||
       !slTpValidation.valid ||
-      !killSwitchValidation.valid ||
-      !emergencyEquityStopValidation.valid ||
-      !fastProfitValidation.valid ||
-      !immediateHedgeValidation.valid ||
-      !automaticRecoveryValidation.valid
+      !derivValidation.valid
     ) {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
@@ -3814,44 +2239,8 @@ export function App() {
     pivotValidation.valid,
     trendPullbackValidation.valid,
     slTpValidation.valid,
-    killSwitchValidation.valid,
-    emergencyEquityStopValidation.valid,
-    fastProfitValidation.valid,
-    immediateHedgeValidation.valid,
-    automaticRecoveryValidation.valid,
+    derivValidation.valid,
     performSaveSettings,
-  ]);
-
-  // Persist hedge basket state automatically across restarts
-  useEffect(() => {
-    if (!hasHydratedBasketsRef.current) return;
-    void savePersistedHedgeBasketsClient(hedgeBaskets);
-  }, [hedgeBaskets]);
-
-  // Persist automatic recovery basket state cleanly across restarts
-  useEffect(() => {
-    if (!hasHydratedRecoveryBasketsRef.current) return;
-    void savePersistedRecoveryBasketsClient(recoveryBaskets);
-  }, [recoveryBaskets]);
-
-  // Immediately evaluate Fast Profit Protection on existing live MT5 open positions when settings change
-  useEffect(() => {
-    if (dataSourceMode !== 'LIVE_MT5' || !bridgeStatus?.mt5Connected) return;
-    if (!fastProfitValidation.valid) return;
-    if (openTradesRef.current.length === 0) return;
-    const protectionMarkets = [...positionMarketsRef.current];
-    for (const m of marketsRef.current) {
-      if (!protectionMarkets.some((pm) => pm.symbol.toLowerCase() === m.symbol.toLowerCase())) {
-        protectionMarkets.push(m);
-      }
-    }
-    void runLiveFastProfitProtection(openTradesRef.current, protectionMarkets);
-  }, [
-    fastProfitProtection,
-    fastProfitValidation.valid,
-    dataSourceMode,
-    bridgeStatus?.mt5Connected,
-    runLiveFastProfitProtection,
   ]);
 
   // Flush any pending unsaved changes cleanly if window/browser is closed before debounce completes
@@ -3866,27 +2255,17 @@ export function App() {
           latestPayloadRef.current.settings.takeProfitPips,
           latestPayloadRef.current.settings.stopLossPips
         ).valid &&
-        validateEquityKillSwitchConfig(
-          latestPayloadRef.current.equityKillSwitch ?? DEFAULT_EQUITY_KILL_SWITCH
-        ).valid &&
-        validateEmergencyEquityStopConfig(
-          latestPayloadRef.current.emergencyEquityStop ?? DEFAULT_EMERGENCY_EQUITY_STOP
-        ).valid &&
-        validateFastProfitProtectionConfig(
-          latestPayloadRef.current.fastProfitProtection ?? DEFAULT_FAST_PROFIT_PROTECTION
-        ).valid &&
         validatePivotEngulfingConfig(
           latestPayloadRef.current.pivotEngulfing ?? DEFAULT_PIVOT_ENGULFING_CONFIG
         ).valid &&
         validateTrendPullbackConfig(
           latestPayloadRef.current.trendPullback ?? DEFAULT_TREND_PULLBACK_CONFIG
         ).valid &&
-        validateImmediateHedgeConfig(
-          latestPayloadRef.current.immediateHedge ?? createDefaultImmediateHedgeConfig()
-        ).valid &&
-        validateAutomaticRecoveryConfig(
-          latestPayloadRef.current.automaticRecovery ?? createDefaultAutomaticRecoveryConfig()
-        ).valid
+        validateDerivBotConfig({
+          ...(latestPayloadRef.current.derivBotConfig ?? DEFAULT_DERIV_BOT_CONFIG),
+          accountMode: 'DEMO',
+          realConfirmed: false,
+        }).valid
       ) {
         flushPersistedSettingsOnUnload(latestPayloadRef.current);
       }
@@ -4038,59 +2417,50 @@ export function App() {
         !emergencyStoppedRef.current &&
         scannerEnabledRef.current
       ) {
-        const pollKillCheck = evaluateEquityKillSwitch(equityKillSwitchRef.current, {
-          dataSourceMode: dataSourceModeRef.current,
-          mt5Connected: bridgeConnectedRef.current,
-          equity: liveAccountRef.current?.equity ?? null,
-        });
-        if (!pollKillCheck.canExecuteAutoTrade) {
-          setAutoTrade(false);
-        } else {
-          autoTickCounterRef.current += 1;
-          const activeSettings = settingsRef.current;
-          const activePivot = pivotEngulfingRef.current;
-          const activeTrendPullback = trendPullbackRef.current;
-          const currentOpenTrades = openTradesRef.current;
-          if (
-            autoTickCounterRef.current % 3 === 0 &&
-            currentOpenTrades.length < activeSettings.maxOpenTrades
-          ) {
-            const serverTs = brokerClockAnchorRef.current?.serverTimeSec;
-            const nowPollMs = Date.now();
-            for (const m of marketsRef.current) {
-              if (m.enabled === false || m.tradable === false) {
-                continue;
-              }
-              const canonSym = resolveApprovedInstrumentBase(m.symbol) ?? m.symbol;
-              const closedHold = marketClosedHoldRef.current.get(canonSym);
-              if (closedHold && nowPollMs < closedHold.untilMs) {
-                continue;
-              }
-              const evalRes = evaluateSelectedStrategy(
-                m,
-                activeSettings,
-                activePivot,
-                pivotTrendCandlesRef.current,
-                liveAccountRef.current?.balance ?? simBalance,
-                manualLotsRef.current,
-                activeTrendPullback,
-                serverTs
+        autoTickCounterRef.current += 1;
+        const activeSettings = settingsRef.current;
+        const activePivot = pivotEngulfingRef.current;
+        const activeTrendPullback = trendPullbackRef.current;
+        const currentOpenTrades = openTradesRef.current;
+        if (
+          autoTickCounterRef.current % 3 === 0 &&
+          currentOpenTrades.length < activeSettings.maxOpenTrades
+        ) {
+          const serverTs = brokerClockAnchorRef.current?.serverTimeSec;
+          const nowPollMs = Date.now();
+          for (const m of marketsRef.current) {
+            if (m.enabled === false || m.tradable === false) {
+              continue;
+            }
+            const canonSym = resolveApprovedInstrumentBase(m.symbol) ?? m.symbol;
+            const closedHold = marketClosedHoldRef.current.get(canonSym);
+            if (closedHold && nowPollMs < closedHold.untilMs) {
+              continue;
+            }
+            const evalRes = evaluateSelectedStrategy(
+              m,
+              activeSettings,
+              activePivot,
+              pivotTrendCandlesRef.current,
+              liveAccountRef.current?.balance ?? simBalance,
+              manualLotsRef.current,
+              activeTrendPullback,
+              serverTs
+            );
+            const alreadyOpen = currentOpenTrades.some((t) =>
+              symbolsMatchCanonical(t.symbol, m.symbol)
+            );
+            if (evalRes.signal && !alreadyOpen) {
+              appendLog(
+                `Signal Detected: ${evalRes.signal} ${m.symbol} (${evalRes.reason})`,
+                'info',
+                'search'
               );
-              const alreadyOpen = currentOpenTrades.some((t) =>
-                symbolsMatchCanonical(t.symbol, m.symbol)
-              );
-              if (evalRes.signal && !alreadyOpen) {
-                appendLog(
-                  `Signal Detected: ${evalRes.signal} ${m.symbol} (${evalRes.reason})`,
-                  'info',
-                  'search'
-                );
-                await executeOrder(m.symbol, evalRes.signal, evalRes.lots, 'AUTO', {
-                  slPips: evalRes.slPips,
-                  tpPips: evalRes.tpPips,
-                });
-                break;
-              }
+              await executeOrder(m.symbol, evalRes.signal, evalRes.lots, 'AUTO', {
+                slPips: evalRes.slPips,
+                tpPips: evalRes.tpPips,
+              });
+              break;
             }
           }
         }
@@ -4107,111 +2477,6 @@ export function App() {
       if (timer) clearTimeout(timer);
     };
   }, [dataSourceMode, simBalance, syncFromLiveBridge, executeOrder, appendLog]);
-
-  // Fast Sub-Second Live MT5 Position, Hedge & Recovery Monitoring Loop (~500ms while positions or baskets exist)
-  const hasActiveHedgeBaskets = useMemo(
-    () => hedgeBaskets.some((b) => b.status !== 'BASKET_CLOSED'),
-    [hedgeBaskets]
-  );
-  const hasActiveRecoveryBaskets = useMemo(
-    () => recoveryBaskets.some((b) => b.status !== 'RECOVERY_CLOSED'),
-    [recoveryBaskets]
-  );
-
-  useEffect(() => {
-    if (
-      dataSourceMode !== 'LIVE_MT5' ||
-      !bridgeStatus?.mt5Connected ||
-      (!immediateHedge.enabled &&
-        !hasActiveHedgeBaskets &&
-        !automaticRecovery.enabled &&
-        !hasActiveRecoveryBaskets) ||
-      (openTrades.length === 0 && !hasActiveHedgeBaskets && !hasActiveRecoveryBaskets)
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    let fastTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const fastTick = async () => {
-      if (cancelled) return;
-      if (!isPollingBridgeRef.current && !isFastHedgeTickingRef.current) {
-        isFastHedgeTickingRef.current = true;
-        try {
-          const client = bridgeClientRef.current;
-          const openSyms = Array.from(
-            new Set(openTradesRef.current.map((t) => t.symbol).filter(Boolean))
-          );
-          const [posSnap, acct, symResp] = await Promise.all([
-            client.getPositionsSnapshot(getKnownBotTicketSets()),
-            client.getAccount(),
-            openSyms.length > 0
-              ? client.getSymbols(Math.max(30, openSyms.length), '', openSyms)
-              : Promise.resolve({ symbols: [] as MarketSymbol[] }),
-          ]);
-          if (cancelled) return;
-
-          const mergedMarkets = [...positionMarketsRef.current];
-          for (const s of symResp.symbols) {
-            const idx = mergedMarkets.findIndex((m) => m.symbol === s.symbol);
-            if (idx >= 0) {
-              mergedMarkets[idx] = { ...mergedMarkets[idx], ...s, candles: mergedMarkets[idx].candles };
-            } else {
-              mergedMarkets.push(s);
-            }
-          }
-          positionMarketsRef.current = mergedMarkets;
-
-          setLiveAccount(acct);
-          setOpenTrades(posSnap.positions);
-          if (posSnap.serverTime && posSnap.serverTime > 1_000_000_000) {
-            setBridgeServerTimeSec(posSnap.serverTime);
-          }
-
-          await runImmediateHedgeCycle({
-            positions: posSnap.positions,
-            history: closedTradesRef.current,
-            liveMarkets: mergedMarkets,
-            account: acct,
-            mode: 'LIVE_MT5',
-            serverTimeSec: posSnap.serverTime ?? brokerClockAnchorRef.current?.serverTimeSec,
-          });
-          await runAutomaticRecoveryCycle({
-            positions: posSnap.positions,
-            history: closedTradesRef.current,
-            liveMarkets: mergedMarkets,
-            account: acct,
-            mode: 'LIVE_MT5',
-          });
-        } catch {
-          // Regular 1.5s poll handles bridge disconnect telemetry cleanly
-        } finally {
-          isFastHedgeTickingRef.current = false;
-        }
-      }
-
-      if (!cancelled) {
-        fastTimer = setTimeout(() => void fastTick(), 500);
-      }
-    };
-
-    fastTimer = setTimeout(() => void fastTick(), 500);
-    return () => {
-      cancelled = true;
-      if (fastTimer) clearTimeout(fastTimer);
-    };
-  }, [
-    dataSourceMode,
-    bridgeStatus?.mt5Connected,
-    immediateHedge.enabled,
-    hasActiveHedgeBaskets,
-    automaticRecovery.enabled,
-    hasActiveRecoveryBaskets,
-    openTrades.length,
-    runImmediateHedgeCycle,
-    runAutomaticRecoveryCycle,
-  ]);
 
   // Preview Simulation Loop (runs only when LIVE_MT5 bridge is not active)
   useEffect(() => {
@@ -4263,124 +2528,23 @@ export function App() {
       });
       setMarkets(updated);
 
-      const canManageSim =
-        !emergencyStoppedRef.current &&
-        !(accountModeRef.current === 'REAL' && !realConfirmedRef.current) &&
-        fastProfitValidation.valid &&
-        (fastProfitProtectionRef.current.enableQuickTakeProfit ||
-          fastProfitProtectionRef.current.enableTrailingProfit ||
-          fastProfitProtectionRef.current.enableBreakEven);
-
-      const hedgedLegTickets = new Set<number>();
-      for (const b of hedgeBasketsRef.current) {
-        if (b.status !== 'BASKET_CLOSED' && b.hedges.some((h) => h.isOpen)) {
-          hedgedLegTickets.add(b.originalTicket);
-          for (const h of b.hedges) {
-            if (h.isOpen) hedgedLegTickets.add(h.ticket);
-          }
-        }
-      }
-
-      const recoveryLegTickets = new Set<number>();
-      for (const rb of recoveryBasketsRef.current) {
-        if (rb.status !== 'RECOVERY_CLOSED' && rb.legs.some((l) => l.isOpen)) {
-          recoveryLegTickets.add(rb.originalTicket);
-          for (const leg of rb.legs) {
-            if (leg.isOpen) recoveryLegTickets.add(leg.ticket);
-          }
-        }
-      }
-
-      const nextTrades: OpenTrade[] = [];
-      const quickClosed: ClosedTrade[] = [];
-      let realizedQuickProfit = 0;
-
-      for (const t of openTradesRef.current) {
+      const nextTrades: OpenTrade[] = openTradesRef.current.map((t) => {
         const m = updated.find((x) => x.symbol === t.symbol);
-        if (!m) {
-          nextTrades.push(t);
-          continue;
-        }
+        if (!m) return t;
         const nextProfit = calcSimTradeProfit(t, m);
-        const refreshed: OpenTrade = {
+        return {
           ...t,
           currentPrice: t.type === 'BUY' ? m.bid : m.ask,
           profit: nextProfit,
           netProfit: Number((nextProfit + (t.swap ?? 0) + (t.commission ?? 0)).toFixed(2)),
         };
-
-        if (
-          canManageSim &&
-          !hedgedLegTickets.has(refreshed.id) &&
-          !isHedgeOrderComment(refreshed.comment) &&
-          !recoveryLegTickets.has(refreshed.id) &&
-          !isRecoveryOrderComment(refreshed.comment)
-        ) {
-          const decision = evaluatePositionFastProfitProtection({
-            trade: refreshed,
-            market: m,
-            config: fastProfitProtectionRef.current,
-          });
-          if (decision.action === 'CLOSE_QUICK_TP') {
-            const closePrice = refreshed.type === 'BUY' ? m.bid : m.ask;
-            realizedQuickProfit += decision.netFloatingProfit;
-            quickClosed.push({
-              ...refreshed,
-              closePrice,
-              closedAt: formatTimestamp(new Date()),
-              closeReason: 'Quick Take Profit',
-            });
-            appendLog(`[SIM] ${decision.reason}`, 'success', 'check');
-            continue;
-          }
-          if (decision.action === 'MODIFY_SL') {
-            refreshed.sl = decision.nextSl;
-          }
-        }
-        nextTrades.push(refreshed);
-      }
-
+      });
       setOpenTrades(nextTrades);
-      if (quickClosed.length > 0) {
-        setSimBalance((b) => Number((b + realizedQuickProfit).toFixed(2)));
-        setClosedTrades((hist) => [...quickClosed, ...hist]);
-      }
-
-      const simFloating = nextTrades.reduce((s, tr) => s + tr.profit, 0);
-      const simUsedMargin = nextTrades.reduce((s, tr) => s + tr.lots * 37.6, 0);
-      const simFreeMargin = Number(
-        Math.max(0, simBalanceRef.current + realizedQuickProfit + simFloating - simUsedMargin).toFixed(2)
-      );
-      const simHistory =
-        quickClosed.length > 0 ? [...quickClosed, ...closedTradesRef.current] : closedTradesRef.current;
-      void runImmediateHedgeCycle({
-        positions: nextTrades,
-        history: simHistory,
-        liveMarkets: updated,
-        account: {
-          freeMargin: simFreeMargin,
-          tradeAllowed: true,
-          marginMode: 'HEDGING',
-        },
-        mode: 'SIMULATION',
-      });
-      void runAutomaticRecoveryCycle({
-        positions: nextTrades,
-        history: simHistory,
-        liveMarkets: updated,
-        account: {
-          freeMargin: simFreeMargin,
-          tradeAllowed: true,
-          marginMode: 'HEDGING',
-        },
-        mode: 'SIMULATION',
-      });
 
       if (
         autoTrade &&
         !emergencyStopped &&
-        scannerEnabled &&
-        killSwitchEvaluation.canExecuteAutoTrade
+        scannerEnabled
       ) {
         autoTickCounterRef.current += 1;
         if (autoTickCounterRef.current % 6 === 0 && nextTrades.length < settings.maxOpenTrades) {
@@ -4485,8 +2649,6 @@ export function App() {
     autoTrade,
     emergencyStopped,
     scannerEnabled,
-    killSwitchEvaluation.canExecuteAutoTrade,
-    fastProfitValidation.valid,
     markets,
     openTrades,
     settings,
@@ -4497,8 +2659,6 @@ export function App() {
     manualLots,
     executeOrder,
     appendLog,
-    runImmediateHedgeCycle,
-    runAutomaticRecoveryCycle,
   ]);
 
   const displayedAccount = useMemo(() => {
@@ -4616,15 +2776,8 @@ export function App() {
     };
   }, [closedTrades, totalFloatingPnL, displayedAccount.balance, openTrades]);
 
-  const activeRecoveryCount = useMemo(
-    () => recoveryBaskets.filter((b) => b.status !== 'RECOVERY_CLOSED').length,
-    [recoveryBaskets]
-  );
-
   const activeCanonBase =
     resolveApprovedInstrumentBase(activeMarket.symbol) ?? 'XAUUSD';
-  const activeHedgeTriggerPips =
-    immediateHedge.adverseTriggerPipsByBase[activeCanonBase] ?? 10;
 
   const availableChartTimeframes = useMemo<Timeframe[]>(
     () =>
@@ -4785,107 +2938,6 @@ export function App() {
           </div>
         )}
 
-        {/* Equity Goal Target Reached Notification Banner (non-locking: edit/raise/lower/resume anytime) */}
-        {equityKillSwitch.triggered && (
-          <div
-            role="alert"
-            className="px-4 py-2 bg-amber-950/90 border-b border-amber-500/70 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100"
-          >
-            <div className="flex items-center gap-2.5 font-semibold">
-              <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
-              <span className="text-amber-200 font-bold tracking-wide">
-                {PROFIT_TARGET_BANNER_TEXT}
-              </span>
-              <span className="text-amber-100/90 font-mono-num text-[11px]">
-                (Equity:{' '}
-                {equityKillSwitch.triggeredEquity !== null
-                  ? `${equityKillSwitch.triggeredEquity.toFixed(2)} ${displayedAccount.currency}`
-                  : 'Recorded'}
-                {equityKillSwitch.triggeredAt
-                  ? ` · ${new Date(equityKillSwitch.triggeredAt).toLocaleString()}`
-                  : ''}
-                )
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1.5 bg-[#0e141e] border border-amber-500/40 rounded px-2 py-0.5">
-                <span className="text-[11px] text-amber-200">Next Target ({displayedAccount.currency}):</span>
-                <input
-                  type="number"
-                  aria-label="Next Equity Goal Target Amount"
-                  min={0.01}
-                  step="any"
-                  value={inlineNextTarget}
-                  onChange={(e) => setInlineNextTarget(e.target.value)}
-                  className="w-24 bg-transparent text-xs font-mono-num text-white focus:outline-none"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const parsed = Number(inlineNextTarget);
-                  const nextAmt =
-                    Number.isFinite(parsed) && parsed > 0
-                      ? parsed
-                      : Number((equityKillSwitch.targetAmount + 100).toFixed(2));
-                  handleUpdateKillSwitchAndRearm(
-                    {
-                      enabled: true,
-                      targetAmount: nextAmt,
-                      rearm: true,
-                      resetBaseline: equityKillSwitch.targetType === 'PROFIT_TARGET',
-                    },
-                    true
-                  );
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
-              >
-                <Play className="w-3 h-3" />
-                <span>Set New Target &amp; Resume Auto Trade</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowKillSwitchResetModal(true)}
-                className="px-2.5 py-1 rounded bg-[#232e42] hover:bg-[#2d3b54] border border-[#3a4a66] text-slate-200 font-medium cursor-pointer"
-              >
-                Reset Target
-              </button>
-              <button
-                type="button"
-                onClick={() => handleUpdateKillSwitchAndRearm({ enabled: false }, false)}
-                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-medium cursor-pointer"
-              >
-                Turn Off Goal
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Separate Emergency Equity Stop Floor Banner */}
-        {emergencyEquityStop.triggered && (
-          <div
-            role="alert"
-            className="px-4 py-2 bg-rose-950/95 border-b border-rose-500/70 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-100"
-          >
-            <div className="flex items-center gap-2.5 font-semibold">
-              <OctagonAlert className="w-4 h-4 text-rose-400 shrink-0" />
-              <span className="text-rose-200 font-bold tracking-wide">
-                {EMERGENCY_EQUITY_STOP_BANNER_TEXT}
-              </span>
-              <span className="text-rose-200/90 font-mono-num text-[11px]">
-                (Floor {emergencyEquityStop.stopBelowEquity.toFixed(2)} {displayedAccount.currency})
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={handleResetEmergencyEquityStop}
-              className="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer"
-            >
-              Reset Emergency Floor
-            </button>
-          </div>
-        )}
-
         {/* Body Area: Left Sidebar + Content */}
         <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
           <Sidebar
@@ -4893,7 +2945,7 @@ export function App() {
             onSelectTab={setActiveTab}
             onOpenMobileApp={() => setMobileModalOpen(true)}
             openTradeCount={openTrades.length}
-            activeRecoveryCount={activeRecoveryCount}
+            derivRunning={derivRunning}
           />
 
           <main className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-3.5 pb-[calc(5rem+env(safe-area-inset-bottom))] md:pb-3.5 bg-[#09111f]">
@@ -4940,6 +2992,174 @@ export function App() {
               </div>
             </div>
 
+            {activeTab === 'home' && (
+              <HomeView
+                mt5Connected={isLiveConnected}
+                mt5AccountLabel={`${displayedAccount.company} · ${displayedAccount.login} (${displayedAccount.tradeMode})`}
+                mt5Balance={displayedAccount.balance}
+                mt5Equity={displayedAccount.equity}
+                mt5Currency={displayedAccount.currency}
+                mt5OpenCount={openTrades.length}
+                mt5BotRunning={autoTrade}
+                derivConfig={derivBotConfig}
+                derivRunning={derivRunning}
+                derivSession={derivSessionState}
+                onNavigate={setActiveTab}
+              />
+            )}
+
+            {activeTab === 'bot-builder' && (
+              <DerivBotBuilderView
+                config={derivBotConfig}
+                assets={derivAssets}
+                assetsLoading={derivAssetsLoading}
+                assetsFromApi={derivAssetsFromApi}
+                assetsError={derivAssetsError}
+                contractCheck={derivContractCheck}
+                liveTick={derivLiveTick}
+                isRunning={derivRunning}
+                sessionState={derivSessionState}
+                trades={derivTrades}
+                logs={derivLogs}
+                onChangeConfig={handleChangeDerivConfig}
+                onRefreshAssets={() => void handleRefreshDerivAssets()}
+                onReverifyContract={() => void handleVerifyDerivContract()}
+                onRun={() => void handleRunDerivBot()}
+                onStop={() => handleStopDerivBot('Stopped by user')}
+                onResetSession={handleResetDerivSession}
+                onOpenChart={() => {
+                  setChartFeedMode('DERIV');
+                  setActiveTab('chart');
+                }}
+              />
+            )}
+
+            {activeTab === 'chart' && (
+              <div className="flex flex-col gap-3.5 min-w-0">
+                <div className="rounded-xl bg-[#101722] border border-[#223047] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <ChartIcon className="w-4 h-4 text-sky-400" />
+                    <span className="text-sm font-bold text-white">Live Market Chart</span>
+                    <span className="text-xs text-slate-400">
+                      ({chartFeedMode === 'MT5' ? `${activeMarket.symbol} · ${effectiveChartTimeframe}` : `Deriv ${derivBotConfig.symbol}`})
+                    </span>
+                  </div>
+                  <div className="inline-flex rounded-lg bg-[#0a1019] border border-[#243247] p-1">
+                    <button
+                      type="button"
+                      onClick={() => setChartFeedMode('MT5')}
+                      className={`px-3 py-1 rounded text-xs font-semibold cursor-pointer ${
+                        chartFeedMode === 'MT5'
+                          ? 'bg-sky-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      MT5 Chart
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChartFeedMode('DERIV')}
+                      className={`px-3 py-1 rounded text-xs font-semibold cursor-pointer ${
+                        chartFeedMode === 'DERIV'
+                          ? 'bg-[#ff444f] text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Deriv Volatility Feed
+                    </button>
+                  </div>
+                </div>
+
+                {chartFeedMode === 'MT5' ? (
+                  <div className="min-h-[420px] sm:min-h-[520px]">
+                    <CandlestickChart
+                      market={activeMarket}
+                      markets={markets}
+                      timeframe={effectiveChartTimeframe}
+                      availableTimeframes={availableChartTimeframes}
+                      openTrades={openTrades}
+                      pivotEngulfingEvaluation={activePivotEvaluation}
+                      trendPullbackEvaluation={activeTrendPullbackEvaluation}
+                      onSelectSymbol={setSelectedSymbol}
+                      onChangeTimeframe={handleChangeChartTimeframe}
+                    />
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-[#101722] border border-[#223047] p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-xs text-slate-400">Deriv Volatility Index Stream</div>
+                        <div className="text-lg font-bold text-white flex items-center gap-2">
+                          <span>{derivAssets.find((a) => a.symbol === derivBotConfig.symbol)?.displayName || derivBotConfig.symbol}</span>
+                          <span className="text-xs font-mono-num text-slate-400">({derivBotConfig.symbol})</span>
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[11px] text-slate-400">Latest Spot</div>
+                        <div className="text-xl font-bold font-mono-num text-emerald-400">
+                          {derivLiveTick ? derivLiveTick.quote.toFixed(4) : 'Connecting...'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {derivTickHistory.length > 1 ? (
+                      (() => {
+                        const quotes = derivTickHistory.map((p) => p.quote);
+                        const minQ = Math.min(...quotes);
+                        const maxQ = Math.max(...quotes);
+                        const span = Math.max(1e-6, maxQ - minQ);
+                        const pts = derivTickHistory
+                          .map((p, i) => {
+                            const x = (i / Math.max(1, derivTickHistory.length - 1)) * 780;
+                            const y = 210 - ((p.quote - minQ) / span) * 180;
+                            return `${x.toFixed(1)},${y.toFixed(1)}`;
+                          })
+                          .join(' ');
+                        return (
+                          <div className="rounded-lg bg-[#090e17] border border-[#1d283b] p-3">
+                            <svg viewBox="0 0 780 230" className="w-full h-56 overflow-visible">
+                              <polyline
+                                fill="none"
+                                stroke="#ff444f"
+                                strokeWidth="2.5"
+                                strokeLinejoin="round"
+                                strokeLinecap="round"
+                                points={pts}
+                              />
+                            </svg>
+                            <div className="flex items-center justify-between text-[11px] font-mono-num text-slate-400 pt-1 border-t border-[#162032]">
+                              <span>Low: {minQ.toFixed(4)}</span>
+                              <span>{derivTickHistory.length} ticks buffered</span>
+                              <span>High: {maxQ.toFixed(4)}</span>
+                            </div>
+                          </div>
+                        );
+                      })()
+                    ) : (
+                      <div className="py-12 text-center text-xs text-slate-400 bg-[#090e17] rounded-lg border border-[#1d283b]">
+                        Waiting for Deriv WebSocket tick data on {derivBotConfig.symbol}...
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'menu' && (
+              <MenuView
+                mt5OpenCount={openTrades.length}
+                mt5HistoryCount={closedTrades.length}
+                mt5LogsCount={logs.length}
+                selectedStrategyName={settings.strategy}
+                onNavigate={setActiveTab}
+                onOpenMobileModal={() => setMobileModalOpen(true)}
+                onOpenBrokerModal={() => {
+                  setBridgeModalOpen(true);
+                  void refreshDetectedTerminals();
+                }}
+              />
+            )}
+
             {activeTab === 'dashboard' && (
               <div className="flex flex-col gap-3 sm:gap-3.5 min-w-0">
                 {/* ROW 1: 4 Gradient KPI Cards (2x2 on phones, 4x1 on desktop) */}
@@ -4970,7 +3190,7 @@ export function App() {
                   {/* 2. Open Trades */}
                   <button
                     type="button"
-                    onClick={() => setActiveTab('recovery')}
+                    onClick={() => setActiveTab('open-trades')}
                     className="text-left bg-gradient-to-br from-[#0f294b] via-[#0d1f39] to-[#0a1628] border border-[#1d4b82] hover:border-sky-400/60 rounded-xl px-3 py-2.5 sm:px-4 sm:py-3.5 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center gap-2.5 sm:gap-3.5 cursor-pointer transition-colors min-w-0"
                   >
                     <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
@@ -5144,368 +3364,7 @@ export function App() {
                   </section>
                 </div>
 
-                {/* ROW 3: 3 Color-Tinted Feature Cards (Immediate Hedge | Recovery Trades | Risk Protection) */}
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
-                  {/* Card 1: Immediate Hedge */}
-                  <section className="min-w-0 bg-gradient-to-br from-[#0d2722] via-[#0c1c1e] to-[#0a131c] border border-[#1a5244] rounded-xl p-3.5 sm:p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3.5">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3 min-w-0">
-                        <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
-                          <Shield className="w-5 h-5 text-[#22e066]" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[15px] font-semibold text-white">
-                            <span>Immediate Hedge</span>
-                            <span
-                              className={
-                                immediateHedge.enabled ? 'text-[#22e066]' : 'text-slate-400'
-                              }
-                            >
-                              ({immediateHedge.enabled ? 'ON' : 'OFF'})
-                            </span>
-                          </div>
-                          <p className="text-xs text-slate-300 mt-0.5">
-                            Auto opposite trades on loss
-                          </p>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={immediateHedge.enabled}
-                        aria-label="Toggle Immediate Hedge"
-                        onClick={() =>
-                          updateImmediateHedgeSetting('enabled', !immediateHedge.enabled)
-                        }
-                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
-                          immediateHedge.enabled ? 'bg-[#1bd985]' : 'bg-slate-600/80'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-                            immediateHedge.enabled ? 'translate-x-5.5' : 'translate-x-0.5'
-                          }`}
-                        />
-                      </button>
-                    </div>
-
-                    <div className="flex flex-col gap-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="dash-hedge-trigger"
-                          className="text-slate-200 min-w-0 flex-1 leading-snug"
-                        >
-                          Hedge Trigger ({activeCanonBase} pips)
-                        </label>
-                        <input
-                          id="dash-hedge-trigger"
-                          type="number"
-                          min={0.5}
-                          step={0.5}
-                          value={activeHedgeTriggerPips}
-                          onChange={(e) => {
-                            const val = Number(e.target.value);
-                            if (Number.isFinite(val) && val > 0) {
-                              updateImmediateHedgeSetting('adverseTriggerPipsByBase', {
-                                ...immediateHedge.adverseTriggerPipsByBase,
-                                [activeCanonBase]: val,
-                              });
-                            }
-                          }}
-                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400"
-                        />
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="dash-hedge-ratio"
-                          className="text-slate-200 min-w-0 flex-1 leading-snug"
-                        >
-                          Hedge Lot Ratio
-                        </label>
-                        <select
-                          id="dash-hedge-ratio"
-                          value={immediateHedge.hedgeRatio}
-                          onChange={(e) =>
-                            updateImmediateHedgeSetting('hedgeRatio', Number(e.target.value))
-                          }
-                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#0b131d] border border-[#24403b] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-emerald-400 cursor-pointer"
-                        >
-                          {[0.25, 0.5, 0.75, 1.0].map((r) => (
-                            <option key={r} value={r}>
-                              {r.toFixed(2)}x
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-                  </section>
-
-                  {/* Card 2: Recovery Trades */}
-                  <section className="min-w-0 bg-gradient-to-br from-[#0f2140] via-[#0d182d] to-[#0a1220] border border-[#204278] rounded-xl p-3.5 sm:p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3 min-w-0">
-                        <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/35 flex items-center justify-center shrink-0">
-                          <RefreshCw className="w-5 h-5 text-[#2ea3ff]" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[15px] font-semibold text-white">
-                            <span>Recovery Trades</span>
-                            <span
-                              className={
-                                automaticRecovery.enabled ? 'text-[#2ea3ff]' : 'text-sky-300/80'
-                              }
-                            >
-                              ({automaticRecovery.enabled ? 'ON' : 'OFF'})
-                            </span>
-                          </div>
-                          <p className="text-xs text-slate-300 mt-0.5">
-                            {automaticRecovery.tradesPerBatch} opposite trades on loss · Martingale OFF
-                          </p>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={automaticRecovery.enabled}
-                        aria-label="Toggle Recovery Trades"
-                        onClick={() =>
-                          updateAutomaticRecoverySetting('enabled', !automaticRecovery.enabled)
-                        }
-                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
-                          automaticRecovery.enabled ? 'bg-[#2ea3ff]' : 'bg-slate-600/80'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-                            automaticRecovery.enabled ? 'translate-x-5.5' : 'translate-x-0.5'
-                          }`}
-                        />
-                      </button>
-                    </div>
-
-                    <div className="flex flex-col gap-2 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <label htmlFor="dash-rec-count" className="text-slate-200 min-w-0 flex-1 leading-snug">
-                          Trades (2–10)
-                        </label>
-                        <select
-                          id="dash-rec-count"
-                          value={automaticRecovery.tradesPerBatch}
-                          onChange={(e) =>
-                            updateAutomaticRecoverySetting('tradesPerBatch', Number(e.target.value))
-                          }
-                          className="w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400 cursor-pointer"
-                        >
-                          {[2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
-                            <option key={n} value={n}>
-                              {n}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <label htmlFor="dash-rec-lots" className="text-slate-200 min-w-0 flex-1 leading-snug">
-                          Recovery Lot Size
-                        </label>
-                        <select
-                          id="dash-rec-lots"
-                          value={
-                            automaticRecovery.lotSizingMode === 'MATCH_ORIGINAL'
-                              ? 'MATCH_ORIGINAL'
-                              : String(automaticRecovery.fixedRecoveryLots)
-                          }
-                          onChange={(e) => {
-                            if (e.target.value === 'MATCH_ORIGINAL') {
-                              updateAutomaticRecoverySetting('lotSizingMode', 'MATCH_ORIGINAL');
-                            } else {
-                              updateAutomaticRecoverySetting('lotSizingMode', 'FIXED_LOTS');
-                              updateAutomaticRecoverySetting(
-                                'fixedRecoveryLots',
-                                Number(e.target.value)
-                              );
-                            }
-                          }}
-                          className="w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2 sm:px-2.5 py-1 text-white focus:outline-none focus:border-sky-400 cursor-pointer"
-                        >
-                          <option value="MATCH_ORIGINAL">Match Original</option>
-                          {[0.01, 0.02, 0.05, 0.1, 0.25, 0.5].map((l) => (
-                            <option key={l} value={String(l)}>
-                              {l.toFixed(2)} Lots
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="dash-rec-target"
-                          className="text-slate-200 min-w-0 flex-1 leading-snug"
-                        >
-                          Profit Target ({displayedAccount.currency})
-                        </label>
-                        <input
-                          id="dash-rec-target"
-                          type="number"
-                          min={0.5}
-                          step={0.5}
-                          value={automaticRecovery.basketProfitTarget}
-                          onChange={(e) => {
-                            const val = Number(e.target.value);
-                            if (Number.isFinite(val)) {
-                              updateAutomaticRecoverySetting('basketProfitTarget', val);
-                            }
-                          }}
-                          className="w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
-                        />
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="dash-rec-maxloss"
-                          className="text-slate-200 min-w-0 flex-1 leading-snug"
-                        >
-                          Max Basket Loss ({displayedAccount.currency})
-                        </label>
-                        <input
-                          id="dash-rec-maxloss"
-                          type="number"
-                          min={1}
-                          step={5}
-                          value={automaticRecovery.maxBasketLoss}
-                          onChange={(e) => {
-                            const val = Number(e.target.value);
-                            if (Number.isFinite(val)) {
-                              updateAutomaticRecoverySetting('maxBasketLoss', val);
-                            }
-                          }}
-                          className="w-[122px] sm:w-[138px] shrink-0 bg-[#0b1322] border border-[#24395c] rounded-lg px-2.5 py-1 font-mono-num text-white focus:outline-none focus:border-sky-400"
-                        />
-                      </div>
-                    </div>
-                  </section>
-
-                  {/* Card 3: Risk Protection */}
-                  <section className="min-w-0 bg-gradient-to-br from-[#2d210e] via-[#1f1810] to-[#131216] border border-[#664b1c] rounded-xl p-3.5 sm:p-4 shadow-[0_8px_22px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.06)] flex flex-col justify-between gap-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3 min-w-0">
-                        <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0">
-                          <Zap className="w-5 h-5 text-[#ffcf00]" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[15px] font-semibold text-white">
-                            <span>Risk Protection</span>
-                            <span
-                              className={
-                                emergencyEquityStop.enabled ? 'text-[#22e066]' : 'text-slate-400'
-                              }
-                            >
-                              ({emergencyEquityStop.enabled ? 'ON' : 'OFF'})
-                            </span>
-                          </div>
-                          <p className="text-xs text-slate-300 mt-0.5">
-                            Keep your account safe
-                          </p>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={emergencyEquityStop.enabled}
-                        aria-label="Toggle Risk Protection"
-                        onClick={() =>
-                          handleUpdateEmergencyEquityStop('enabled', !emergencyEquityStop.enabled)
-                        }
-                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
-                          emergencyEquityStop.enabled ? 'bg-[#1bd985]' : 'bg-slate-600/80'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-                            emergencyEquityStop.enabled ? 'translate-x-5.5' : 'translate-x-0.5'
-                          }`}
-                        />
-                      </button>
-                    </div>
-
-                    <div className="flex flex-col gap-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="dash-risk-dailyloss"
-                          className="text-slate-200 min-w-0 flex-1 leading-snug"
-                        >
-                          Max Daily Loss
-                        </label>
-                        <select
-                          id="dash-risk-dailyloss"
-                          value={settings.maxDailyLoss}
-                          onChange={(e) => updateSetting('maxDailyLoss', e.target.value)}
-                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer"
-                        >
-                          {['-2%', '-5%', '-10%', '-15%'].map((l) => (
-                            <option key={l} value={l}>
-                              {l}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="dash-risk-spread"
-                          className="text-slate-200 min-w-0 flex-1 leading-snug"
-                        >
-                          Max Spread (pts)
-                        </label>
-                        <select
-                          id="dash-risk-spread"
-                          value={automaticRecovery.maxSpreadPoints}
-                          onChange={(e) => {
-                            const pts = Number(e.target.value);
-                            updateAutomaticRecoverySetting('maxSpreadPoints', pts);
-                            updateImmediateHedgeSetting('maxSpreadPoints', pts);
-                          }}
-                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400 cursor-pointer"
-                        >
-                          {[15, 25, 30, 50, 100].map((pts) => (
-                            <option key={pts} value={pts}>
-                              {pts} pts
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="dash-risk-equitystop"
-                          className="text-slate-200 min-w-0 flex-1 leading-snug"
-                        >
-                          Equity Stop ({displayedAccount.currency})
-                        </label>
-                        <input
-                          id="dash-risk-equitystop"
-                          type="number"
-                          min={0}
-                          step={10}
-                          value={emergencyEquityStop.stopBelowEquity}
-                          onChange={(e) => {
-                            const val = Number(e.target.value);
-                            if (Number.isFinite(val)) {
-                              handleUpdateEmergencyEquityStop('stopBelowEquity', val);
-                            }
-                          }}
-                          className="w-[116px] sm:w-[128px] shrink-0 bg-[#141315] border border-[#4a3b1f] rounded-lg px-2.5 py-1.5 font-mono-num text-white focus:outline-none focus:border-amber-400"
-                        />
-                      </div>
-                    </div>
-                  </section>
-                </div>
-
-                {/* Live Active Baskets & Diagnostics (only rendered when active or selected) */}
+                {/* Live Strategy Diagnostics (when Trend-Pullback Confluence selected) */}
                 {settings.strategy === 'Trend-Pullback Confluence' && (
                   <TrendPullbackDiagnosticsPanel
                     markets={markets}
@@ -5526,36 +3385,6 @@ export function App() {
                         'check'
                       );
                     }}
-                  />
-                )}
-
-                {(immediateHedge.enabled || hasActiveHedgeBaskets || Boolean(hedgeAccountBlockedReason)) && (
-                  <HedgeMonitorPanel
-                    config={immediateHedge}
-                    baskets={hedgeBaskets}
-                    accountCurrency={displayedAccount.currency}
-                    marginMode={displayedAccount.marginMode}
-                    accountBlockedReason={hedgeAccountBlockedReason}
-                    markets={markets}
-                    onCloseBasket={(basketId) => void handleCloseHedgeBasket(basketId)}
-                    onOpenSettings={() => setActiveTab('settings')}
-                    compact
-                  />
-                )}
-
-                {(automaticRecovery.enabled ||
-                  hasActiveRecoveryBaskets ||
-                  Boolean(recoveryAccountBlockedReason)) && (
-                  <RecoveryMonitorPanel
-                    config={automaticRecovery}
-                    baskets={recoveryBaskets}
-                    accountCurrency={displayedAccount.currency}
-                    marginMode={displayedAccount.marginMode}
-                    accountBlockedReason={recoveryAccountBlockedReason}
-                    markets={markets}
-                    onCloseBasket={(basketId) => void handleCloseRecoveryBasket(basketId)}
-                    onOpenSettings={() => setActiveTab('settings')}
-                    compact
                   />
                 )}
 
@@ -5626,7 +3455,7 @@ export function App() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => setActiveTab('recovery')}
+                        onClick={() => setActiveTab('open-trades')}
                         className="text-xs font-medium text-sky-400 hover:text-sky-300 cursor-pointer"
                       >
                         Manage →
@@ -5930,186 +3759,7 @@ export function App() {
               </div>
             )}
 
-            {activeTab === 'risk-control' && (
-              <div className="flex flex-col gap-3.5">
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
-                  <section className="bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
-                    <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
-                      <div className="flex items-center gap-2">
-                        <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                        <h2 className="text-sm font-semibold text-white">Equity Goal Protection</h2>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => updateKillSwitchSetting('enabled', !equityKillSwitch.enabled)}
-                        className={`px-2.5 py-0.5 rounded text-xs font-bold cursor-pointer ${
-                          equityKillSwitch.enabled
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                            : 'bg-slate-800 text-slate-400 border border-slate-700'
-                        }`}
-                      >
-                        {equityKillSwitch.enabled ? 'ON' : 'OFF'}
-                      </button>
-                    </div>
-                    <div className="flex flex-col gap-2.5 text-xs">
-                      <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300 min-w-0 flex-1">Goal Mode</span>
-                        <select
-                          value={equityKillSwitch.targetType}
-                          onChange={(e) =>
-                            updateKillSwitchSetting(
-                              'targetType',
-                              e.target.value as 'PROFIT_TARGET' | 'ACCOUNT_EQUITY'
-                            )
-                          }
-                          className="w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 text-white"
-                        >
-                          <option value="PROFIT_TARGET">Profit Target</option>
-                          <option value="ACCOUNT_EQUITY">Equity Target</option>
-                        </select>
-                      </label>
-                      <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300 min-w-0 flex-1">Target ({displayedAccount.currency})</span>
-                        <input
-                          type="number"
-                          min={0.01}
-                          step="any"
-                          value={equityKillSwitch.targetAmount}
-                          onChange={(e) => {
-                            const val = Number(e.target.value);
-                            if (Number.isFinite(val)) updateKillSwitchSetting('targetAmount', val);
-                          }}
-                          className="w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
-                        />
-                      </label>
-                      <div className="text-[11px] text-slate-400">
-                        {killSwitchEvaluation.statusMessage}
-                      </div>
-                    </div>
-                  </section>
-
-                  <section className="min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
-                    <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
-                      <div className="flex items-center gap-2">
-                        <OctagonAlert className="w-4 h-4 text-rose-400" />
-                        <h2 className="text-sm font-semibold text-white">Emergency Equity Floor</h2>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleUpdateEmergencyEquityStop('enabled', !emergencyEquityStop.enabled)
-                        }
-                        className={`px-2.5 py-0.5 rounded text-xs font-bold cursor-pointer ${
-                          emergencyEquityStop.enabled
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                            : 'bg-slate-800 text-slate-400 border border-slate-700'
-                        }`}
-                      >
-                        {emergencyEquityStop.enabled ? 'ON' : 'OFF'}
-                      </button>
-                    </div>
-                    <div className="flex flex-col gap-2.5 text-xs">
-                      <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300 min-w-0 flex-1">Stop Below ({displayedAccount.currency})</span>
-                        <input
-                          type="number"
-                          min={0}
-                          step={10}
-                          value={emergencyEquityStop.stopBelowEquity}
-                          onChange={(e) => {
-                            const val = Number(e.target.value);
-                            if (Number.isFinite(val)) {
-                              handleUpdateEmergencyEquityStop('stopBelowEquity', val);
-                            }
-                          }}
-                          className="w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300 min-w-0 flex-1">Max Daily Loss</span>
-                        <select
-                          value={settings.maxDailyLoss}
-                          onChange={(e) => updateSetting('maxDailyLoss', e.target.value)}
-                          className="w-[130px] sm:w-[155px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
-                        >
-                          {['-2%', '-5%', '-10%', '-15%'].map((l) => (
-                            <option key={l} value={l}>
-                              {l}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <div className="text-[11px] text-slate-400">
-                        {emergencyEquityStopEvaluation.statusMessage}
-                      </div>
-                    </div>
-                  </section>
-
-                  <section className="min-w-0 bg-gradient-to-b from-[#121c2e] to-[#0b121f] border border-[#22304a] rounded-xl p-4 flex flex-col gap-3">
-                    <div className="flex items-center justify-between border-b border-[#1c283e] pb-2.5">
-                      <div className="flex items-center gap-2">
-                        <Zap className="w-4 h-4 text-amber-400" />
-                        <h2 className="text-sm font-semibold text-white">Fast Profit &amp; SL/TP</h2>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('settings')}
-                        className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
-                      >
-                        Full Settings →
-                      </button>
-                    </div>
-                    <div className="flex flex-col gap-2 text-xs">
-                      <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300 min-w-0 flex-1">Take Profit Pips</span>
-                        <input
-                          type="number"
-                          min={SL_TP_MIN_PIPS}
-                          max={SL_TP_MAX_PIPS}
-                          value={settings.takeProfitPips}
-                          onChange={(e) => updateSetting('takeProfitPips', Number(e.target.value))}
-                          className="w-[120px] sm:w-[140px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between gap-2">
-                        <span className="text-slate-300 min-w-0 flex-1">Stop Loss Pips</span>
-                        <input
-                          type="number"
-                          min={SL_TP_MIN_PIPS}
-                          max={SL_TP_MAX_PIPS}
-                          value={settings.stopLossPips}
-                          onChange={(e) => updateSetting('stopLossPips', Number(e.target.value))}
-                          className="w-[120px] sm:w-[140px] shrink-0 bg-[#0b1322] border border-[#283956] rounded-lg px-2.5 py-1.5 font-mono-num text-white"
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateFastProfitSetting(
-                            'enableQuickTakeProfit',
-                            !fastProfitProtection.enableQuickTakeProfit
-                          )
-                        }
-                        className="flex items-center justify-between pt-1 text-left cursor-pointer"
-                      >
-                        <span className="text-slate-300">Quick Take Profit ({fastProfitProtection.quickProfitPips}p)</span>
-                        <span
-                          className={
-                            fastProfitProtection.enableQuickTakeProfit
-                              ? 'text-emerald-400 font-bold'
-                              : 'text-slate-500'
-                          }
-                        >
-                          {fastProfitProtection.enableQuickTakeProfit ? 'ON' : 'OFF'}
-                        </span>
-                      </button>
-                    </div>
-                  </section>
-                </div>
-              </div>
-            )}
-
-            {(activeTab === 'recovery' || activeTab === 'open-trades') && (
+            {activeTab === 'open-trades' && (
               <OpenTradesView
                 dataSourceMode={dataSourceMode}
                 openTrades={openTrades}
@@ -6118,16 +3768,6 @@ export function App() {
                 selectedSymbol={activeMarket.symbol}
                 accountCurrency={displayedAccount.currency}
                 marginMode={displayedAccount.marginMode}
-                immediateHedge={immediateHedge}
-                hedgeBaskets={hedgeBaskets}
-                hedgeAccountBlockedReason={hedgeAccountBlockedReason}
-                onCloseHedgeBasket={(basketId) => void handleCloseHedgeBasket(basketId)}
-                onOpenHedgeSettings={() => setActiveTab('settings')}
-                automaticRecovery={automaticRecovery}
-                recoveryBaskets={recoveryBaskets}
-                recoveryAccountBlockedReason={recoveryAccountBlockedReason}
-                onCloseRecoveryBasket={(basketId) => void handleCloseRecoveryBasket(basketId)}
-                onOpenRecoverySettings={() => setActiveTab('settings')}
                 onSelectSymbol={setSelectedSymbol}
                 manualLots={manualLots}
                 onChangeLots={setManualLots}
@@ -6145,18 +3785,6 @@ export function App() {
                 trendPullback={trendPullback}
                 trendPullbackValidationErrors={trendPullbackValidation.errors}
                 slTpValidationErrors={slTpValidation.errors}
-                equityKillSwitch={equityKillSwitch}
-                killSwitchEvaluation={killSwitchEvaluation}
-                killSwitchValidationErrors={killSwitchValidation.errors}
-                emergencyEquityStop={emergencyEquityStop}
-                emergencyEquityStopEvaluation={emergencyEquityStopEvaluation}
-                emergencyEquityStopValidationErrors={emergencyEquityStopValidation.errors}
-                fastProfitProtection={fastProfitProtection}
-                fastProfitValidationErrors={fastProfitValidation.errors}
-                immediateHedge={immediateHedge}
-                immediateHedgeValidationErrors={immediateHedgeValidation.errors}
-                automaticRecovery={automaticRecovery}
-                automaticRecoveryValidationErrors={automaticRecoveryValidation.errors}
                 mt5TerminalPath={mt5TerminalPath}
                 bridgeConnected={isLiveConnected}
                 connectedBrokerCompany={displayedAccount.company}
@@ -6175,26 +3803,6 @@ export function App() {
                 onUpdateSettings={updateSetting}
                 onUpdatePivotEngulfing={updatePivotSetting}
                 onUpdateTrendPullback={updateTrendPullbackSetting}
-                onUpdateKillSwitch={updateKillSwitchSetting}
-                onUpdateKillSwitchAndRearm={handleUpdateKillSwitchAndRearm}
-                onUpdateEmergencyEquityStop={handleUpdateEmergencyEquityStop}
-                onResetEmergencyEquityStop={handleResetEmergencyEquityStop}
-                onUpdateFastProfitProtection={updateFastProfitSetting}
-                onUpdateImmediateHedge={updateImmediateHedgeSetting}
-                onResetImmediateHedgeDefaults={() => {
-                  setImmediateHedge(createDefaultImmediateHedgeConfig());
-                  appendLog('Immediate Hedge Management settings reset to defaults', 'info', 'info');
-                }}
-                onUpdateAutomaticRecovery={updateAutomaticRecoverySetting}
-                onResetAutomaticRecoveryDefaults={() => {
-                  setAutomaticRecovery(createDefaultAutomaticRecoveryConfig());
-                  appendLog(
-                    'Automatic Recovery Trade System settings reset to defaults',
-                    'info',
-                    'info'
-                  );
-                }}
-                onConfirmResetKillSwitch={handleConfirmResetKillSwitch}
                 onUpdateMt5TerminalPath={setMt5TerminalPath}
                 onBrowseTerminalPath={() => void handleBrowseTerminalPath()}
                 onOpenBrokerWizard={() => {
@@ -6252,26 +3860,13 @@ export function App() {
                     ...DEFAULT_TREND_PULLBACK_CONFIG,
                     tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
                   });
-                  setEquityKillSwitch({ ...DEFAULT_EQUITY_KILL_SWITCH });
-                  setEmergencyEquityStop((prev) =>
-                    prev.triggered ? prev : { ...DEFAULT_EMERGENCY_EQUITY_STOP }
-                  );
-                  setFastProfitProtection({ ...DEFAULT_FAST_PROFIT_PROTECTION });
-                  setImmediateHedge(createDefaultImmediateHedgeConfig());
-                  setAutomaticRecovery(createDefaultAutomaticRecoveryConfig());
                   setManualLots(0.1);
                   setSelectedSymbol('XAUUSDm');
                   setScannerEnabled(true);
                   setAccountMode('DEMO');
                   setRealConfirmed(false);
                   setMarkets((prev) => prev.map((m) => ({ ...m, enabled: true })));
-                  appendLog(
-                    emergencyEquityStopRef.current.triggered
-                      ? 'Settings reset to defaults (active Emergency Equity Floor stop preserved until reset)'
-                      : 'Settings reset to defaults',
-                    'info',
-                    'info'
-                  );
+                  appendLog('Settings reset to defaults', 'info', 'info');
                 }}
               />
             )}
@@ -6391,50 +3986,12 @@ export function App() {
         </div>
       )}
 
-      {/* Explicit Manual Confirmation Modal for Equity Goal Reset */}
-      {showKillSwitchResetModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-[#161e2b] border border-amber-500/60 rounded-lg shadow-2xl p-5 flex flex-col gap-4">
-            <div className="flex items-center gap-2 text-amber-400 border-b border-[#253145] pb-2.5">
-              <OctagonAlert className="w-5 h-5" />
-              <h3 className="text-sm font-bold text-white">Reset Equity Goal Target</h3>
-            </div>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              <strong>{PROFIT_TARGET_BANNER_TEXT}</strong>. Confirming this reset clears the
-              previous target notification and sets your profit baseline to the current equity (
-              <span className="font-mono-num text-white">
-                {monitoredEquity !== null
-                  ? `${monitoredEquity.toFixed(2)} ${displayedAccount.currency}`
-                  : 'current equity'}
-              </span>
-              ). You can edit, raise, lower, or disable your Equity Goal and resume Auto Trade at any time.
-            </p>
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#253145] text-xs">
-              <button
-                type="button"
-                onClick={() => setShowKillSwitchResetModal(false)}
-                className="px-3.5 py-1.5 rounded bg-[#222d3f] hover:bg-[#2d3b52] text-slate-200 font-medium cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmResetKillSwitch}
-                className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
-              >
-                Reset Equity Goal
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
       {/* Mobile Bottom Navigation Bar */}
       <MobileBottomNav
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        onOpenMobileApp={() => setMobileModalOpen(true)}
-        activeRecoveryCount={activeRecoveryCount}
         openTradeCount={openTrades.length}
+        derivRunning={derivRunning}
       />
 
       {/* Offline Status Indicator */}

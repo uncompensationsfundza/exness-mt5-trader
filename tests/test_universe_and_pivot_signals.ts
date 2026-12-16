@@ -19,11 +19,9 @@ import {
   validatePivotEngulfingConfig,
 } from '../src/services/pivotEngulfingStrategy';
 import {
-  DEFAULT_FAST_PROFIT_PROTECTION,
-  evaluatePositionFastProfitProtection,
   resolveSymbolPipSize,
   roundVolumeToStep,
-} from '../src/services/riskProtection';
+} from '../src/services/mt5OrderMath';
 import { calculateCompliantLotSize } from '../src/services/strategyEngine';
 import { MarketSymbol, OpenTrade } from '../src/types/trading';
 
@@ -281,47 +279,6 @@ test('Task 1: unapproved symbols are blocked from new orders while open position
     symbol: 'USOILm',
   });
   assert.equal(oilEval.executableSignals.length, 0);
-
-  // Existing open position on a non-whitelist instrument (e.g. USOILm) still receives Fast Profit Protection
-  const legacyOpenTrade: OpenTrade = {
-    id: 901,
-    symbol: 'USOILm',
-    type: 'BUY',
-    lots: 0.1,
-    entryPrice: 99000,
-    sl: 98950,
-    tp: 99200,
-    profit: 2.5,
-    swap: 0,
-    commission: 0,
-    netProfit: 2.5,
-    openedAt: '06/12/2026 09:00:00',
-    source: 'AUTO',
-  };
-  const btcMarket = makeLiveSymbol({
-    symbol: 'BTCUSDm',
-    category: 'Crypto',
-    decimals: 2,
-    pipSize: 1.0,
-    point: 0.01,
-    tickSize: 0.01,
-    tickValue: 0.01,
-    tickValueProfit: 0.01,
-    contractSize: 1,
-    bid: 99025,
-    ask: 99035,
-  });
-
-  const protDecision = evaluatePositionFastProfitProtection({
-    trade: legacyOpenTrade,
-    market: btcMarket,
-    config: {
-      ...DEFAULT_FAST_PROFIT_PROTECTION,
-      enableQuickTakeProfit: true,
-      quickProfitPips: 10,
-    },
-  });
-  assert.equal(protDecision.action, 'CLOSE_QUICK_TP');
 });
 
 test('Task 2: Pivot Engulfing generates valid BUY and SELL signals across all 8 approved instruments and varying broker suffixes', () => {

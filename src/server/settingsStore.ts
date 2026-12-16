@@ -2,11 +2,6 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
-  AutomaticRecoveryConfig,
-  EmergencyEquityStopConfig,
-  EquityKillSwitchConfig,
-  FastProfitProtectionConfig,
-  ImmediateHedgeConfig,
   PivotEngulfingConfig,
   Timeframe,
   TradingMode,
@@ -23,25 +18,26 @@ import {
   validateTrendPullbackConfig,
 } from '../services/trendPullbackStrategy';
 import {
-  DEFAULT_EMERGENCY_EQUITY_STOP,
-  DEFAULT_EQUITY_KILL_SWITCH,
-  DEFAULT_FAST_PROFIT_PROTECTION,
   SL_TP_MAX_PIPS,
   SL_TP_MIN_PIPS,
-  validateEmergencyEquityStopConfig,
-  validateEquityKillSwitchConfig,
-  validateFastProfitProtectionConfig,
   validateSlTpSettings,
-} from '../services/riskProtection';
+} from '../services/mt5OrderMath';
 import { isApprovedInstrumentSymbol, symbolsMatchCanonical } from '../services/instrumentUniverse';
 import {
-  createDefaultImmediateHedgeConfig,
-  validateImmediateHedgeConfig,
-} from '../services/immediateHedgeManager';
+  DerivBotConfig,
+  DerivDurationUnit,
+  DerivGrowthRate,
+  DerivOptionContractType,
+  DerivStrategyId,
+  DerivTradeType,
+} from '../types/deriv';
 import {
-  createDefaultAutomaticRecoveryConfig,
-  validateAutomaticRecoveryConfig,
-} from '../services/automaticRecoveryManager';
+  DEFAULT_DERIV_BOT_CONFIG,
+  DERIV_GROWTH_RATES,
+  DERIV_STRATEGY_TEMPLATES,
+  getDefaultStrategyForTradeType,
+  validateDerivBotConfig,
+} from '../services/derivStrategies';
 
 export interface PersistedAppSettings {
   version: 1;
@@ -57,11 +53,7 @@ export interface PersistedAppSettings {
   preferredAccountMode: 'DEMO' | 'REAL';
   pivotEngulfing: PivotEngulfingConfig;
   trendPullback: TrendPullbackConfig;
-  equityKillSwitch: EquityKillSwitchConfig;
-  emergencyEquityStop?: EmergencyEquityStopConfig;
-  fastProfitProtection: FastProfitProtectionConfig;
-  immediateHedge?: ImmediateHedgeConfig;
-  automaticRecovery?: AutomaticRecoveryConfig;
+  derivBotConfig: DerivBotConfig;
 }
 
 export interface LoadSettingsResult {
@@ -141,11 +133,7 @@ export function createDefaultPersistedSettings(): PersistedAppSettings {
       ...DEFAULT_TREND_PULLBACK_CONFIG,
       tradingSymbols: [...DEFAULT_TREND_PULLBACK_CONFIG.tradingSymbols],
     },
-    equityKillSwitch: { ...DEFAULT_EQUITY_KILL_SWITCH },
-    emergencyEquityStop: { ...DEFAULT_EMERGENCY_EQUITY_STOP },
-    fastProfitProtection: { ...DEFAULT_FAST_PROFIT_PROTECTION },
-    immediateHedge: createDefaultImmediateHedgeConfig(),
-    automaticRecovery: createDefaultAutomaticRecoveryConfig(),
+    derivBotConfig: { ...DEFAULT_DERIV_BOT_CONFIG },
   };
 }
 
@@ -417,21 +405,6 @@ export function validatePersistedSettings(raw: unknown): {
     }
   }
 
-  let equityKillSwitch = defaults.equityKillSwitch;
-  if (raw.equityKillSwitch !== undefined) {
-    if (isPlainObject(raw.equityKillSwitch)) {
-      const checkedKill = validateEquityKillSwitchConfig(raw.equityKillSwitch);
-      equityKillSwitch = checkedKill.normalized;
-      for (const [k, msg] of Object.entries(checkedKill.errors)) {
-        errors.push(`Invalid equityKillSwitch.${k}: ${msg}`);
-        warnings.push(`Invalid equityKillSwitch.${k}: ${msg}`);
-      }
-    } else {
-      warnings.push('Invalid equityKillSwitch object; using defaults');
-      errors.push('Invalid equityKillSwitch payload');
-    }
-  }
-
   let mt5TerminalPath = defaults.mt5TerminalPath ?? '';
   if (typeof raw.mt5TerminalPath === 'string') {
     const cleanedPath = raw.mt5TerminalPath.trim().replace(/^"|"$/g, '');
@@ -445,63 +418,93 @@ export function validatePersistedSettings(raw: unknown): {
     warnings.push('Invalid mt5TerminalPath; using default');
   }
 
-  let emergencyEquityStop = defaults.emergencyEquityStop ?? { ...DEFAULT_EMERGENCY_EQUITY_STOP };
-  if (raw.emergencyEquityStop !== undefined) {
-    if (isPlainObject(raw.emergencyEquityStop)) {
-      const checkedStop = validateEmergencyEquityStopConfig(raw.emergencyEquityStop);
-      emergencyEquityStop = checkedStop.normalized;
-      for (const [k, msg] of Object.entries(checkedStop.errors)) {
-        errors.push(`Invalid emergencyEquityStop.${k}: ${msg}`);
-        warnings.push(`Invalid emergencyEquityStop.${k}: ${msg}`);
-      }
-    } else {
-      warnings.push('Invalid emergencyEquityStop object; using defaults');
-      errors.push('Invalid emergencyEquityStop payload');
-    }
-  }
+  let derivBotConfig: DerivBotConfig = { ...DEFAULT_DERIV_BOT_CONFIG };
+  if (raw.derivBotConfig !== undefined) {
+    if (isPlainObject(raw.derivBotConfig)) {
+      const d = raw.derivBotConfig;
+      const tradeType: DerivTradeType =
+        d.tradeType === 'OPTIONS' || d.tradeType === 'ACCUMULATORS'
+          ? d.tradeType
+          : DEFAULT_DERIV_BOT_CONFIG.tradeType;
+      const matchingStrategy = DERIV_STRATEGY_TEMPLATES.find(
+        (t) => t.id === d.strategyId && t.tradeType === tradeType
+      );
+      const strategyId: DerivStrategyId = matchingStrategy
+        ? matchingStrategy.id
+        : getDefaultStrategyForTradeType(tradeType);
+      const growthCandidate = Number(d.growthRate);
+      const growthRate: DerivGrowthRate = DERIV_GROWTH_RATES.includes(
+        growthCandidate as DerivGrowthRate
+      )
+        ? (growthCandidate as DerivGrowthRate)
+        : DEFAULT_DERIV_BOT_CONFIG.growthRate;
+      const optionContractType: DerivOptionContractType =
+        d.optionContractType === 'CALL_PUT' ||
+        d.optionContractType === 'EVEN_ODD' ||
+        d.optionContractType === 'OVER_UNDER'
+          ? d.optionContractType
+          : DEFAULT_DERIV_BOT_CONFIG.optionContractType;
+      const durationUnit: DerivDurationUnit =
+        d.durationUnit === 't' || d.durationUnit === 's' || d.durationUnit === 'm'
+          ? d.durationUnit
+          : DEFAULT_DERIV_BOT_CONFIG.durationUnit;
 
-  let fastProfitProtection = defaults.fastProfitProtection;
-  if (raw.fastProfitProtection !== undefined) {
-    if (isPlainObject(raw.fastProfitProtection)) {
-      const checkedFast = validateFastProfitProtectionConfig(raw.fastProfitProtection);
-      fastProfitProtection = checkedFast.normalized;
-      for (const [k, msg] of Object.entries(checkedFast.errors)) {
-        errors.push(`Invalid fastProfitProtection.${k}: ${msg}`);
-        warnings.push(`Invalid fastProfitProtection.${k}: ${msg}`);
-      }
-    } else {
-      warnings.push('Invalid fastProfitProtection object; using defaults');
-      errors.push('Invalid fastProfitProtection payload');
-    }
-  }
+      const candidateDeriv: DerivBotConfig = {
+        tradeType,
+        strategyId,
+        symbol:
+          typeof d.symbol === 'string' && d.symbol.trim().length > 0 && d.symbol.trim().length <= 32
+            ? d.symbol.trim()
+            : DEFAULT_DERIV_BOT_CONFIG.symbol,
+        initialStake:
+          typeof d.initialStake === 'number' && Number.isFinite(d.initialStake)
+            ? d.initialStake
+            : DEFAULT_DERIV_BOT_CONFIG.initialStake,
+        growthRate,
+        profitThreshold:
+          typeof d.profitThreshold === 'number' && Number.isFinite(d.profitThreshold)
+            ? d.profitThreshold
+            : DEFAULT_DERIV_BOT_CONFIG.profitThreshold,
+        lossThreshold:
+          typeof d.lossThreshold === 'number' && Number.isFinite(d.lossThreshold)
+            ? d.lossThreshold
+            : DEFAULT_DERIV_BOT_CONFIG.lossThreshold,
+        size:
+          typeof d.size === 'number' && Number.isFinite(d.size)
+            ? d.size
+            : DEFAULT_DERIV_BOT_CONFIG.size,
+        sellCondition: 'TAKE_PROFIT',
+        takeProfit:
+          typeof d.takeProfit === 'number' && Number.isFinite(d.takeProfit)
+            ? d.takeProfit
+            : DEFAULT_DERIV_BOT_CONFIG.takeProfit,
+        optionContractType,
+        duration:
+          typeof d.duration === 'number' && Number.isFinite(d.duration)
+            ? Math.round(d.duration)
+            : DEFAULT_DERIV_BOT_CONFIG.duration,
+        durationUnit,
+        accountMode: d.accountMode === 'REAL' && d.realConfirmed === true ? 'REAL' : 'DEMO',
+        realConfirmed: d.accountMode === 'REAL' && d.realConfirmed === true,
+        appId:
+          typeof d.appId === 'string' && d.appId.trim().length > 0
+            ? d.appId.trim().slice(0, 32)
+            : DEFAULT_DERIV_BOT_CONFIG.appId,
+        apiToken:
+          typeof d.apiToken === 'string' ? d.apiToken.trim().slice(0, 128) : '',
+      };
 
-  let immediateHedge = defaults.immediateHedge ?? createDefaultImmediateHedgeConfig();
-  if (raw.immediateHedge !== undefined) {
-    if (isPlainObject(raw.immediateHedge)) {
-      const checkedHedge = validateImmediateHedgeConfig(raw.immediateHedge);
-      immediateHedge = checkedHedge.normalized;
-      for (const [k, msg] of Object.entries(checkedHedge.errors)) {
-        errors.push(`Invalid immediateHedge.${k}: ${msg}`);
-        warnings.push(`Invalid immediateHedge.${k}: ${msg}`);
+      const checkedDeriv = validateDerivBotConfig(candidateDeriv);
+      if (!checkedDeriv.valid) {
+        for (const [k, msg] of Object.entries(checkedDeriv.errors)) {
+          errors.push(`Invalid derivBotConfig.${k}: ${msg}`);
+          warnings.push(`Invalid derivBotConfig.${k}: ${msg}`);
+        }
       }
+      derivBotConfig = candidateDeriv;
     } else {
-      warnings.push('Invalid immediateHedge object; using defaults');
-      errors.push('Invalid immediateHedge payload');
-    }
-  }
-
-  let automaticRecovery = defaults.automaticRecovery ?? createDefaultAutomaticRecoveryConfig();
-  if (raw.automaticRecovery !== undefined) {
-    if (isPlainObject(raw.automaticRecovery)) {
-      const checkedRecovery = validateAutomaticRecoveryConfig(raw.automaticRecovery);
-      automaticRecovery = checkedRecovery.normalized;
-      for (const [k, msg] of Object.entries(checkedRecovery.errors)) {
-        errors.push(`Invalid automaticRecovery.${k}: ${msg}`);
-        warnings.push(`Invalid automaticRecovery.${k}: ${msg}`);
-      }
-    } else {
-      warnings.push('Invalid automaticRecovery object; using defaults');
-      errors.push('Invalid automaticRecovery payload');
+      warnings.push('Invalid derivBotConfig object; using defaults');
+      errors.push('Invalid derivBotConfig payload');
     }
   }
 
@@ -565,11 +568,7 @@ export function validatePersistedSettings(raw: unknown): {
     isPlainObject(raw.settings) ||
     isPlainObject(raw.pivotEngulfing) ||
     isPlainObject(raw.trendPullback) ||
-    isPlainObject(raw.equityKillSwitch) ||
-    isPlainObject(raw.emergencyEquityStop) ||
-    isPlainObject(raw.fastProfitProtection) ||
-    isPlainObject(raw.immediateHedge) ||
-    isPlainObject(raw.automaticRecovery) ||
+    isPlainObject(raw.derivBotConfig) ||
     raw.mt5TerminalPath !== undefined ||
     raw.manualLots !== undefined ||
     raw.selectedSymbol !== undefined ||
@@ -599,11 +598,7 @@ export function validatePersistedSettings(raw: unknown): {
       preferredAccountMode,
       pivotEngulfing,
       trendPullback,
-      equityKillSwitch,
-      emergencyEquityStop,
-      fastProfitProtection,
-      immediateHedge,
-      automaticRecovery,
+      derivBotConfig,
     },
   };
 }

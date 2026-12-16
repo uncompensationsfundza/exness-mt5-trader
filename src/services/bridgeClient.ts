@@ -12,7 +12,7 @@ import {
   SymbolAvailabilityStatus,
   Timeframe,
 } from '../types/trading';
-import { resolveSymbolPipSize } from './riskProtection';
+import { resolveSymbolPipSize } from './mt5OrderMath';
 import { getApiUrl } from './apiConfig';
 
 export interface BridgeOrderRequest {

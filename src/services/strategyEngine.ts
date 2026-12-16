@@ -1,5 +1,5 @@
 import { MarketBias, MarketSymbol, OrderSide, TradingSettings } from '../types/trading';
-import { roundVolumeToStep } from './riskProtection';
+import { roundVolumeToStep } from './mt5OrderMath';
 
 export interface StrategyEvaluation {
   symbol: string;

@@ -1,13 +1,9 @@
 import {
-  AutomaticRecoveryConfig,
-  EmergencyEquityStopConfig,
-  EquityKillSwitchConfig,
-  FastProfitProtectionConfig,
-  ImmediateHedgeConfig,
   PivotEngulfingConfig,
   TradingSettings,
   TrendPullbackConfig,
 } from '../types/trading';
+import { DerivBotConfig } from '../types/deriv';
 import { getApiUrl, getRemoteServerUrl, isCapacitorNative } from './apiConfig';
 
 export interface PersistedSettingsPayload {
@@ -23,11 +19,7 @@ export interface PersistedSettingsPayload {
   preferredAccountMode: 'DEMO' | 'REAL';
   pivotEngulfing?: PivotEngulfingConfig;
   trendPullback?: TrendPullbackConfig;
-  equityKillSwitch?: EquityKillSwitchConfig;
-  emergencyEquityStop?: EmergencyEquityStopConfig;
-  fastProfitProtection?: FastProfitProtectionConfig;
-  immediateHedge?: ImmediateHedgeConfig;
-  automaticRecovery?: AutomaticRecoveryConfig;
+  derivBotConfig?: DerivBotConfig;
 }
 
 export interface LoadSettingsResponse {
@@ -238,10 +230,6 @@ export function buildSettingsSnapshotKey(payload: Omit<PersistedSettingsPayload,
           tradingSymbols: [...payload.trendPullback.tradingSymbols].sort(),
         }
       : undefined,
-    equityKillSwitch: payload.equityKillSwitch ?? undefined,
-    emergencyEquityStop: payload.emergencyEquityStop ?? undefined,
-    fastProfitProtection: payload.fastProfitProtection ?? undefined,
-    immediateHedge: payload.immediateHedge ?? undefined,
-    automaticRecovery: payload.automaticRecovery ?? undefined,
+    derivBotConfig: payload.derivBotConfig ?? undefined,
   });
 }

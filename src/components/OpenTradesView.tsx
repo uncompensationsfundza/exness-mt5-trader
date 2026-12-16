@@ -2,35 +2,17 @@ import React from 'react';
 import { ArrowDownRight, ArrowUpRight, Briefcase, History, X } from 'lucide-react';
 import {
   AccountMarginMode,
-  AutomaticRecoveryConfig,
   ClosedTrade,
   DataSourceMode,
-  HedgeBasket,
-  ImmediateHedgeConfig,
   MarketSymbol,
   OpenTrade,
   OrderSide,
-  RecoveryBasket,
 } from '../types/trading';
-import { HedgeMonitorPanel } from './HedgeMonitorPanel';
-import { RecoveryMonitorPanel } from './RecoveryMonitorPanel';
-import { isHedgeOrderComment } from '../services/immediateHedgeManager';
-import { isRecoveryOrderComment } from '../services/automaticRecoveryManager';
 
 interface OpenTradesViewProps {
   dataSourceMode: DataSourceMode;
   accountCurrency?: string;
   marginMode?: AccountMarginMode;
-  immediateHedge?: ImmediateHedgeConfig;
-  hedgeBaskets?: HedgeBasket[];
-  hedgeAccountBlockedReason?: string | null;
-  onCloseHedgeBasket?: (basketId: string) => void;
-  onOpenHedgeSettings?: () => void;
-  automaticRecovery?: AutomaticRecoveryConfig;
-  recoveryBaskets?: RecoveryBasket[];
-  recoveryAccountBlockedReason?: string | null;
-  onCloseRecoveryBasket?: (basketId: string) => void;
-  onOpenRecoverySettings?: () => void;
   openTrades: OpenTrade[];
   closedTrades: ClosedTrade[];
   markets: MarketSymbol[];
@@ -47,16 +29,6 @@ export const OpenTradesView: React.FC<OpenTradesViewProps> = ({
   dataSourceMode,
   accountCurrency = 'USD',
   marginMode,
-  immediateHedge,
-  hedgeBaskets = [],
-  hedgeAccountBlockedReason = null,
-  onCloseHedgeBasket,
-  onOpenHedgeSettings,
-  automaticRecovery,
-  recoveryBaskets = [],
-  recoveryAccountBlockedReason = null,
-  onCloseRecoveryBasket,
-  onOpenRecoverySettings,
   openTrades,
   closedTrades,
   markets,
@@ -148,34 +120,6 @@ export const OpenTradesView: React.FC<OpenTradesViewProps> = ({
         )}
       </div>
 
-      {/* Linked Hedge Baskets & Real-Time Hedge Monitor */}
-      {immediateHedge && (
-        <HedgeMonitorPanel
-          config={immediateHedge}
-          baskets={hedgeBaskets}
-          accountCurrency={accountCurrency}
-          marginMode={marginMode}
-          accountBlockedReason={hedgeAccountBlockedReason}
-          markets={markets}
-          onCloseBasket={(basketId) => onCloseHedgeBasket?.(basketId)}
-          onOpenSettings={onOpenHedgeSettings}
-        />
-      )}
-
-      {/* Separate Automatic Recovery Trade System Monitor */}
-      {automaticRecovery && (
-        <RecoveryMonitorPanel
-          config={automaticRecovery}
-          baskets={recoveryBaskets}
-          accountCurrency={accountCurrency}
-          marginMode={marginMode}
-          accountBlockedReason={recoveryAccountBlockedReason}
-          markets={markets}
-          onCloseBasket={(basketId) => onCloseRecoveryBasket?.(basketId)}
-          onOpenSettings={onOpenRecoverySettings ?? onOpenHedgeSettings}
-        />
-      )}
-
       {/* Open Positions Table */}
       <div className="bg-gradient-to-b from-[#18202d] to-[#121823] border border-[#2a364b] rounded-md overflow-hidden flex-1 flex flex-col min-h-[220px]">
         <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#253145] bg-[#1a2230]">
@@ -233,16 +177,6 @@ export const OpenTradesView: React.FC<OpenTradesViewProps> = ({
                       </td>
                       <td className="py-2.5 px-3 font-sans text-slate-400 text-[11px]">
                         {trade.source}
-                        {isHedgeOrderComment(trade.comment) && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-[9px] font-semibold text-sky-300">
-                            HEDGE
-                          </span>
-                        )}
-                        {isRecoveryOrderComment(trade.comment) && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-[9px] font-semibold text-amber-300">
-                            RECOVERY
-                          </span>
-                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right text-slate-200">{trade.lots.toFixed(2)}</td>
                       <td className="py-2.5 px-3 text-right text-slate-200">

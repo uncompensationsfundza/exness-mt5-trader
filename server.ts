@@ -8,14 +8,6 @@ import {
   loadPersistedSettings,
   savePersistedSettings,
 } from './src/server/settingsStore';
-import {
-  loadPersistedHedgeBaskets,
-  savePersistedHedgeBaskets,
-} from './src/server/hedgeBasketsStore';
-import {
-  loadPersistedRecoveryBaskets,
-  savePersistedRecoveryBaskets,
-} from './src/server/recoveryBasketsStore';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -261,70 +253,6 @@ const handleSaveSettingsRequest = (req: express.Request, res: express.Response) 
 
 app.put('/api/settings', handleSaveSettingsRequest);
 app.post('/api/settings', handleSaveSettingsRequest);
-
-// Persistent active/closed hedge baskets stored in %LOCALAPPDATA%\ExnessMT5Trader\hedge-baskets.json
-app.get('/api/hedge-baskets', (_req, res) => {
-  try {
-    const loaded = loadPersistedHedgeBaskets();
-    res.status(200).json({ ok: true, ...loaded });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unable to load hedge baskets';
-    writeLog('ERROR', `GET /api/hedge-baskets failed: ${message}`);
-    res.status(500).json({ ok: false, error: message });
-  }
-});
-
-const handleSaveHedgeBaskets = (req: express.Request, res: express.Response) => {
-  try {
-    const body = req.body as { baskets?: unknown } | unknown[];
-    const list = Array.isArray(body) ? body : body && typeof body === 'object' ? body.baskets : null;
-    if (!Array.isArray(list)) {
-      res.status(400).json({ ok: false, error: 'baskets must be an array' });
-      return;
-    }
-    const saved = savePersistedHedgeBaskets(list);
-    res.status(200).json({ ok: true, ...saved });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unable to save hedge baskets';
-    writeLog('ERROR', `Save /api/hedge-baskets failed: ${message}`);
-    res.status(500).json({ ok: false, error: message });
-  }
-};
-
-app.put('/api/hedge-baskets', handleSaveHedgeBaskets);
-app.post('/api/hedge-baskets', handleSaveHedgeBaskets);
-
-// Persistent Automatic Recovery Trade baskets stored in %LOCALAPPDATA%\ExnessMT5Trader\recovery-baskets.json
-app.get('/api/recovery-baskets', (_req, res) => {
-  try {
-    const loaded = loadPersistedRecoveryBaskets();
-    res.status(200).json({ ok: true, ...loaded });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unable to load recovery baskets';
-    writeLog('ERROR', `GET /api/recovery-baskets failed: ${message}`);
-    res.status(500).json({ ok: false, error: message });
-  }
-});
-
-const handleSaveRecoveryBaskets = (req: express.Request, res: express.Response) => {
-  try {
-    const body = req.body as { baskets?: unknown } | unknown[];
-    const list = Array.isArray(body) ? body : body && typeof body === 'object' ? body.baskets : null;
-    if (!Array.isArray(list)) {
-      res.status(400).json({ ok: false, error: 'baskets must be an array' });
-      return;
-    }
-    const saved = savePersistedRecoveryBaskets(list);
-    res.status(200).json({ ok: true, ...saved });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unable to save recovery baskets';
-    writeLog('ERROR', `Save /api/recovery-baskets failed: ${message}`);
-    res.status(500).json({ ok: false, error: message });
-  }
-};
-
-app.put('/api/recovery-baskets', handleSaveRecoveryBaskets);
-app.post('/api/recovery-baskets', handleSaveRecoveryBaskets);
 
 // Native Windows file picker for selecting any broker's MetaTrader 5 terminal64.exe
 app.post('/api/system/browse-terminal', (_req, res) => {
