@@ -17,6 +17,13 @@ import {
   resolveOptionContractSelection,
 } from '../src/services/derivStrategies';
 import { savePersistedSettings, loadPersistedSettings } from '../src/server/settingsStore';
+import { isLocalDesktopBackend } from '../src/services/apiConfig';
+import {
+  classifyDerivError,
+  createInMemoryRuntimePersistence,
+  createInMemoryTokenVault,
+  DerivTradingEngineCore,
+} from '../src/services/derivEngineCore';
 import { DerivBotConfig } from '../src/types/deriv';
 
 class MockDerivSocket implements DerivEngineSocket {
@@ -1462,5 +1469,256 @@ describe('Deriv WebSocket Transport Diagnostics, Stages, Fallback & Concurrency 
     }
   });
 });
+
+describe('Browser-Direct Transport Mode, Environment Detection & Failure Classification', () => {
+  it('detects local desktop/LAN backends vs AI Studio Cloud Run browser origins', () => {
+    assert.equal(isLocalDesktopBackend({ hostname: 'localhost' }), true);
+    assert.equal(isLocalDesktopBackend({ hostname: '127.0.0.1' }), true);
+    assert.equal(isLocalDesktopBackend({ hostname: '[::1]' }), true);
+    assert.equal(isLocalDesktopBackend({ hostname: '192.168.1.5' }), true);
+    assert.equal(isLocalDesktopBackend({ hostname: '10.0.0.4' }), true);
+    assert.equal(isLocalDesktopBackend({ hostname: '172.16.12.8' }), true);
+
+    assert.equal(
+      isLocalDesktopBackend({
+        hostname: 'ais-dev-yrdd7lgh66txtckrvyhocr-939494783951.europe-west2.run.app',
+      }),
+      false
+    );
+    assert.equal(
+      isLocalDesktopBackend({
+        hostname: 'ais-pre-example123.us-central1.run.app',
+      }),
+      false
+    );
+    assert.equal(isLocalDesktopBackend({ hostname: '' }), false);
+  });
+
+  it('classifies AUTH, WEBSOCKET, and GATEWAY failure diagnostics accurately', () => {
+    assert.equal(
+      classifyDerivError('[Authentication] [InvalidToken] The token is invalid.'),
+      'AUTH'
+    );
+    assert.equal(
+      classifyDerivError('[ScopeError] Token lacks the "trade" permission scope.'),
+      'AUTH'
+    );
+    assert.equal(
+      classifyDerivError(
+        '[Deriv Gateway] [HTTP 520] Deriv WebSocket gateway returned Cloudflare 520 (CF-Ray abc-LHR).'
+      ),
+      'GATEWAY'
+    );
+    assert.equal(
+      classifyDerivError(
+        '[WebSocket Connectivity] [ENOTFOUND] DNS lookup failed for ws.derivws.com.'
+      ),
+      'WEBSOCKET'
+    );
+    assert.equal(
+      classifyDerivError(
+        'Browser WebSocket connection to ws.derivws.com closed before opening (close 1006).'
+      ),
+      'WEBSOCKET'
+    );
+  });
+
+  it('executes complete VRTC demo lifecycle in BROWSER_DIRECT mode with RAM-only vault and zero server /api/deriv proxy calls', async () => {
+    const tokenSecret = 'browser-vrtc-secret-9090';
+    let currentSocket!: MockDerivSocket;
+    let fetchCalled = false;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      throw new Error('Server /api/deriv proxy must NOT be called in BROWSER_DIRECT mode');
+    }) as typeof fetch;
+
+    const vault = createInMemoryTokenVault();
+    const persistence = createInMemoryRuntimePersistence();
+    const engine = new DerivTradingEngineCore({
+      transportMode: 'BROWSER_DIRECT',
+      tokenVault: vault,
+      runtimePersistence: persistence,
+      socketFactory: () => {
+        currentSocket = new MockDerivSocket((payload, s) => {
+          if (payload.authorize) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'authorize',
+              authorize: {
+                loginid: 'VRTC404040',
+                currency: 'USD',
+                balance: 10000.0,
+                is_virtual: 1,
+                scopes: ['read', 'trade'],
+              },
+            });
+          } else if (payload.balance) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'balance',
+              subscription: { id: 'br-bal-1' },
+              balance: { balance: 10000.0, currency: 'USD', loginid: 'VRTC404040' },
+            });
+          } else if (payload.portfolio) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'portfolio',
+              portfolio: { contracts: [] },
+            });
+          } else if (payload.profit_table) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'profit_table',
+              profit_table: { transactions: [] },
+            });
+          } else if (payload.statement) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'statement',
+              statement: { transactions: [] },
+            });
+          } else if (payload.ticks) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'tick',
+              subscription: { id: 'br-tick-1' },
+              tick: { symbol: payload.ticks, epoch: 1700009000, quote: 1850.5 },
+            });
+          } else if (payload.contracts_for) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'contracts_for',
+              contracts_for: {
+                available: [{ contract_type: 'CALL' }, { contract_type: 'PUT' }],
+              },
+            });
+          } else if (payload.proposal) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'proposal',
+              proposal: {
+                id: 'br-prop-1',
+                ask_price: payload.amount,
+                payout: 3.9,
+                spot: 1850.5,
+                spot_time: 1700009001,
+                longcode: 'Win if R_100 is higher than entry spot',
+              },
+            });
+          } else if (payload.buy) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'buy',
+              buy: {
+                contract_id: 991234,
+                transaction_id: 881234,
+                buy_price: payload.price,
+                balance_after: 10000.0 - payload.price,
+                payout: 3.9,
+                start_time: 1700009002,
+                shortcode: 'CALL_R_100_2_1700009002_5T',
+                longcode: 'Win if R_100 rises',
+              },
+            });
+          } else if (payload.proposal_open_contract && payload.subscribe) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'proposal_open_contract',
+              subscription: { id: 'br-poc-1' },
+              proposal_open_contract: {
+                contract_id: payload.contract_id,
+                contract_type: 'CALL',
+                underlying: 'R_100',
+                buy_price: 2,
+                payout: 3.9,
+                profit: 0.25,
+                status: 'open',
+                is_sold: 0,
+                is_settled: 0,
+                is_valid_to_sell: 1,
+                entry_spot: 1850.5,
+                current_spot: 1851.0,
+              },
+            });
+          }
+        });
+        return currentSocket;
+      },
+    });
+
+    try {
+      const snap = await engine.connect({
+        accountMode: 'DEMO',
+        appId: '1089',
+        token: tokenSecret,
+      });
+
+      assert.equal(fetchCalled, false);
+      assert.equal(snap.account.transportMode, 'BROWSER_DIRECT');
+      assert.equal(snap.account.authorized, true);
+      assert.equal(snap.account.isVirtual, true);
+      assert.equal(snap.account.loginid, 'VRTC404040');
+      assert.equal(snap.account.balance, 10000);
+      assert.equal(vault.loadToken('DEMO'), tokenSecret);
+
+      const cfg = makeConfig({
+        tradeType: 'OPTIONS',
+        strategyId: 'opt_fixed_stake',
+        symbol: 'R_100',
+        initialStake: 2,
+        optionContractType: 'CALL_PUT',
+        optionDirectionMode: 'RISE',
+        duration: 5,
+        durationUnit: 't',
+        profitThreshold: 20,
+        lossThreshold: 20,
+      });
+
+      const quote = await engine.requestProposal(cfg);
+      assert.equal(quote.id, 'br-prop-1');
+
+      await engine.startBot(cfg);
+      await new Promise((r) => setTimeout(r, 120));
+
+      let activeSnap = engine.getSnapshot();
+      assert.equal(activeSnap.openContracts.length, 1);
+      assert.equal(activeSnap.openContracts[0].contractId, 991234);
+
+      engine.stopBot('Stop after single demo contract');
+      currentSocket.pushMessage({
+        msg_type: 'proposal_open_contract',
+        proposal_open_contract: {
+          contract_id: 991234,
+          contract_type: 'CALL',
+          underlying: 'R_100',
+          buy_price: 2,
+          sell_price: 3.9,
+          profit: 1.9,
+          status: 'won',
+          is_sold: 1,
+          is_settled: 1,
+          is_valid_to_sell: 0,
+          exit_tick: 1852.1,
+        },
+      });
+
+      activeSnap = engine.getSnapshot();
+      assert.equal(activeSnap.openContracts.length, 0);
+      assert.equal(activeSnap.trades.length, 1);
+      assert.equal(activeSnap.trades[0].profit, 1.9);
+      assert.equal(activeSnap.sessionState.wins, 1);
+      assert.equal(JSON.stringify(activeSnap).includes(tokenSecret), false);
+
+      const disconnected = engine.disconnect({ clearToken: true, accountMode: 'DEMO' });
+      assert.equal(disconnected.account.authorized, false);
+      assert.equal(vault.loadToken('DEMO'), '');
+    } finally {
+      globalThis.fetch = origFetch;
+      engine.destroy();
+    }
+  });
+});
+
 
 

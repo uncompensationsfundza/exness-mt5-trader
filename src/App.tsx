@@ -94,12 +94,16 @@ import {
   fetchDerivEngineStatus,
   fetchDerivTickHistory,
   fetchDerivVolatilityAssets,
+  getActiveDerivTransportMode,
+  isLocalBackendAvailable,
   pushDerivConfigToServer,
   requestDerivProposal,
   resetDerivBotEngine,
   sellDerivContract,
+  setLocalDerivTransportPreference,
   startDerivBotEngine,
   stopDerivBotEngine,
+  subscribeBrowserDerivSnapshot,
   subscribeDerivTicks,
   syncDerivEngine,
   verifyDerivContractAvailability,
@@ -122,6 +126,7 @@ import {
   DerivSessionState,
   DerivTickPoint,
   DerivTradeEntry,
+  DerivTransportMode,
   DerivVolatilityAsset,
 } from './types/deriv';
 import {
@@ -346,6 +351,10 @@ export function App() {
   const [derivLogs, setDerivLogs] = useState<DerivLogEntry[]>([]);
   const [derivActionError, setDerivActionError] = useState<string | null>(null);
   const [derivActionBusy, setDerivActionBusy] = useState<boolean>(false);
+  const [derivLocalBackend] = useState<boolean>(() => isLocalBackendAvailable());
+  const [derivTransportMode, setDerivTransportMode] = useState<DerivTransportMode>(() =>
+    getActiveDerivTransportMode()
+  );
   const [chartFeedMode, setChartFeedMode] = useState<'MT5' | 'DERIV'>('MT5');
 
   const [pivotTrendCandles, setPivotTrendCandles] = useState<Record<string, Candle[]>>({});
@@ -635,6 +644,35 @@ export function App() {
     [applyDerivSnapshot]
   );
 
+  const handleChangeDerivTransportMode = useCallback(
+    async (nextMode: DerivTransportMode) => {
+      if (!derivLocalBackend) return;
+      setDerivActionBusy(true);
+      derivErrorSourceRef.current = null;
+      setDerivActionError(null);
+      try {
+        try {
+          await disconnectDerivAccount({
+            clearToken: false,
+            accountMode: derivBotConfigRef.current.accountMode,
+          });
+        } catch {
+          // ignore if disconnected
+        }
+        const active = setLocalDerivTransportPreference(nextMode);
+        setDerivTransportMode(active);
+        const snap = await fetchDerivEngineStatus();
+        applyDerivSnapshot(snap, true);
+      } catch (err) {
+        derivErrorSourceRef.current = 'client';
+        setDerivActionError(err instanceof Error ? err.message : 'Unable to switch Deriv transport');
+      } finally {
+        setDerivActionBusy(false);
+      }
+    },
+    [applyDerivSnapshot, derivLocalBackend]
+  );
+
   const handleDisconnectDerivAccount = useCallback(
     async (clearToken = false) => {
       setDerivActionBusy(true);
@@ -752,9 +790,15 @@ export function App() {
     }
   }, [applyDerivSnapshot]);
 
-  // Poll live Deriv engine state from server (authenticated balance, open contracts, profit_table settlements)
+  // Subscribe to browser-direct Deriv engine or poll local Windows backend engine
   useEffect(() => {
     void refreshDerivStatus();
+    if (derivTransportMode === 'BROWSER_DIRECT') {
+      const unsubscribe = subscribeBrowserDerivSnapshot((snap) => {
+        applyDerivSnapshot(snap, false);
+      });
+      return unsubscribe;
+    }
     const intervalMs =
       derivRunning || derivOpenContracts.length > 0 || derivPendingRecovery
         ? 1000
@@ -766,10 +810,12 @@ export function App() {
     }, intervalMs);
     return () => clearInterval(timer);
   }, [
+    applyDerivSnapshot,
     derivAccount.authorized,
     derivOpenContracts.length,
     derivPendingRecovery,
     derivRunning,
+    derivTransportMode,
     refreshDerivStatus,
   ]);
 
@@ -3001,6 +3047,9 @@ export function App() {
                   setChartFeedMode('DERIV');
                   setActiveTab('chart');
                 }}
+                transportMode={derivTransportMode}
+                isLocalBackend={derivLocalBackend}
+                onChangeTransportMode={handleChangeDerivTransportMode}
               />
             )}
 

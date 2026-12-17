@@ -7,11 +7,14 @@ import {
   DerivProposalQuote,
   DerivTickPoint,
   DerivTradeType,
+  DerivTransportMode,
   DerivVolatilityAsset,
 } from '../types/deriv';
-import { getApiUrl } from './apiConfig';
-
-const DEFAULT_DERIV_WS_BASE = 'wss://ws.derivws.com/websockets/v3';
+import { getApiUrl, isLocalDesktopBackend } from './apiConfig';
+import {
+  DerivTradingEngineCore,
+  DerivTradingEngineCoreOptions,
+} from './derivEngineCore';
 
 export const FALLBACK_VOLATILITY_INDEX_ASSETS: DerivVolatilityAsset[] = [
   {
@@ -366,18 +369,12 @@ function defaultSocketFactory(url: string): DerivSocketLike {
   return new WebSocket(url) as unknown as DerivSocketLike;
 }
 
-export async function sendDerivRpcRequest<T = any>(
+async function sendSingleDerivRpcRequest<T = any>(
   payload: Record<string, unknown>,
-  options: {
-    appId?: string;
-    timeoutMs?: number;
-    socketFactory?: DerivSocketFactory;
-  } = {}
+  wsUrl: string,
+  timeoutMs: number,
+  factory: DerivSocketFactory
 ): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? 8000;
-  const factory = options.socketFactory ?? defaultSocketFactory;
-  const wsUrl = getDerivWebSocketUrl(options.appId);
-
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     let ws: DerivSocketLike;
@@ -463,11 +460,35 @@ export async function sendDerivRpcRequest<T = any>(
     ws.addEventListener('error', onError);
     ws.addEventListener('close', onClose);
 
-    // Handle pre-opened mock sockets in tests where readyState === 1 immediately
     if (ws.readyState === 1) {
       onOpen();
     }
   });
+}
+
+export async function sendDerivRpcRequest<T = any>(
+  payload: Record<string, unknown>,
+  options: {
+    appId?: string;
+    timeoutMs?: number;
+    socketFactory?: DerivSocketFactory;
+  } = {}
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 8000;
+  const factory = options.socketFactory ?? defaultSocketFactory;
+  const candidates = options.socketFactory
+    ? [getDerivWebSocketUrl(options.appId)]
+    : getDerivWebSocketCandidates(options.appId, 'DEMO');
+
+  let lastError: Error = new Error('Unable to connect to Deriv WebSocket API');
+  for (const wsUrl of candidates) {
+    try {
+      return await sendSingleDerivRpcRequest<T>(payload, wsUrl, timeoutMs, factory);
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  throw lastError;
 }
 
 export async function fetchDerivVolatilityAssets(options: {
@@ -813,7 +834,51 @@ async function derivApiJson<T>(path: string, init?: RequestInit): Promise<T> {
   return json;
 }
 
+let browserEngineSingleton: DerivTradingEngineCore | null = null;
+let localBackendTransportPreference: DerivTransportMode = 'LOCAL_BACKEND';
+
+export function getBrowserDerivEngine(
+  options?: DerivTradingEngineCoreOptions
+): DerivTradingEngineCore {
+  if (!browserEngineSingleton) {
+    browserEngineSingleton = new DerivTradingEngineCore({
+      transportMode: 'BROWSER_DIRECT',
+      ...options,
+    });
+  }
+  return browserEngineSingleton;
+}
+
+export function isLocalBackendAvailable(): boolean {
+  return isLocalDesktopBackend();
+}
+
+export function getActiveDerivTransportMode(): DerivTransportMode {
+  if (!isLocalDesktopBackend()) {
+    return 'BROWSER_DIRECT';
+  }
+  return localBackendTransportPreference;
+}
+
+export function setLocalDerivTransportPreference(mode: DerivTransportMode): DerivTransportMode {
+  if (!isLocalDesktopBackend()) {
+    localBackendTransportPreference = 'BROWSER_DIRECT';
+    return 'BROWSER_DIRECT';
+  }
+  localBackendTransportPreference = mode;
+  return localBackendTransportPreference;
+}
+
+export function subscribeBrowserDerivSnapshot(
+  listener: (snapshot: DerivEngineSnapshot) => void
+): () => void {
+  return getBrowserDerivEngine().subscribe(listener);
+}
+
 export async function fetchDerivEngineStatus(): Promise<DerivEngineSnapshot> {
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    return getBrowserDerivEngine().getSnapshot();
+  }
   const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
     '/api/deriv/status',
     { method: 'GET' }
@@ -828,6 +893,9 @@ export async function connectDerivAccount(params: {
   useStoredToken?: boolean;
   realConfirmed?: boolean;
 }): Promise<DerivEngineSnapshot> {
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    return getBrowserDerivEngine().connect(params);
+  }
   const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
     '/api/deriv/connect',
     {
@@ -838,10 +906,15 @@ export async function connectDerivAccount(params: {
   return res.snapshot;
 }
 
-export async function disconnectDerivAccount(params: {
-  clearToken?: boolean;
-  accountMode?: DerivAccountMode;
-} = {}): Promise<DerivEngineSnapshot> {
+export async function disconnectDerivAccount(
+  params: {
+    clearToken?: boolean;
+    accountMode?: DerivAccountMode;
+  } = {}
+): Promise<DerivEngineSnapshot> {
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    return getBrowserDerivEngine().disconnect(params);
+  }
   const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
     '/api/deriv/disconnect',
     {
@@ -856,6 +929,11 @@ export async function pushDerivConfigToServer(
   config: DerivBotConfig
 ): Promise<DerivEngineSnapshot> {
   const safeConfig: DerivBotConfig = { ...config, apiToken: '' };
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    const engine = getBrowserDerivEngine();
+    engine.updateConfig(safeConfig);
+    return engine.getSnapshot();
+  }
   const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
     '/api/deriv/config',
     {
@@ -870,6 +948,11 @@ export async function requestDerivProposal(
   config: DerivBotConfig
 ): Promise<{ quote: DerivProposalQuote; snapshot: DerivEngineSnapshot }> {
   const safeConfig: DerivBotConfig = { ...config, apiToken: '' };
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    const engine = getBrowserDerivEngine();
+    const quote = await engine.requestProposal(safeConfig);
+    return { quote, snapshot: engine.getSnapshot() };
+  }
   return derivApiJson<{ ok: true; quote: DerivProposalQuote; snapshot: DerivEngineSnapshot }>(
     '/api/deriv/proposal',
     {
@@ -883,6 +966,9 @@ export async function startDerivBotEngine(
   config: DerivBotConfig
 ): Promise<DerivEngineSnapshot> {
   const safeConfig: DerivBotConfig = { ...config, apiToken: '' };
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    return getBrowserDerivEngine().startBot(safeConfig);
+  }
   const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
     '/api/deriv/bot/start',
     {
@@ -894,6 +980,9 @@ export async function startDerivBotEngine(
 }
 
 export async function stopDerivBotEngine(reason = 'Stopped by user'): Promise<DerivEngineSnapshot> {
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    return getBrowserDerivEngine().stopBot(reason);
+  }
   const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
     '/api/deriv/bot/stop',
     {
@@ -905,6 +994,9 @@ export async function stopDerivBotEngine(reason = 'Stopped by user'): Promise<De
 }
 
 export async function resetDerivBotEngine(): Promise<DerivEngineSnapshot> {
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    return getBrowserDerivEngine().resetSession();
+  }
   const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
     '/api/deriv/bot/reset',
     {
@@ -922,6 +1014,11 @@ export async function sellDerivContract(contractId: number): Promise<{
   message: string;
   snapshot: DerivEngineSnapshot;
 }> {
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    const engine = getBrowserDerivEngine();
+    const res = await engine.sellContract(contractId);
+    return { ...res, snapshot: engine.getSnapshot() };
+  }
   return derivApiJson('/api/deriv/contract/sell', {
     method: 'POST',
     body: JSON.stringify({ contractId }),
@@ -929,6 +1026,9 @@ export async function sellDerivContract(contractId: number): Promise<{
 }
 
 export async function syncDerivEngine(): Promise<DerivEngineSnapshot> {
+  if (getActiveDerivTransportMode() === 'BROWSER_DIRECT') {
+    return getBrowserDerivEngine().syncAll();
+  }
   const res = await derivApiJson<{ ok: true; snapshot: DerivEngineSnapshot }>(
     '/api/deriv/sync',
     {

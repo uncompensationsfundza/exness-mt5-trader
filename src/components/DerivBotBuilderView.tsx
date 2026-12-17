@@ -27,6 +27,7 @@ import {
   DerivBotConfig,
   DerivContractCheckResult,
   DerivDurationUnit,
+  DerivErrorCategory,
   DerivExecutionPhase,
   DerivGrowthRate,
   DerivLogEntry,
@@ -39,6 +40,7 @@ import {
   DerivTickPoint,
   DerivTradeEntry,
   DerivTradeType,
+  DerivTransportMode,
   DerivVolatilityAsset,
 } from '../types/deriv';
 import {
@@ -55,6 +57,7 @@ import {
   validateDerivBotConfig,
 } from '../services/derivStrategies';
 import { canStartDerivExecution } from '../services/derivApiClient';
+import { classifyDerivError } from '../services/derivEngineCore';
 
 interface DerivBotBuilderViewProps {
   config: DerivBotConfig;
@@ -93,6 +96,9 @@ interface DerivBotBuilderViewProps {
   onStop: () => void;
   onResetSession: () => void;
   onOpenChart?: () => void;
+  transportMode?: DerivTransportMode;
+  isLocalBackend?: boolean;
+  onChangeTransportMode?: (mode: DerivTransportMode) => Promise<void> | void;
 }
 
 interface NumberStepperCardProps {
@@ -247,7 +253,12 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
   onStop,
   onResetSession,
   onOpenChart,
+  transportMode,
+  isLocalBackend = false,
+  onChangeTransportMode,
 }) => {
+  const effectiveTransportMode: DerivTransportMode =
+    transportMode ?? account.transportMode ?? 'BROWSER_DIRECT';
   const [builderStep, setBuilderStep] = useState<1 | 2>(2);
   const [assetDropdownOpen, setAssetDropdownOpen] = useState(false);
   const [assetQuery, setAssetQuery] = useState('');
@@ -532,14 +543,50 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
                     ? `${account.connectionStatus} · ${account.isVirtual ? 'DEMO' : 'REAL'} · ${account.loginid}`
                     : account.connectionStatus}
                 </span>
+                <span
+                  className={`text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                    effectiveTransportMode === 'LOCAL_BACKEND'
+                      ? 'bg-indigo-950/60 border-indigo-500/40 text-indigo-200'
+                      : 'bg-sky-950/60 border-sky-500/40 text-sky-200'
+                  }`}
+                >
+                  {effectiveTransportMode === 'LOCAL_BACKEND'
+                    ? 'Local Windows Backend (DPAPI Vault)'
+                    : 'Direct Browser WS (Your PC IP · No Cloud Proxy)'}
+                </span>
+                {isLocalBackend && onChangeTransportMode && (
+                  <button
+                    type="button"
+                    disabled={isRunning || connecting || actionBusy}
+                    onClick={() =>
+                      void onChangeTransportMode(
+                        effectiveTransportMode === 'LOCAL_BACKEND'
+                          ? 'BROWSER_DIRECT'
+                          : 'LOCAL_BACKEND'
+                      )
+                    }
+                    className="text-[10px] font-semibold px-2 py-0.5 rounded border border-[#2c3c56] bg-[#162030] hover:bg-[#1e2c42] text-slate-300 cursor-pointer disabled:opacity-40"
+                    title="Switch between the local Windows backend engine and direct browser WebSocket mode"
+                  >
+                    {effectiveTransportMode === 'LOCAL_BACKEND'
+                      ? 'Switch to Direct Browser WS'
+                      : 'Switch to Local Backend'}
+                  </button>
+                )}
               </div>
               <p className="text-[11px] text-slate-400 mt-0.5">
                 {account.authorized
-                  ? `Authenticated WebSocket session active · Tokens stored encrypted on server (${
-                      hasSavedTokenForMode ? maskedTokenForMode : 'session'
-                    })`
+                  ? effectiveTransportMode === 'BROWSER_DIRECT'
+                    ? `Direct browser WebSocket active from your PC · Token held in memory only for this session (${
+                        hasSavedTokenForMode ? maskedTokenForMode : 'RAM'
+                      }; never saved in localStorage, settings, or cloud proxy)`
+                    : `Authenticated WebSocket session active via local Windows backend · Tokens stored encrypted on your PC (${
+                        hasSavedTokenForMode ? maskedTokenForMode : 'vault'
+                      })`
                   : account.connectionStatus === 'CONNECTING'
-                  ? `Opening secure WebSocket transport to Deriv (App ID ${account.appId || config.appId || '1089'})...`
+                  ? `Opening direct ${
+                      effectiveTransportMode === 'BROWSER_DIRECT' ? 'browser' : 'local backend'
+                    } WebSocket transport to Deriv (App ID ${account.appId || config.appId || '1089'})...`
                   : account.connectionStatus === 'CONNECTED'
                   ? 'WebSocket transport open; preparing Deriv authorization...'
                   : account.connectionStatus === 'AUTHENTICATING'
@@ -547,10 +594,14 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
                   : account.connectionStatus === 'RECONNECTING'
                   ? 'Connection interrupted; re-establishing Deriv WebSocket with backoff...'
                   : account.connectionStatus === 'ERROR'
-                  ? 'Deriv connection reported an error. Review details below before retrying.'
+                  ? 'Deriv connection reported an error. Review diagnostic category & details below before retrying.'
+                  : effectiveTransportMode === 'BROWSER_DIRECT'
+                  ? `Connects directly from your browser to Deriv WebSockets (bypasses AI Studio cloud proxy). Your ${
+                      config.accountMode === 'DEMO' ? 'Demo (VRTC)' : 'Real'
+                    } token stays in RAM only for this tab; use the Windows desktop app for encrypted DPAPI token storage.`
                   : `Connect a Deriv ${
                       config.accountMode === 'DEMO' ? 'Demo (VRTC)' : 'Real'
-                    } API token with Read & Trade scopes.`}
+                    } API token with Read & Trade scopes (encrypted via Windows DPAPI).`}
               </p>
             </div>
           </div>
@@ -662,12 +713,29 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
           </div>
         </div>
 
-        {(actionError || account.lastError) && (
-          <div className="rounded-lg bg-rose-950/50 border border-rose-500/40 px-3 py-2 text-xs text-rose-200 flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-            <span>{actionError || account.lastError}</span>
-          </div>
-        )}
+        {(actionError || account.lastError) &&
+          (() => {
+            const errorText = actionError || account.lastError || '';
+            const category: DerivErrorCategory =
+              account.lastErrorCategory ?? classifyDerivError(errorText) ?? 'UNKNOWN';
+            const categoryLabel =
+              category === 'AUTH'
+                ? 'Authentication'
+                : category === 'WEBSOCKET'
+                ? 'WebSocket Connectivity'
+                : category === 'GATEWAY'
+                ? 'Deriv Gateway'
+                : 'Connection Diagnostic';
+            return (
+              <div className="rounded-lg bg-rose-950/50 border border-rose-500/40 px-3 py-2.5 text-xs text-rose-200 flex flex-wrap items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-rose-900/70 border border-rose-400/40 text-rose-100 shrink-0">
+                  {categoryLabel}
+                </span>
+                <span className="flex-1 leading-relaxed">{errorText}</span>
+              </div>
+            );
+          })()}
       </div>
 
       {/* Step 1/2 View (Accessed via Back button) */}

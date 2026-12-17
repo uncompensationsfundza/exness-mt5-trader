@@ -53,3 +53,35 @@ export function getApiUrl(path: string): string {
   }
   return cleanPath;
 }
+
+export function isLocalDesktopBackend(locationOverride?: {
+  hostname?: string;
+  protocol?: string;
+}): boolean {
+  if (getRemoteServerUrl()) {
+    return true;
+  }
+  if (!locationOverride && isCapacitorNative()) {
+    return false;
+  }
+  const hostname =
+    locationOverride?.hostname ??
+    (typeof window !== 'undefined' ? window.location.hostname : '');
+  const cleanHost = String(hostname || '').trim().toLowerCase();
+  if (!cleanHost) return false;
+
+  if (
+    cleanHost === 'localhost' ||
+    cleanHost === '127.0.0.1' ||
+    cleanHost === '[::1]' ||
+    cleanHost === '::1'
+  ) {
+    return true;
+  }
+  if (/^10\.\d+\.\d+\.\d+$/.test(cleanHost)) return true;
+  if (/^192\.168\.\d+\.\d+$/.test(cleanHost)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(cleanHost)) return true;
+
+  return false;
+}
+

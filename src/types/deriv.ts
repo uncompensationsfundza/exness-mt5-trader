@@ -148,6 +148,10 @@ export interface DerivSessionState {
   stoppedReason: 'PROFIT_THRESHOLD' | 'LOSS_THRESHOLD' | null;
 }
 
+export type DerivTransportMode = 'LOCAL_BACKEND' | 'BROWSER_DIRECT';
+
+export type DerivErrorCategory = 'AUTH' | 'WEBSOCKET' | 'GATEWAY' | 'UNKNOWN';
+
 export interface DerivAccountInfo {
   connected: boolean;
   authorized: boolean;
@@ -164,6 +168,8 @@ export interface DerivAccountInfo {
   maskedRealToken?: string;
   lastBalanceUpdate?: number;
   lastError?: string | null;
+  lastErrorCategory?: DerivErrorCategory | null;
+  transportMode?: DerivTransportMode;
 }
 
 export interface DerivProposalQuote {
