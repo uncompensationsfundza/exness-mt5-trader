@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import NodeWebSocket from 'ws';
 import {
   DerivAccountInfo,
   DerivAccountMode,
@@ -30,6 +31,7 @@ import {
 import {
   evaluateContractsForResponse,
   FALLBACK_VOLATILITY_INDEX_ASSETS,
+  getDerivWebSocketCandidates,
   getDerivWebSocketUrl,
   normalizeVolatilityAssets,
 } from '../services/derivApiClient';
@@ -90,16 +92,174 @@ interface PersistedDerivRuntime {
   pendingBuy?: PendingBuyRecord | null;
 }
 
-function defaultEngineSocketFactory(url: string): DerivEngineSocket {
-  if (typeof WebSocket === 'undefined') {
-    throw new Error('Global WebSocket API is not available in this Node.js runtime');
+function formatWsTransportError(err: NodeJS.ErrnoException): string {
+  const code = err.code ? String(err.code) : '';
+  const msg = String(err.message || 'WebSocket transport error').trim();
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return `[${code}] DNS lookup failed for Deriv WebSocket host (${msg}). Check internet connection or DNS settings.`;
   }
-  return new WebSocket(url) as unknown as DerivEngineSocket;
+  if (code === 'ECONNREFUSED') {
+    return `[ECONNREFUSED] Connection refused by Deriv endpoint or local proxy (${msg}). Check firewall or proxy settings.`;
+  }
+  if (code === 'ETIMEDOUT' || code === 'ESOCKETTIMEDOUT') {
+    return `[${code}] Timed out establishing TLS/WebSocket connection to Deriv on port 443. Check firewall or network connectivity.`;
+  }
+  if (code === 'ECONNRESET' || code === 'EPIPE') {
+    return `[${code}] Connection reset by peer during WebSocket handshake or stream (${msg}).`;
+  }
+  if (
+    code === 'CERT_HAS_EXPIRED' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+    code === 'ERR_TLS_CERT_ALTNAME_INVALID'
+  ) {
+    return `[${code}] TLS certificate verification failed (${msg}). Verify system date/time and corporate SSL proxy settings.`;
+  }
+  return code ? `[${code}] ${msg}` : msg;
+}
+
+function formatUnexpectedHttpResponse(
+  statusCode: number,
+  statusMessage: string,
+  cfRay: string,
+  bodySnippet: string
+): string {
+  const cleanBody = bodySnippet.replace(/\s+/g, ' ').trim();
+  if (statusCode === 520) {
+    return `[HTTP 520] Deriv WebSocket gateway returned Cloudflare 520 (origin rejected or dropped the WebSocket upgrade${
+      cfRay ? `, CF-Ray ${cfRay}` : ''
+    }). This often happens from restricted cloud/datacenter regions or during temporary Deriv gateway issues; run on your Windows PC for a direct connection.`;
+  }
+  if (statusCode === 403) {
+    return `[HTTP 403] Deriv/Cloudflare denied the WebSocket upgrade${
+      cfRay ? ` (CF-Ray ${cfRay})` : ''
+    }. Check VPN, firewall, or regional access restrictions.`;
+  }
+  if (statusCode === 429) {
+    return `[HTTP 429] Deriv WebSocket rate limit exceeded (${cleanBody || 'Too Many Requests'}). Wait briefly before reconnecting.`;
+  }
+  return `[HTTP ${statusCode}] Deriv WebSocket handshake failed (${
+    statusMessage || cleanBody || 'unexpected non-101 response'
+  }${cfRay ? `, CF-Ray ${cfRay}` : ''}).`;
+}
+
+function defaultEngineSocketFactory(url: string): DerivEngineSocket {
+  const raw = new NodeWebSocket(url, { handshakeTimeout: 10000 });
+  const listenerMap = new Map<string, Set<(event: any) => void>>();
+  let detailedError: string | null = null;
+  let errorEmitted = false;
+
+  const dispatch = (type: string, event: any) => {
+    for (const listener of listenerMap.get(type) ?? []) {
+      try {
+        listener(event);
+      } catch {
+        // ignore listener exceptions
+      }
+    }
+  };
+
+  raw.on('open', () => {
+    dispatch('open', {});
+  });
+
+  raw.on('message', (data: NodeWebSocket.RawData) => {
+    let text = '';
+    if (typeof data === 'string') {
+      text = data;
+    } else if (Buffer.isBuffer(data)) {
+      text = data.toString('utf8');
+    } else if (Array.isArray(data)) {
+      text = Buffer.concat(data).toString('utf8');
+    } else if (data instanceof ArrayBuffer) {
+      text = Buffer.from(data).toString('utf8');
+    } else {
+      text = String(data ?? '');
+    }
+    dispatch('message', { data: text });
+  });
+
+  raw.on('unexpected-response', (req, res) => {
+    const statusCode = res.statusCode ?? 0;
+    const statusMessage = res.statusMessage || '';
+    const cfRay = String(res.headers?.['cf-ray'] || '');
+    const chunks: Buffer[] = [];
+    let totalLen = 0;
+
+    const finalizeHttpError = () => {
+      if (errorEmitted) return;
+      errorEmitted = true;
+      const body = Buffer.concat(chunks).toString('utf8').slice(0, 256);
+      detailedError = formatUnexpectedHttpResponse(statusCode, statusMessage, cfRay, body);
+      dispatch('error', { message: detailedError, error: new Error(detailedError) });
+      try {
+        req.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    res.on('data', (chunk: Buffer) => {
+      if (totalLen < 256) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        totalLen += chunk.length;
+      }
+    });
+    res.on('end', finalizeHttpError);
+    res.on('error', finalizeHttpError);
+    setTimeout(finalizeHttpError, 400).unref();
+  });
+
+  raw.on('error', (err: NodeJS.ErrnoException) => {
+    if (errorEmitted) return;
+    errorEmitted = true;
+    const formatted = detailedError || formatWsTransportError(err);
+    detailedError = formatted;
+    dispatch('error', { message: formatted, error: err });
+  });
+
+  raw.on('close', (code: number, reason: Buffer) => {
+    const reasonText = Buffer.isBuffer(reason) ? reason.toString('utf8') : String(reason || '');
+    dispatch('close', { code, reason: reasonText, errorMessage: detailedError });
+  });
+
+  return {
+    get readyState() {
+      return raw.readyState;
+    },
+    send(data: string) {
+      raw.send(data);
+    },
+    close() {
+      try {
+        if (raw.readyState === NodeWebSocket.CONNECTING) {
+          raw.terminate();
+        } else if (
+          raw.readyState === NodeWebSocket.OPEN ||
+          raw.readyState === NodeWebSocket.CLOSING
+        ) {
+          raw.close();
+        }
+      } catch {
+        // ignore close failures
+      }
+    },
+    addEventListener(type: string, listener: (event: any) => void) {
+      if (!listenerMap.has(type)) listenerMap.set(type, new Set());
+      listenerMap.get(type)!.add(listener);
+    },
+    removeEventListener(type: string, listener: (event: any) => void) {
+      listenerMap.get(type)?.delete(listener);
+    },
+  };
 }
 
 export class DerivTradingEngine {
   private socketFactory: DerivEngineSocketFactory;
   private ws: DerivEngineSocket | null = null;
+  private activeSocketCleanup: (() => void) | null = null;
+  private connectionGeneration = 0;
+  private isReconnecting = false;
   private nextReqId = 1;
   private pendingRpc = new Map<number, PendingRpc>();
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -350,6 +510,14 @@ export class DerivTradingEngine {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this.activeSocketCleanup) {
+      try {
+        this.activeSocketCleanup();
+      } catch {
+        // ignore listener cleanup errors
+      }
+      this.activeSocketCleanup = null;
+    }
     const current = this.ws;
     this.ws = null;
     if (current) {
@@ -364,12 +532,22 @@ export class DerivTradingEngine {
     this.openContractSubIds.clear();
   }
 
-  private async openSocket(appId: string): Promise<void> {
+  private extractSocketErrorDetail(event: any, fallback: string): string {
+    const raw =
+      (typeof event?.message === 'string' && event.message) ||
+      (typeof event?.error?.message === 'string' && event.error.message) ||
+      (typeof event?.errorMessage === 'string' && event.errorMessage) ||
+      (typeof event === 'string' && event) ||
+      '';
+    const clean = this.sanitizeMessage(raw.trim());
+    return clean || fallback;
+  }
+
+  private async openSingleSocket(url: string, gen: number): Promise<void> {
+    if (gen !== this.connectionGeneration || this.destroyed) {
+      throw new Error('Deriv connection superseded by a newer request');
+    }
     this.closeSocketOnly();
-    const url = getDerivWebSocketUrl(appId);
-    this.account.connectionStatus =
-      this.reconnectAttempt > 0 ? 'RECONNECTING' : 'CONNECTING';
-    this.emitSnapshot();
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -386,11 +564,14 @@ export class DerivTradingEngine {
       const openTimeout = setTimeout(() => {
         if (settled) return;
         settled = true;
-        this.closeSocketOnly();
-        reject(new Error('Timed out connecting to Deriv WebSocket API'));
+        if (this.ws === ws) {
+          this.closeSocketOnly();
+        }
+        reject(new Error(`[ETIMEDOUT] Timed out connecting to Deriv WebSocket endpoint (${url.split('?')[0]})`));
       }, 10000);
 
       const onOpen = () => {
+        if (this.ws !== ws || gen !== this.connectionGeneration) return;
         if (!settled) {
           settled = true;
           clearTimeout(openTimeout);
@@ -404,11 +585,16 @@ export class DerivTradingEngine {
       };
 
       const onMessage = (event: any) => {
+        if (this.ws !== ws || gen !== this.connectionGeneration) return;
         this.handleSocketMessage(event);
       };
 
-      const onError = () => {
-        const msg = 'Deriv WebSocket transport error';
+      const onError = (event: any) => {
+        if (this.ws !== ws || gen !== this.connectionGeneration) return;
+        const msg = this.extractSocketErrorDetail(
+          event,
+          'Deriv WebSocket transport error (check network connectivity, firewall, or Deriv endpoint status)'
+        );
         if (!settled) {
           settled = true;
           clearTimeout(openTimeout);
@@ -419,8 +605,20 @@ export class DerivTradingEngine {
         }
       };
 
-      const onClose = () => {
-        const msg = 'Deriv WebSocket connection closed';
+      const onClose = (event: any) => {
+        if (this.ws !== ws || gen !== this.connectionGeneration) return;
+        const code = typeof event?.code === 'number' ? event.code : undefined;
+        const reasonText =
+          typeof event?.reason === 'string' && event.reason.trim() ? event.reason.trim() : '';
+        const priorError =
+          typeof event?.errorMessage === 'string' && event.errorMessage.trim()
+            ? event.errorMessage.trim()
+            : '';
+        const msg =
+          priorError ||
+          `Deriv WebSocket connection closed${
+            code ? ` (code ${code}${reasonText ? `: ${reasonText}` : ''})` : ''
+          }`;
         if (!settled) {
           settled = true;
           clearTimeout(openTimeout);
@@ -429,6 +627,13 @@ export class DerivTradingEngine {
         } else {
           this.handleUnexpectedDisconnect(msg);
         }
+      };
+
+      this.activeSocketCleanup = () => {
+        ws.removeEventListener('open', onOpen);
+        ws.removeEventListener('message', onMessage);
+        ws.removeEventListener('error', onError);
+        ws.removeEventListener('close', onClose);
       };
 
       ws.addEventListener('open', onOpen);
@@ -440,6 +645,42 @@ export class DerivTradingEngine {
         onOpen();
       }
     });
+  }
+
+  private async openSocket(
+    appId: string,
+    mode: DerivAccountMode = this.account.accountMode,
+    gen: number = this.connectionGeneration
+  ): Promise<void> {
+    const candidates = getDerivWebSocketCandidates(appId, mode);
+    this.account.connected = false;
+    this.account.authorized = false;
+    this.account.connectionStatus = this.reconnectAttempt > 0 ? 'RECONNECTING' : 'CONNECTING';
+    this.emitSnapshot();
+
+    let lastError: Error = new Error('Unable to connect to Deriv WebSocket API');
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (gen !== this.connectionGeneration || this.destroyed) {
+        throw new Error('Deriv connection superseded by a newer request');
+      }
+      const url = candidates[i];
+      try {
+        await this.openSingleSocket(url, gen);
+        return;
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (lastError.message.includes('superseded') || gen !== this.connectionGeneration) {
+          throw lastError;
+        }
+        if (i < candidates.length - 1) {
+          this.appendLog(
+            `Primary Deriv endpoint failed (${lastError.message}); trying backup endpoint...`,
+            'WARN'
+          );
+        }
+      }
+    }
+    throw lastError;
   }
 
   private startPingLoop(): void {
@@ -482,7 +723,7 @@ export class DerivTradingEngine {
     this.account.lastError = reason;
     this.emitSnapshot();
 
-    const delayMs = Math.min(15000, 1000 * Math.pow(2, this.reconnectAttempt));
+    const delayMs = Math.min(30000, 1000 * Math.pow(2, Math.min(5, this.reconnectAttempt)));
     this.reconnectAttempt += 1;
     this.appendLog(
       `Deriv WebSocket disconnected (${reason}). Reconnecting in ${(delayMs / 1000).toFixed(0)}s...`,
@@ -491,19 +732,24 @@ export class DerivTradingEngine {
 
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       void this.reconnectAndRecover();
     }, delayMs);
   }
 
   private async reconnectAndRecover(): Promise<void> {
-    if (this.manualDisconnect || this.destroyed || !this.activeToken) return;
+    if (this.isReconnecting || this.manualDisconnect || this.destroyed || !this.activeToken) return;
+    this.isReconnecting = true;
+    const gen = this.connectionGeneration;
     try {
-      await this.openSocket(this.activeConfig.appId);
+      await this.openSocket(this.activeConfig.appId, this.account.accountMode, gen);
+      if (gen !== this.connectionGeneration || this.manualDisconnect || this.destroyed) return;
       await this.authorizeSession(
         this.activeToken,
         this.account.accountMode,
         this.activeConfig.realConfirmed
       );
+      if (gen !== this.connectionGeneration || this.manualDisconnect || this.destroyed) return;
       await this.postAuthorizeSync();
       this.appendLog(
         `Reconnected and re-authorized Deriv ${this.account.accountMode} account (${this.account.loginid})`,
@@ -516,17 +762,37 @@ export class DerivTradingEngine {
         this.scheduleNextCycle(600);
       }
     } catch (err) {
+      if (gen !== this.connectionGeneration || this.manualDisconnect || this.destroyed) return;
       const msg = this.sanitizeMessage(err instanceof Error ? err.message : String(err));
+      const isPermanentAuthError =
+        /\[InvalidToken\]|\[InvalidAppID\]|\[ScopeError\]|\[AccountModeMismatch\]|lacks the "trade" permission scope/i.test(
+          msg
+        );
+      if (isPermanentAuthError) {
+        this.manualDisconnect = true;
+        this.activeToken = '';
+        this.closeSocketOnly();
+        this.account.connected = false;
+        this.account.authorized = false;
+        this.account.connectionStatus = 'ERROR';
+        this.account.lastError = msg;
+        this.lastError = msg;
+        this.appendLog(`Deriv auto-reconnect halted: ${msg}`, 'ERROR');
+        return;
+      }
       this.lastError = msg;
       this.account.lastError = msg;
       this.account.connectionStatus = 'RECONNECTING';
       this.emitSnapshot();
-      const delayMs = Math.min(15000, 1000 * Math.pow(2, Math.min(4, this.reconnectAttempt)));
+      const delayMs = Math.min(30000, 1000 * Math.pow(2, Math.min(5, this.reconnectAttempt)));
       this.reconnectAttempt += 1;
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
       this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
         void this.reconnectAndRecover();
       }, delayMs);
+    } finally {
+      this.isReconnecting = false;
     }
   }
 
@@ -615,6 +881,10 @@ export class DerivTradingEngine {
         const friendly =
           data.error.code === 'InvalidToken'
             ? `${codeTag}${rawText} Check that your Deriv Demo (VRTC) API token is valid and not revoked.`
+            : data.error.code === 'InvalidAppID'
+            ? `${codeTag}${rawText} Verify that Deriv App ID "${this.account.appId}" is registered and active.`
+            : data.error.code === 'AuthorizationRequired' || data.error.code === 'PermissionDenied'
+            ? `${codeTag}${rawText} Ensure your Deriv API token has Read and Trade scopes.`
             : `${codeTag}${rawText}`;
         const msg = this.sanitizeMessage(friendly);
         const err = new Error(msg) as Error & { code?: string };
@@ -634,6 +904,10 @@ export class DerivTradingEngine {
     if (expectedMode === 'REAL' && !realConfirmed) {
       throw new Error('Explicit user confirmation is required before authenticating a Real Deriv account.');
     }
+    this.account.authorized = false;
+    this.account.connectionStatus = 'AUTHENTICATING';
+    this.emitSnapshot();
+
     const res = await this.sendRpc<{
       authorize?: {
         loginid?: string;
@@ -646,12 +920,12 @@ export class DerivTradingEngine {
 
     const auth = res.authorize;
     if (!auth || !auth.loginid) {
-      throw new Error('Deriv authorization response did not return an account loginid.');
+      throw new Error('[AuthorizeError] Deriv authorization response did not return an account loginid.');
     }
 
     if (Array.isArray(auth.scopes) && !auth.scopes.includes('trade')) {
       throw new Error(
-        `Deriv token for ${auth.loginid} lacks the "trade" permission scope (scopes: ${
+        `[ScopeError] Deriv token for ${auth.loginid} lacks the "trade" permission scope (scopes: ${
           auth.scopes.join(', ') || 'none'
         }). Create a token with Read + Trade scopes in Deriv.`
       );
@@ -660,12 +934,12 @@ export class DerivTradingEngine {
     const isVirtual = Boolean(auth.is_virtual);
     if (expectedMode === 'DEMO' && !isVirtual) {
       throw new Error(
-        `Token belongs to Real account (${auth.loginid}). Demo mode requires a Deriv Virtual (VRTC) demo token.`
+        `[AccountModeMismatch] Token belongs to Real account (${auth.loginid}). Demo mode requires a Deriv Virtual (VRTC) demo token.`
       );
     }
     if (expectedMode === 'REAL' && isVirtual) {
       throw new Error(
-        `Token belongs to Demo account (${auth.loginid}). Real mode requires a non-virtual Real Deriv token.`
+        `[AccountModeMismatch] Token belongs to Demo account (${auth.loginid}). Real mode requires a non-virtual Real Deriv token.`
       );
     }
 
@@ -676,6 +950,7 @@ export class DerivTradingEngine {
     this.account.currency = String(auth.currency || 'USD');
     this.account.balance = typeof auth.balance === 'number' ? Number(auth.balance) : null;
     this.account.lastBalanceUpdate = Date.now();
+    this.account.connectionStatus = 'AUTHENTICATED';
     this.account.lastError = null;
     this.lastError = null;
     this.emitSnapshot();
@@ -710,13 +985,20 @@ export class DerivTradingEngine {
       );
     }
 
-    // Stop any running bot loop before switching accounts
+    // Stop any running bot loop or pending auto-reconnect before opening a fresh socket
     if (this.running) {
       this.stopBot('Switched Deriv account connection');
     }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
 
+    const gen = ++this.connectionGeneration;
+    this.reconnectAttempt = 0;
     this.manualDisconnect = true;
     this.closeSocketOnly();
+    this.rejectAllPendingRpc('Starting a new Deriv connection');
     this.openContracts.clear();
     this.activeProposal = null;
     this.activeConfig = {
@@ -726,15 +1008,25 @@ export class DerivTradingEngine {
       appId,
       apiToken: '',
     };
+    this.account.connected = false;
+    this.account.authorized = false;
+    this.account.connectionStatus = 'CONNECTING';
     this.account.accountMode = mode;
     this.account.appId = appId;
     this.account.lastError = null;
     this.lastError = null;
+    this.emitSnapshot();
 
     try {
-      await this.openSocket(appId);
+      await this.openSocket(appId, mode, gen);
+      if (gen !== this.connectionGeneration || this.destroyed) {
+        throw new Error('Deriv connection superseded by a newer request');
+      }
       await this.authorizeSession(tokenToUse, mode, realConfirmed);
-      // Only persist token encrypted AFTER authorize confirms account type matches DEMO vs REAL
+      if (gen !== this.connectionGeneration || this.destroyed) {
+        throw new Error('Deriv connection superseded by a newer request');
+      }
+      // Only persist token encrypted AFTER authorize confirms account type & scopes match
       saveDerivToken(mode, tokenToUse);
       this.activeToken = tokenToUse;
       this.manualDisconnect = false;
@@ -757,16 +1049,18 @@ export class DerivTradingEngine {
         err instanceof Error ? err.message : 'Unable to authorize Deriv account',
         [tokenToUse]
       );
-      this.manualDisconnect = true;
-      this.activeToken = '';
-      this.closeSocketOnly();
-      this.account.connected = false;
-      this.account.authorized = false;
-      this.account.connectionStatus = 'ERROR';
-      this.account.lastError = msg;
-      this.lastError = msg;
-      this.refreshTokenSummary();
-      this.appendLog(`Deriv connection failed: ${msg}`, 'ERROR');
+      if (gen === this.connectionGeneration) {
+        this.manualDisconnect = true;
+        this.activeToken = '';
+        this.closeSocketOnly();
+        this.account.connected = false;
+        this.account.authorized = false;
+        this.account.connectionStatus = 'ERROR';
+        this.account.lastError = msg;
+        this.lastError = msg;
+        this.refreshTokenSummary();
+        this.appendLog(`Deriv connection failed: ${msg}`, 'ERROR');
+      }
       throw new Error(msg);
     }
   }
@@ -775,6 +1069,7 @@ export class DerivTradingEngine {
     if (this.running) {
       this.stopBot('Disconnected Deriv session');
     }
+    this.connectionGeneration += 1;
     this.manualDisconnect = true;
     this.clearTimers();
     this.closeSocketOnly();
@@ -2211,6 +2506,7 @@ export class DerivTradingEngine {
 
   public destroy(): void {
     this.destroyed = true;
+    this.connectionGeneration += 1;
     this.manualDisconnect = true;
     this.clearTimers();
     this.closeSocketOnly();

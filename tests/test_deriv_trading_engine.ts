@@ -1066,3 +1066,401 @@ describe('DerivTradingEngine Lifecycle (Mocked Official Deriv WebSocket Response
   });
 });
 
+describe('Deriv WebSocket Transport Diagnostics, Stages, Fallback & Concurrency Guards', () => {
+  it('reports CONNECTING -> CONNECTED -> AUTHENTICATING -> AUTHENTICATED stages and falls back from HTTP 520 primary to backup host', async () => {
+    const tmpDir = makeTempDataDir();
+    const prevDir = process.env.EXNESS_DATA_DIR;
+    process.env.EXNESS_DATA_DIR = tmpDir;
+
+    const requestedUrls: string[] = [];
+    const observedStatuses: string[] = [];
+
+    const engine = new DerivTradingEngine({
+      socketFactory: (url) => {
+        requestedUrls.push(url);
+        if (url.includes('ws.derivws.com')) {
+          const failSock = new MockDerivSocket(() => undefined, false);
+          queueMicrotask(() => {
+            failSock.emit('error', {
+              message:
+                '[HTTP 520] Deriv WebSocket gateway returned Cloudflare 520 (CF-Ray abc123-LHR).',
+            });
+          });
+          return failSock;
+        }
+        return new MockDerivSocket((payload, s) => {
+          if (payload.authorize) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'authorize',
+              authorize: {
+                loginid: 'VRTC551100',
+                currency: 'USD',
+                balance: 8400,
+                is_virtual: 1,
+                scopes: ['read', 'trade'],
+              },
+            });
+          } else if (payload.balance) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'balance',
+              subscription: { id: 'bal-fb' },
+              balance: { balance: 8400, currency: 'USD', loginid: 'VRTC551100' },
+            });
+          } else if (payload.portfolio) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'portfolio',
+              portfolio: { contracts: [] },
+            });
+          } else if (payload.profit_table) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'profit_table',
+              profit_table: { transactions: [] },
+            });
+          } else if (payload.statement) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'statement',
+              statement: { transactions: [] },
+            });
+          } else if (payload.ticks) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'tick',
+              subscription: { id: 'tick-fb' },
+              tick: { symbol: payload.ticks, epoch: 1700005000, quote: 111.22 },
+            });
+          }
+        });
+      },
+    });
+
+    const unsub = engine.subscribe((snap) => {
+      const st = snap.account.connectionStatus;
+      if (observedStatuses[observedStatuses.length - 1] !== st) {
+        observedStatuses.push(st);
+      }
+    });
+
+    try {
+      const snap = await engine.connect({
+        accountMode: 'DEMO',
+        appId: '1089',
+        token: 'vrtc-fallback-secret-token',
+      });
+
+      assert.equal(requestedUrls.length, 2);
+      assert.equal(requestedUrls[0], 'wss://ws.derivws.com/websockets/v3?app_id=1089&l=EN&brand=deriv');
+      assert.equal(requestedUrls[1], 'wss://blue.derivws.com/websockets/v3?app_id=1089&l=EN&brand=deriv');
+      assert.equal(snap.account.connectionStatus, 'AUTHENTICATED');
+      assert.equal(snap.account.authorized, true);
+      assert.equal(snap.account.loginid, 'VRTC551100');
+
+      for (const stage of ['CONNECTING', 'CONNECTED', 'AUTHENTICATING', 'AUTHENTICATED']) {
+        assert.equal(observedStatuses.includes(stage), true, `Expected stage ${stage} in ${observedStatuses.join(' -> ')}`);
+      }
+      assert.ok(
+        observedStatuses.indexOf('CONNECTING') < observedStatuses.indexOf('CONNECTED') &&
+          observedStatuses.indexOf('CONNECTED') < observedStatuses.indexOf('AUTHENTICATING') &&
+          observedStatuses.indexOf('AUTHENTICATING') < observedStatuses.indexOf('AUTHENTICATED')
+      );
+
+      // Reconnecting from stored encrypted vault without passing token in payload
+      engine.disconnect();
+      const restored = await engine.connect({
+        accountMode: 'DEMO',
+        appId: '1089',
+        useStoredToken: true,
+      });
+      assert.equal(restored.account.connectionStatus, 'AUTHENTICATED');
+      assert.equal(JSON.stringify(restored.logs).includes('vrtc-fallback-secret-token'), false);
+    } finally {
+      unsub();
+      engine.destroy();
+      if (prevDir === undefined) delete process.env.EXNESS_DATA_DIR;
+      else process.env.EXNESS_DATA_DIR = prevDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('exposes exact transport and API error codes (HTTP 520, ECONNREFUSED, InvalidToken, InvalidAppID) instead of generic error text', async () => {
+    const tmpDir = makeTempDataDir();
+    const prevDir = process.env.EXNESS_DATA_DIR;
+    process.env.EXNESS_DATA_DIR = tmpDir;
+
+    let failMode: 'ECONNREFUSED' | 'INVALID_TOKEN' | 'INVALID_APP_ID' = 'ECONNREFUSED';
+
+    const engine = new DerivTradingEngine({
+      socketFactory: () => {
+        if (failMode === 'ECONNREFUSED') {
+          const sock = new MockDerivSocket(() => undefined, false);
+          queueMicrotask(() => {
+            sock.emit('error', {
+              message: '[ECONNREFUSED] Connection refused by Deriv endpoint or local proxy.',
+            });
+          });
+          return sock;
+        }
+        return new MockDerivSocket((payload, s) => {
+          if (payload.authorize && failMode === 'INVALID_TOKEN') {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'authorize',
+              error: { code: 'InvalidToken', message: 'The token is invalid.' },
+            });
+          } else if (payload.authorize && failMode === 'INVALID_APP_ID') {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'authorize',
+              error: { code: 'InvalidAppID', message: 'App ID 999999 is invalid.' },
+            });
+          }
+        });
+      },
+    });
+
+    try {
+      await assert.rejects(
+        () => engine.connect({ accountMode: 'DEMO', appId: '1089', token: 'bad-net-token' }),
+        /\[ECONNREFUSED\]/
+      );
+      let snap = engine.getSnapshot();
+      assert.equal(snap.account.connectionStatus, 'ERROR');
+      assert.equal(snap.account.connected, false);
+      assert.equal(snap.account.authorized, false);
+      assert.match(snap.lastError || '', /\[ECONNREFUSED\]/);
+      assert.equal((snap.lastError || '') === 'Deriv WebSocket transport error', false);
+
+      failMode = 'INVALID_TOKEN';
+      await assert.rejects(
+        () => engine.connect({ accountMode: 'DEMO', appId: '1089', token: 'revoked-tok-abc' }),
+        /\[InvalidToken\]/
+      );
+      snap = engine.getSnapshot();
+      assert.equal(snap.account.connectionStatus, 'ERROR');
+      assert.equal(snap.account.authorized, false);
+      assert.match(snap.lastError || '', /\[InvalidToken\]/);
+      assert.equal(loadDerivToken('DEMO'), ''); // Failed auth must not persist invalid token
+      assert.equal(JSON.stringify(snap.logs).includes('revoked-tok-abc'), false);
+
+      failMode = 'INVALID_APP_ID';
+      await assert.rejects(
+        () => engine.connect({ accountMode: 'DEMO', appId: '999999', token: 'any-tok-xyz' }),
+        /\[InvalidAppID\]/
+      );
+      snap = engine.getSnapshot();
+      assert.equal(snap.account.connectionStatus, 'ERROR');
+      assert.match(snap.lastError || '', /\[InvalidAppID\].*999999/);
+    } finally {
+      engine.destroy();
+      if (prevDir === undefined) delete process.env.EXNESS_DATA_DIR;
+      else process.env.EXNESS_DATA_DIR = prevDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reconnects safely without duplicate sockets or trades and halts auto-reconnect on permanent InvalidToken', async () => {
+    const tmpDir = makeTempDataDir();
+    const prevDir = process.env.EXNESS_DATA_DIR;
+    process.env.EXNESS_DATA_DIR = tmpDir;
+
+    const sockets: MockDerivSocket[] = [];
+    let invalidateNextAuth = false;
+    let buyCalls = 0;
+
+    const engine = new DerivTradingEngine({
+      socketFactory: () => {
+        const sock = new MockDerivSocket((payload, s) => {
+          if (payload.authorize) {
+            if (invalidateNextAuth) {
+              s.pushMessage({
+                req_id: payload.req_id,
+                msg_type: 'authorize',
+                error: { code: 'InvalidToken', message: 'Token revoked' },
+              });
+              return;
+            }
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'authorize',
+              authorize: {
+                loginid: 'VRTC321',
+                currency: 'USD',
+                balance: 5000,
+                is_virtual: 1,
+                scopes: ['read', 'trade'],
+              },
+            });
+          } else if (payload.balance) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'balance',
+              subscription: { id: 'bal-rc' },
+              balance: { balance: 5000, currency: 'USD', loginid: 'VRTC321' },
+            });
+          } else if (payload.portfolio) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'portfolio',
+              portfolio: { contracts: [] },
+            });
+          } else if (payload.profit_table) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'profit_table',
+              profit_table: { transactions: [] },
+            });
+          } else if (payload.statement) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'statement',
+              statement: { transactions: [] },
+            });
+          } else if (payload.ticks) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'tick',
+              subscription: { id: 'tick-rc' },
+              tick: { symbol: payload.ticks, epoch: 1700006000, quote: 999.5 },
+            });
+          } else if (payload.buy) {
+            buyCalls += 1;
+          }
+        });
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    try {
+      await engine.connect({ accountMode: 'DEMO', appId: '1089', token: 'vrtc-rc-tok' });
+      assert.equal(sockets.length, 1);
+
+      // Simulate unexpected network drop
+      sockets[0].dropUnexpectedly();
+      assert.equal(engine.getSnapshot().account.connectionStatus, 'RECONNECTING');
+
+      // Wait for first backoff (1000ms) to reconnect
+      await new Promise((r) => setTimeout(r, 1250));
+      let snap = engine.getSnapshot();
+      assert.equal(sockets.length, 2);
+      assert.equal(snap.account.connectionStatus, 'AUTHENTICATED');
+      assert.equal(snap.account.authorized, true);
+      assert.equal(buyCalls, 0);
+
+      // Now revoke token before next drop and verify reconnect halts permanently with ERROR
+      invalidateNextAuth = true;
+      sockets[1].dropUnexpectedly();
+      await new Promise((r) => setTimeout(r, 1250));
+      snap = engine.getSnapshot();
+      assert.equal(sockets.length, 3);
+      assert.equal(snap.account.connectionStatus, 'ERROR');
+      assert.equal(snap.account.authorized, false);
+      assert.match(snap.lastError || '', /\[InvalidToken\]/);
+
+      // Ensure no further retry attempts fire after permanent auth error
+      await new Promise((r) => setTimeout(r, 1200));
+      assert.equal(sockets.length, 3);
+    } finally {
+      engine.destroy();
+      if (prevDir === undefined) delete process.env.EXNESS_DATA_DIR;
+      else process.env.EXNESS_DATA_DIR = prevDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents concurrent connect() races and ignores stale socket close events', async () => {
+    const tmpDir = makeTempDataDir();
+    const prevDir = process.env.EXNESS_DATA_DIR;
+    process.env.EXNESS_DATA_DIR = tmpDir;
+
+    const sockets: MockDerivSocket[] = [];
+    let callIndex = 0;
+
+    const engine = new DerivTradingEngine({
+      socketFactory: () => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          // Hung primary socket from connect #1 (never emits open)
+          const hung = new MockDerivSocket(() => undefined, false);
+          sockets.push(hung);
+          return hung;
+        }
+        const live = new MockDerivSocket((payload, s) => {
+          if (payload.authorize) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'authorize',
+              authorize: {
+                loginid: 'VRTC888',
+                currency: 'USD',
+                balance: 9999,
+                is_virtual: 1,
+                scopes: ['read', 'trade'],
+              },
+            });
+          } else if (payload.balance) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'balance',
+              subscription: { id: 'b-race' },
+              balance: { balance: 9999, currency: 'USD', loginid: 'VRTC888' },
+            });
+          } else if (payload.portfolio) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'portfolio',
+              portfolio: { contracts: [] },
+            });
+          } else if (payload.profit_table) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'profit_table',
+              profit_table: { transactions: [] },
+            });
+          } else if (payload.statement) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'statement',
+              statement: { transactions: [] },
+            });
+          } else if (payload.ticks) {
+            s.pushMessage({
+              req_id: payload.req_id,
+              msg_type: 'tick',
+              subscription: { id: 't-race' },
+              tick: { symbol: payload.ticks, epoch: 1700007000, quote: 222.33 },
+            });
+          }
+        });
+        sockets.push(live);
+        return live;
+      },
+    });
+
+    try {
+      const firstConnect = engine.connect({ accountMode: 'DEMO', appId: '1089', token: 'tok-first' });
+      const secondConnect = engine.connect({ accountMode: 'DEMO', appId: '1089', token: 'tok-second' });
+
+      const [, secondSnap] = await Promise.allSettled([firstConnect, secondConnect]);
+      assert.equal(secondSnap.status, 'fulfilled');
+      assert.equal(sockets[0].readyState, 3); // Hung socket was closed cleanly
+      assert.equal(engine.getSnapshot().account.connectionStatus, 'AUTHENTICATED');
+
+      // Stale close event fired late on hung socket #1 must NOT disconnect live socket #2
+      sockets[0].emit('close', { code: 1006, reason: 'stale close' });
+      assert.equal(engine.getSnapshot().account.connectionStatus, 'AUTHENTICATED');
+      assert.equal(engine.getSnapshot().account.connected, true);
+    } finally {
+      engine.destroy();
+      if (prevDir === undefined) delete process.env.EXNESS_DATA_DIR;
+      else process.env.EXNESS_DATA_DIR = prevDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+

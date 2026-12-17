@@ -623,7 +623,11 @@ export function App() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to connect Deriv Demo account';
         derivErrorSourceRef.current = 'client';
-        setDerivActionError(`Connection failed: ${msg}`);
+        setDerivActionError(
+          msg.startsWith('[') || msg.toLowerCase().startsWith('deriv')
+            ? msg
+            : `Connection failed: ${msg}`
+        );
       } finally {
         setDerivActionBusy(false);
       }

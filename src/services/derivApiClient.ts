@@ -192,12 +192,23 @@ export interface DerivSocketLike {
 
 export type DerivSocketFactory = (url: string) => DerivSocketLike;
 
-export function getDerivWebSocketUrl(appId?: string): string {
+export function getDerivWebSocketUrl(appId?: string, host = 'ws.derivws.com'): string {
   const envAppId =
     typeof import.meta !== 'undefined' &&
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DERIV_APP_ID;
   const cleanId = String(appId || envAppId || '1089').trim() || '1089';
-  return `${DEFAULT_DERIV_WS_BASE}?app_id=${encodeURIComponent(cleanId)}`;
+  return `wss://${host}/websockets/v3?app_id=${encodeURIComponent(cleanId)}&l=EN&brand=deriv`;
+}
+
+export function getDerivWebSocketCandidates(
+  appId?: string,
+  mode: DerivAccountMode = 'DEMO'
+): string[] {
+  const hosts =
+    mode === 'REAL'
+      ? ['ws.derivws.com', 'green.derivws.com']
+      : ['ws.derivws.com', 'blue.derivws.com'];
+  return hosts.map((host) => getDerivWebSocketUrl(appId, host));
 }
 
 export function isVolatilityIndexSymbol(raw: DerivActiveSymbolRaw): boolean {

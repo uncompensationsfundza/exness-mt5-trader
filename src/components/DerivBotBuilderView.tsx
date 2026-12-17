@@ -515,10 +515,13 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
                 </span>
                 <span
                   className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
-                    account.connectionStatus === 'CONNECTED' && account.authorized
+                    account.connectionStatus === 'AUTHENTICATED' || account.authorized
                       ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
-                      : account.connectionStatus === 'RECONNECTING' ||
-                        account.connectionStatus === 'CONNECTING'
+                      : account.connectionStatus === 'CONNECTED'
+                      ? 'bg-sky-950/70 border-sky-500/40 text-sky-300'
+                      : account.connectionStatus === 'CONNECTING' ||
+                        account.connectionStatus === 'AUTHENTICATING' ||
+                        account.connectionStatus === 'RECONNECTING'
                       ? 'bg-amber-950/70 border-amber-500/40 text-amber-300'
                       : account.connectionStatus === 'ERROR'
                       ? 'bg-rose-950/70 border-rose-500/40 text-rose-300'
@@ -526,7 +529,7 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
                   }`}
                 >
                   {account.authorized
-                    ? `${account.isVirtual ? 'DEMO' : 'REAL'} · ${account.loginid}`
+                    ? `${account.connectionStatus} · ${account.isVirtual ? 'DEMO' : 'REAL'} · ${account.loginid}`
                     : account.connectionStatus}
                 </span>
               </div>
@@ -535,6 +538,16 @@ export const DerivBotBuilderView: React.FC<DerivBotBuilderViewProps> = ({
                   ? `Authenticated WebSocket session active · Tokens stored encrypted on server (${
                       hasSavedTokenForMode ? maskedTokenForMode : 'session'
                     })`
+                  : account.connectionStatus === 'CONNECTING'
+                  ? `Opening secure WebSocket transport to Deriv (App ID ${account.appId || config.appId || '1089'})...`
+                  : account.connectionStatus === 'CONNECTED'
+                  ? 'WebSocket transport open; preparing Deriv authorization...'
+                  : account.connectionStatus === 'AUTHENTICATING'
+                  ? `Authenticating Deriv ${config.accountMode} API token & verifying Read/Trade scopes...`
+                  : account.connectionStatus === 'RECONNECTING'
+                  ? 'Connection interrupted; re-establishing Deriv WebSocket with backoff...'
+                  : account.connectionStatus === 'ERROR'
+                  ? 'Deriv connection reported an error. Review details below before retrying.'
                   : `Connect a Deriv ${
                       config.accountMode === 'DEMO' ? 'Demo (VRTC)' : 'Real'
                     } API token with Read & Trade scopes.`}

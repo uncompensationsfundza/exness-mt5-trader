@@ -108,6 +108,7 @@ function encryptWithWinDpapi(plaintextUtf8: string): string {
       input: b64Input,
       encoding: 'utf8',
       timeout: 8000,
+      windowsHide: true,
     }
   );
   return String(out || '').trim();
@@ -129,6 +130,7 @@ function decryptWithWinDpapi(ciphertextB64: string): string {
       input: ciphertextB64.trim(),
       encoding: 'utf8',
       timeout: 8000,
+      windowsHide: true,
     }
   );
   return Buffer.from(String(out || '').trim(), 'base64').toString('utf8');

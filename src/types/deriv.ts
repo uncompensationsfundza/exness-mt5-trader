@@ -24,6 +24,8 @@ export type DerivConnectionStatus =
   | 'DISCONNECTED'
   | 'CONNECTING'
   | 'CONNECTED'
+  | 'AUTHENTICATING'
+  | 'AUTHENTICATED'
   | 'RECONNECTING'
   | 'ERROR';
 
